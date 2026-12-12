@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArrowDown,
   ArrowUp,
@@ -69,8 +70,20 @@ export default function App() {
     xrayVersion: 'v26.11.9',
     isPortable: false,
     dataDir: '%APPDATA%\\Noctis',
+    startupWarning: null,
+    readOnlyNewerSchema: false,
   })
   const [ready, setReady] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const dirtyRef = useRef(false)
+
+  // String drafts for numeric/validated fields so users can clear & type freely
+  const [socksDraft, setSocksDraft] = useState(String(DEFAULT_SETTINGS.socksPort))
+  const [httpDraft, setHttpDraft] = useState(String(DEFAULT_SETTINGS.httpPort))
+  const [mtuDraft, setMtuDraft] = useState(String(DEFAULT_SETTINGS.tunMtu))
+  const [tunNameDraft, setTunNameDraft] = useState(DEFAULT_SETTINGS.tunName)
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
+
   const [statusMessage, setStatusMessage] = useState<string>(
     'Каркас Noctis готов. Ядро Xray и парсер подключатся на Этапе 2.',
   )
@@ -88,9 +101,27 @@ export default function App() {
     void Promise.all([loadSettings(), loadAppInfo()]).then(([loaded, info]) => {
       setSettings(loaded)
       setAppInfo(info)
+      setSocksDraft(String(loaded.socksPort))
+      setHttpDraft(String(loaded.httpPort))
+      setMtuDraft(String(loaded.tunMtu))
+      setTunNameDraft(loaded.tunName)
       setReady(true)
     })
   }, [])
+
+  // Debounced persistence outside state updaters (StrictMode-safe)
+  useEffect(() => {
+    if (!ready || !dirtyRef.current) return
+    const timer = window.setTimeout(() => {
+      dirtyRef.current = false
+      void saveSettings(settings)
+        .then(() => setSaveError(null))
+        .catch((err: unknown) => {
+          setSaveError(typeof err === 'string' ? err : String(err))
+        })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [ready, settings])
 
   useEffect(() => {
     const root = document.documentElement
@@ -109,13 +140,61 @@ export default function App() {
   }, [settings.theme])
 
   function updateSettings(updater: (prev: NoctisSettings) => NoctisSettings) {
-    setSettings((prev) => {
-      const next = updater(prev)
-      if (ready) {
-        void saveSettings(next)
-      }
+    dirtyRef.current = true
+    setSettings(updater)
+  }
+
+  function commitPort(field: 'socksPort' | 'httpPort', raw: string) {
+    const parsed = Number(raw.trim())
+    const valid = /^\d+$/.test(raw.trim()) && parsed >= 1 && parsed <= 65535
+    if (!valid) {
+      setFieldErrors((prev) => ({ ...prev, [field]: 'Порт должен быть от 1 до 65535.' }))
+      return
+    }
+    const other = field === 'socksPort' ? settings.httpPort : settings.socksPort
+    if (parsed === other) {
+      setFieldErrors((prev) => ({ ...prev, [field]: 'SOCKS5 и HTTP порты не могут совпадать.' }))
+      return
+    }
+    setFieldErrors((prev) => {
+      const next = { ...prev }
+      delete next.socksPort
+      delete next.httpPort
       return next
     })
+    updateSettings((prev) => ({ ...prev, [field]: parsed }))
+  }
+
+  function commitMtu(raw: string) {
+    const parsed = Number(raw.trim())
+    const valid = /^\d+$/.test(raw.trim()) && parsed >= 576 && parsed <= 65535
+    if (!valid) {
+      setFieldErrors((prev) => ({ ...prev, tunMtu: 'MTU должен быть от 576 до 65535.' }))
+      return
+    }
+    setFieldErrors((prev) => {
+      const next = { ...prev }
+      delete next.tunMtu
+      return next
+    })
+    updateSettings((prev) => ({ ...prev, tunMtu: parsed }))
+  }
+
+  function commitTunName(raw: string) {
+    const trimmed = raw.trim()
+    if (!/^[a-zA-Z0-9_-]{1,32}$/.test(trimmed)) {
+      setFieldErrors((prev) => ({
+        ...prev,
+        tunName: 'Только латиница, цифры, "-" и "_" (1–32 символа).',
+      }))
+      return
+    }
+    setFieldErrors((prev) => {
+      const next = { ...prev }
+      delete next.tunName
+      return next
+    })
+    updateSettings((prev) => ({ ...prev, tunName: trimmed }))
   }
 
   const activePreset = useMemo(
@@ -155,7 +234,7 @@ export default function App() {
   }
 
   function addPreset() {
-    const id = `custom-${Date.now()}`
+    const id = `custom-${crypto.randomUUID()}`
     updateSettings((prev) => ({
       ...prev,
       activePresetId: id,
@@ -183,17 +262,21 @@ export default function App() {
   }
 
   function saveDraftRule() {
-    const split = (raw: string) =>
-      raw
-        .split(/[\n,;]+/)
-        .map((s) => s.trim())
-        .filter(Boolean)
-    const domains = split(draftDomains)
-    const ips = split(draftIps)
+    const splitUnique = (raw: string) =>
+      Array.from(
+        new Set(
+          raw
+            .split(/[\n,;]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        ),
+      )
+    const domains = splitUnique(draftDomains)
+    const ips = splitUnique(draftIps)
     if (domains.length === 0 && ips.length === 0 && draftProcesses.length === 0) return
 
     const newRule = {
-      id: `rule-${Date.now()}`,
+      id: `rule-${crypto.randomUUID()}`,
       name: draftRuleName.trim() || domains[0] || ips[0] || draftProcesses[0],
       action: draftRuleAction,
       enabled: true,
@@ -366,6 +449,17 @@ export default function App() {
             })}
           </div>
         </header>
+
+        {/* Startup / Save error banner */}
+        {appInfo.startupWarning || saveError ? (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 border-b border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] px-5 py-2.5 text-xs text-destructive"
+          >
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+            <span>{saveError ?? appInfo.startupWarning}</span>
+          </div>
+        ) : null}
 
         {/* View 1: Connect */}
         {tab === 'connect' ? (
@@ -922,16 +1016,18 @@ export default function App() {
                     </label>
                     <Input
                       id="socks-port"
-                      type="number"
+                      inputMode="numeric"
+                      aria-invalid={Boolean(fieldErrors.socksPort)}
                       className="font-mono-num"
-                      value={settings.socksPort}
-                      onChange={(e) =>
-                        updateSettings((prev) => ({
-                          ...prev,
-                          socksPort: Number(e.target.value) || 10808,
-                        }))
-                      }
+                      value={socksDraft}
+                      onChange={(e) => {
+                        setSocksDraft(e.target.value)
+                        commitPort('socksPort', e.target.value)
+                      }}
                     />
+                    {fieldErrors.socksPort ? (
+                      <span className="text-xs text-destructive">{fieldErrors.socksPort}</span>
+                    ) : null}
                   </div>
                   <div className="flex flex-col gap-1.5">
                     <label htmlFor="http-port" className="text-xs text-muted-foreground">
@@ -939,16 +1035,18 @@ export default function App() {
                     </label>
                     <Input
                       id="http-port"
-                      type="number"
+                      inputMode="numeric"
+                      aria-invalid={Boolean(fieldErrors.httpPort)}
                       className="font-mono-num"
-                      value={settings.httpPort}
-                      onChange={(e) =>
-                        updateSettings((prev) => ({
-                          ...prev,
-                          httpPort: Number(e.target.value) || 10809,
-                        }))
-                      }
+                      value={httpDraft}
+                      onChange={(e) => {
+                        setHttpDraft(e.target.value)
+                        commitPort('httpPort', e.target.value)
+                      }}
                     />
+                    {fieldErrors.httpPort ? (
+                      <span className="text-xs text-destructive">{fieldErrors.httpPort}</span>
+                    ) : null}
                   </div>
                 </div>
 
@@ -983,12 +1081,17 @@ export default function App() {
                     </label>
                     <Input
                       id="tun-name"
+                      aria-invalid={Boolean(fieldErrors.tunName)}
                       className="font-mono-num"
-                      value={settings.tunName}
-                      onChange={(e) =>
-                        updateSettings((prev) => ({ ...prev, tunName: e.target.value }))
-                      }
+                      value={tunNameDraft}
+                      onChange={(e) => {
+                        setTunNameDraft(e.target.value)
+                        commitTunName(e.target.value)
+                      }}
                     />
+                    {fieldErrors.tunName ? (
+                      <span className="text-xs text-destructive">{fieldErrors.tunName}</span>
+                    ) : null}
                   </div>
                   <div className="flex flex-col gap-1.5">
                     <label htmlFor="tun-mtu" className="text-xs text-muted-foreground">
@@ -996,16 +1099,18 @@ export default function App() {
                     </label>
                     <Input
                       id="tun-mtu"
-                      type="number"
+                      inputMode="numeric"
+                      aria-invalid={Boolean(fieldErrors.tunMtu)}
                       className="font-mono-num"
-                      value={settings.tunMtu}
-                      onChange={(e) =>
-                        updateSettings((prev) => ({
-                          ...prev,
-                          tunMtu: Number(e.target.value) || 1500,
-                        }))
-                      }
+                      value={mtuDraft}
+                      onChange={(e) => {
+                        setMtuDraft(e.target.value)
+                        commitMtu(e.target.value)
+                      }}
                     />
+                    {fieldErrors.tunMtu ? (
+                      <span className="text-xs text-destructive">{fieldErrors.tunMtu}</span>
+                    ) : null}
                   </div>
                 </div>
 

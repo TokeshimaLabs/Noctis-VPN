@@ -110,6 +110,8 @@ export async function loadAppInfo(): Promise<AppInfo> {
       xrayVersion: 'v26.11.9',
       isPortable: false,
       dataDir: '%APPDATA%\\Noctis',
+      startupWarning: null,
+      readOnlyNewerSchema: false,
     }
   }
   const { invoke } = await import('@tauri-apps/api/core')

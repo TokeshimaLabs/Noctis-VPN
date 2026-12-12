@@ -32,13 +32,10 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: TypeScript typecheck
-        run: npm run typecheck
-
       - name: ESLint
         run: npm run lint
 
-      - name: Frontend build
+      - name: Frontend typecheck and build
         run: npm run build
 
       - name: Rust format check
@@ -55,3 +52,9 @@ jobs:
 
       - name: Audit runtime npm dependencies
         run: npm audit --omit=dev --audit-level=high
+
+      - name: Audit Rust dependencies
+        uses: rustsec/audit-check@v2
+        with:
+          cargo-lock-path: src-tauri/Cargo.lock
+          token: ${{ secrets.GITHUB_TOKEN }}

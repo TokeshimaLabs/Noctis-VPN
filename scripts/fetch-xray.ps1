@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $XrayVersion = "v26.11.9"
 $ExpectedSha256 = "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d"
@@ -28,18 +29,18 @@ try {
 
     Expand-Archive -Path $ZipPath -DestinationPath $TempDir -Force
 
-    Copy-Item -Path (Join-Path $TempDir "xray.exe") -Destination $TargetXray -Force
-    if (Test-Path (Join-Path $TempDir "wintun.dll")) {
-        Copy-Item -Path (Join-Path $TempDir "wintun.dll") -Destination $TargetWintun -Force
-    }
-    foreach ($dat in @("geoip.dat", "geosite.dat")) {
-        $srcDat = Join-Path $TempDir $dat
-        if (Test-Path $srcDat) {
-            Copy-Item -Path $srcDat -Destination (Join-Path $ResDir $dat) -Force
+    foreach ($required in @("xray.exe", "wintun.dll", "geoip.dat", "geosite.dat")) {
+        if (-not (Test-Path (Join-Path $TempDir $required))) {
+            throw "Required file '$required' missing from Xray-windows-64.zip ($XrayVersion)"
         }
     }
 
-    Write-Host "Installed Xray-core $XrayVersion into src-tauri/binaries and src-tauri/resources."
+    Copy-Item -Path (Join-Path $TempDir "xray.exe") -Destination $TargetXray -Force
+    Copy-Item -Path (Join-Path $TempDir "wintun.dll") -Destination $TargetWintun -Force
+    Copy-Item -Path (Join-Path $TempDir "geoip.dat") -Destination (Join-Path $ResDir "geoip.dat") -Force
+    Copy-Item -Path (Join-Path $TempDir "geosite.dat") -Destination (Join-Path $ResDir "geosite.dat") -Force
+
+    Write-Host "Installed Xray-core $XrayVersion, wintun.dll, geoip.dat, and geosite.dat."
 } finally {
     Remove-Item -Path $TempDir -Recurse -Force -ErrorAction SilentlyContinue
 }

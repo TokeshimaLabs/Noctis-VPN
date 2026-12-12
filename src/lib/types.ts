@@ -72,4 +72,6 @@ export interface AppInfo {
   xrayVersion: string
   isPortable: boolean
   dataDir: string
+  startupWarning: string | null
+  readOnlyNewerSchema: boolean
 }

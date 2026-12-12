@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronUp, X } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -15,11 +15,20 @@ export function ProcessChipList({ items, onRemove }: ProcessChipListProps) {
   const [expanded, setExpanded] = useState(false)
   const [overflowsTwoRows, setOverflowsTwoRows] = useState(false)
 
-  useLayoutEffect(() => {
+  const measureOverflow = useCallback(() => {
     const el = containerRef.current
     if (!el) return
     setOverflowsTwoRows(el.scrollHeight > TWO_ROW_MAX_PX + 2)
-  }, [items])
+  }, [])
+
+  useLayoutEffect(() => {
+    measureOverflow()
+    const el = containerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measureOverflow)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [items, measureOverflow])
 
   if (items.length === 0) return null
 
@@ -39,11 +48,12 @@ export function ProcessChipList({ items, onRemove }: ProcessChipListProps) {
           <button
             key={item}
             type="button"
+            title={item}
             onClick={() => onRemove(item)}
-            className="inline-flex h-[26px] items-center gap-1.5 rounded-md border border-turq-border bg-turq-soft px-2 font-mono-num text-xs text-turq-text cursor-pointer"
+            className="inline-flex h-[26px] max-w-full items-center gap-1.5 rounded-md border border-turq-border bg-turq-soft px-2 font-mono-num text-xs text-turq-text cursor-pointer"
           >
-            <span>{item}</span>
-            <X className="size-3" aria-hidden="true" />
+            <span className="min-w-0 truncate">{item}</span>
+            <X className="size-3 shrink-0" aria-hidden="true" />
           </button>
         ))}
       </div>

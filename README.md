@@ -8,19 +8,26 @@
   Minimalist Windows desktop VPN client built with <strong>Rust (Tauri v2)</strong>, <strong>React</strong>, and <strong>Xray-core</strong>.
 </p>
 
-## Highlights
+> **Status:** Stage 1 (application scaffold, UI shell, atomic `settings.json` store, and CI) is complete. Core runtime features below are implemented incrementally across Stages 2–4 (see [docs/PLAN.md](./docs/PLAN.md)).
 
-- **Single Core:** powered exclusively by pinned **Xray-core (`v26.11.9`)** with config passed over `stdin:` (no plaintext secrets written to `config.json`).
-- **Flexible Routing & DNS:** custom routing presets combining Domains/Geosite, IP/CIDR/GeoIP, and Windows processes (`.exe` / folder match), plus Remote/Direct DNS and FakeIP.
-- **No UAC by Default:** launches as a standard user for System Proxy and Manual modes; elevation is requested only when enabling TUN mode.
-- **Installer & Portable:** stores data in `%APPDATA%\Noctis\` (Installer) or `.\data\` next to `Noctis.exe` when a `portable` marker file is present.
+## Implemented (Stage 1)
+
+- Tauri v2 + Rust + React + TypeScript + Tailwind v4 + `shadcn/ui` desktop shell (`800×600` minimum, WCAG AA dark/light/system themes).
+- Atomic `settings.json` store with `schema_version`, corrupt-file backup, Portable marker detection (`portable` → `.\data\`), and Rust boundary validation.
+- Pinned **Xray-core (`v26.11.9`)** download script with repo-pinned SHA-256 verification and `windows-latest` CI.
+
+## Planned Roadmap
+
+- **Stage 2 (`v0.1.1`):** URI/subscription/JSON parser, `xray run -c stdin:` in a Windows Job Object, System Proxy with original-proxy restore, `Real Delay`, live speed counter (`/debug/vars`), Domain/IP routing + DNS, and NSIS Installer.
+- **Stage 3 (`v0.2.1`):** Native Xray TUN (`wintun.dll`), process/folder routing, FakeIP DNS cache flush, dynamic WFP Kill Switch, UAC elevation handoff, and system tray.
+- **Stage 4 (`v0.3.1`):** Portable `.zip` release, `tauri-plugin-updater`, Debug diagnostic `.zip` bundle, and `--reset-network` / `--uninstall-cleanup` flags.
 
 ## Development Setup (Windows)
 
 Requirements: Rust (`msvc`), Node.js LTS, and Visual Studio C++ Build Tools.
 
 ```powershell
-# 1. Fetch pinned Xray-core + wintun.dll (verified by SHA-256)
+# 1. Fetch pinned Xray-core + wintun.dll + geo databases (verified by SHA-256)
 ./scripts/fetch-xray.ps1
 
 # 2. Install frontend dependencies
@@ -29,12 +36,6 @@ npm install
 # 3. Run in development mode
 npm run tauri dev
 ```
-
-## Notes for Windows Users
-
-- Unsigned community builds may trigger a Windows SmartScreen warning.
-- Portable builds require **Microsoft Edge WebView2 Runtime** (preinstalled on Windows 11 and most Windows 10 systems).
-- To restore original Windows proxy settings and flush DNS cache without touching autostart: `Noctis.exe --reset-network`.
 
 ## License
 

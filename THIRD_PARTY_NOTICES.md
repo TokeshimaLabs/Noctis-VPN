@@ -7,12 +7,12 @@ Noctis uses or bundles the following third-party software and data assets:
    - Used as an unmodified external sidecar executable (`xray.exe`).
 
 2. **Wintun** (`https://www.wintun.net/`)
-   - License: GPL-2.0-only with WireGuard/Wintun prebuilt signed binary distribution terms
-   - Used as an optional Windows TUN driver (`wintun.dll`) distributed alongside Xray-core releases.
+   - Prebuilt signed `wintun.dll` is distributed under the **Wintun Prebuilt Binaries License** (`https://www.wintun.net/` — redistribution of unmodified signed binaries with license attribution; full text bundled with releases).
 
-3. **GeoIP / GeoSite Databases**
-   - `v2fly/domain-list-community` (MIT License)
-   - `Loyalsoldier/v2ray-rules-dat` (GPL-3.0 / Creative Commons Attribution-ShareAlike 4.0 for GeoLite2 data)
+3. **GeoIP / GeoSite Databases (bundled with Xray-core releases)**
+   - `v2fly/domain-list-community` (`geosite.dat`): MIT License.
+   - `v2fly/geoip` (`geoip.dat`): includes GeoLite2 data created by MaxMind, available from `https://www.maxmind.com`, licensed under Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0).
+   - Optional user-selected rule sets (e.g. extended `ru-blocked` lists) retain their respective upstream licenses.
 
 4. **Tauri / React / Radix UI / Lucide Icons**
    - Licensed under MIT / Apache-2.0 / ISC licenses (see `package.json` and `src-tauri/Cargo.toml`).
