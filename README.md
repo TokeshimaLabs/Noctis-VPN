@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="src/assets/logo.svg" width="96" height="96" alt="Noctis Logo" />
+  <img src="app/src/assets/logo.svg" width="96" height="96" alt="Noctis Logo" />
 </p>
 
 <h1 align="center">Noctis</h1>
@@ -27,6 +27,8 @@
 Requirements: Rust (`msvc`), Node.js LTS, and Visual Studio C++ Build Tools.
 
 ```powershell
+cd app
+
 # 1. Fetch pinned Xray-core + wintun.dll + geo databases (verified by SHA-256)
 ./scripts/fetch-xray.ps1
 
@@ -39,4 +41,4 @@ npm run tauri dev
 
 ## License
 
-MIT — see [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+MIT — see [LICENSE](./LICENSE) and [docs/THIRD_PARTY_NOTICES.md](./docs/THIRD_PARTY_NOTICES.md).

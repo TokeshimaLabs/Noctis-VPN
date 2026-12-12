@@ -33,9 +33,9 @@
       "binaries/wintun.dll": "wintun.dll",
       "resources/geoip.dat": "resources/geoip.dat",
       "resources/geosite.dat": "resources/geosite.dat",
-      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
-      "../licenses/MPL-2.0.txt": "licenses/MPL-2.0.txt",
-      "../licenses/WINTUN-LICENSE.txt": "licenses/WINTUN-LICENSE.txt"
+      "../../docs/THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../../docs/licenses/MPL-2.0.txt": "licenses/MPL-2.0.txt",
+      "../../docs/licenses/WINTUN-LICENSE.txt": "licenses/WINTUN-LICENSE.txt"
     },
     "icon": [
       "icons/32x32.png",
