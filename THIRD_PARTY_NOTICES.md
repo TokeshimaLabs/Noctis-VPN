@@ -3,11 +3,11 @@
 Noctis uses or bundles the following third-party software and data assets:
 
 1. **Xray-core** (`https://github.com/XTLS/Xray-core`)
-   - License: Mozilla Public License 2.0 (MPL-2.0)
+   - License: Mozilla Public License 2.0 (MPL-2.0 — full text in `licenses/MPL-2.0.txt`).
    - Used as an unmodified external sidecar executable (`xray.exe`).
 
 2. **Wintun** (`https://www.wintun.net/`)
-   - Prebuilt signed `wintun.dll` is distributed under the **Wintun Prebuilt Binaries License** (`https://www.wintun.net/`); the license file will be bundled in release archives starting in Stage 3 when TUN ships.
+   - Prebuilt signed `wintun.dll` is distributed under the **Wintun Prebuilt Binaries License** (`https://www.wintun.net/` — full text in `licenses/WINTUN-LICENSE.txt`).
 
 3. **GeoIP / GeoSite Databases (bundled with Xray-core releases)**
    - `v2fly/domain-list-community` (`geosite.dat`): MIT License.
