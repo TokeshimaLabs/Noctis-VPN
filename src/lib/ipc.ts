@@ -111,7 +111,7 @@ export async function loadAppInfo(): Promise<AppInfo> {
       isPortable: false,
       dataDir: '%APPDATA%\\Noctis',
       startupWarning: null,
-      readOnlyNewerSchema: false,
+      readOnly: false,
     }
   }
   const { invoke } = await import('@tauri-apps/api/core')

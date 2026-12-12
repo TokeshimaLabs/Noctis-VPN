@@ -161,7 +161,7 @@ impl NoctisSettings {
 pub struct LoadOutcome {
     pub settings: NoctisSettings,
     pub warning: Option<String>,
-    pub read_only_newer_schema: bool,
+    pub read_only: bool,
 }
 
 fn default_presets() -> Vec<RoutingPreset> {
@@ -291,7 +291,7 @@ impl Store {
             return LoadOutcome {
                 settings: defaults,
                 warning,
-                read_only_newer_schema: false,
+                read_only: false,
             };
         }
 
@@ -300,14 +300,19 @@ impl Store {
             Err(err) => {
                 return LoadOutcome {
                     settings: NoctisSettings::default(),
-                    warning: Some(format!("Не удалось прочитать settings.json: {err}")),
-                    read_only_newer_schema: false,
+                    warning: Some(format!(
+                        "Не удалось прочитать settings.json ({err}). Сохранение заблокировано, чтобы не перезаписать исходный файл."
+                    )),
+                    read_only: true,
                 };
             }
         };
 
+        // Strip UTF-8 BOM (e.g. after editing in older Windows Notepad).
+        let text = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+
         // Check schemaVersion before typed parse so downgrades never lose newer fields.
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
             if let Some(ver) = value.get("schemaVersion").and_then(|v| v.as_u64()) {
                 if ver > u64::from(CURRENT_SCHEMA_VERSION) {
                     let settings =
@@ -317,17 +322,17 @@ impl Store {
                         warning: Some(format!(
                             "Файл settings.json создан более новой версией Noctis (schema v{ver}). Сохранение заблокировано, чтобы не потерять новые настройки — обновите приложение."
                         )),
-                        read_only_newer_schema: true,
+                        read_only: true,
                     };
                 }
             }
         }
 
-        match serde_json::from_str::<NoctisSettings>(&raw) {
+        match serde_json::from_str::<NoctisSettings>(text) {
             Ok(parsed) => LoadOutcome {
                 settings: migrate(parsed),
                 warning: None,
-                read_only_newer_schema: false,
+                read_only: false,
             },
             Err(err) => {
                 let ts = SystemTime::now()
@@ -336,18 +341,24 @@ impl Store {
                     .unwrap_or(0);
                 let backup_name = format!("settings.json.corrupt-{ts}");
                 let backup_path = self.data_dir.join(&backup_name);
-                let backup_note = match fs::rename(&path, &backup_path) {
-                    Ok(()) => format!("Повреждённый файл сохранён как {backup_name}."),
-                    Err(rename_err) => {
-                        format!("Не удалось переименовать повреждённый файл: {rename_err}.")
-                    }
+                let (backup_note, read_only) = match fs::rename(&path, &backup_path) {
+                    Ok(()) => (
+                        format!("Повреждённый файл сохранён как {backup_name}."),
+                        false,
+                    ),
+                    Err(rename_err) => (
+                        format!(
+                            "Не удалось сохранить копию повреждённого файла ({rename_err}); сохранение заблокировано."
+                        ),
+                        true,
+                    ),
                 };
                 LoadOutcome {
                     settings: NoctisSettings::default(),
                     warning: Some(format!(
                         "Ошибка чтения settings.json ({err}). {backup_note} Загружены настройки по умолчанию."
                     )),
-                    read_only_newer_schema: false,
+                    read_only,
                 }
             }
         }
@@ -429,7 +440,7 @@ mod tests {
 
         let outcome = store.load_with_recovery();
         assert!(outcome.warning.is_some());
-        assert!(!outcome.read_only_newer_schema);
+        assert!(!outcome.read_only);
         let backups: Vec<_> = fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -455,8 +466,31 @@ mod tests {
         .unwrap();
 
         let outcome = store.load_with_recovery();
-        assert!(outcome.read_only_newer_schema);
+        assert!(outcome.read_only);
         assert!(outcome.warning.is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handles_utf8_bom_and_locks_unreadable_non_utf8() {
+        let dir = temp_test_dir("bom_and_non_utf8");
+        let store = Store::new_at(dir.clone(), false).unwrap();
+
+        let with_bom = format!(
+            "\u{FEFF}{}",
+            serde_json::to_string(&NoctisSettings::default()).unwrap()
+        );
+        fs::write(store.settings_path(), with_bom).unwrap();
+        let ok = store.load_with_recovery();
+        assert!(ok.warning.is_none());
+        assert!(!ok.read_only);
+
+        // Non-UTF-8 bytes cause read_to_string to fail -> must lock read_only instead of overwriting.
+        fs::write(store.settings_path(), [0xFF, 0xFE, 0x00, 0x01]).unwrap();
+        let locked = store.load_with_recovery();
+        assert!(locked.read_only);
+        assert!(locked.warning.is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

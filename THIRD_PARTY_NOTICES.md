@@ -7,7 +7,7 @@ Noctis uses or bundles the following third-party software and data assets:
    - Used as an unmodified external sidecar executable (`xray.exe`).
 
 2. **Wintun** (`https://www.wintun.net/`)
-   - Prebuilt signed `wintun.dll` is distributed under the **Wintun Prebuilt Binaries License** (`https://www.wintun.net/` — redistribution of unmodified signed binaries with license attribution; full text bundled with releases).
+   - Prebuilt signed `wintun.dll` is distributed under the **Wintun Prebuilt Binaries License** (`https://www.wintun.net/`); the license file will be bundled in release archives starting in Stage 3 when TUN ships.
 
 3. **GeoIP / GeoSite Databases (bundled with Xray-core releases)**
    - `v2fly/domain-list-community` (`geosite.dat`): MIT License.

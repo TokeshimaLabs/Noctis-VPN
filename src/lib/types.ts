@@ -73,5 +73,5 @@ export interface AppInfo {
   isPortable: boolean
   dataDir: string
   startupWarning: string | null
-  readOnlyNewerSchema: boolean
+  readOnly: boolean
 }

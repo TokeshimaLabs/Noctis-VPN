@@ -54,7 +54,7 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
       - name: Audit Rust dependencies
-        uses: rustsec/audit-check@v2
-        with:
-          cargo-lock-path: src-tauri/Cargo.lock
-          token: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: src-tauri
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit

@@ -11,7 +11,7 @@ pub struct AppInfo {
     pub is_portable: bool,
     pub data_dir: String,
     pub startup_warning: Option<String>,
-    pub read_only_newer_schema: bool,
+    pub read_only: bool,
 }
 
 #[tauri::command]
@@ -27,9 +27,10 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<NoctisSettings, String
 // before backend subscription refresh / secret fields are introduced.
 #[tauri::command]
 pub fn save_settings(state: State<'_, AppState>, settings: NoctisSettings) -> Result<(), String> {
-    if state.read_only_newer_schema {
+    if state.read_only {
         return Err(
-            "Сохранение отключено: settings.json создан более новой версией Noctis.".to_string(),
+            "Сохранение отключено: исходный settings.json открыт в режиме только для чтения."
+                .to_string(),
         );
     }
     state.store.save(&settings)?;
@@ -49,6 +50,6 @@ pub fn get_app_info(state: State<'_, AppState>) -> AppInfo {
         is_portable: state.store.is_portable(),
         data_dir: state.store.data_dir().to_string_lossy().into_owned(),
         startup_warning: state.startup_warning.clone(),
-        read_only_newer_schema: state.read_only_newer_schema,
+        read_only: state.read_only,
     }
 }

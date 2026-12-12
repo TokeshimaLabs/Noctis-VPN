@@ -11,7 +11,7 @@ pub struct AppState {
     pub store: Store,
     pub settings: Mutex<NoctisSettings>,
     pub startup_warning: Option<String>,
-    pub read_only_newer_schema: bool,
+    pub read_only: bool,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -30,7 +30,7 @@ pub fn run() {
             store,
             settings: Mutex::new(loaded.settings),
             startup_warning: loaded.warning,
-            read_only_newer_schema: loaded.read_only_newer_schema,
+            read_only: loaded.read_only,
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,

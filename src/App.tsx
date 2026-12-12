@@ -71,7 +71,7 @@ export default function App() {
     isPortable: false,
     dataDir: '%APPDATA%\\Noctis',
     startupWarning: null,
-    readOnlyNewerSchema: false,
+    readOnly: false,
   })
   const [ready, setReady] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
@@ -145,8 +145,9 @@ export default function App() {
   }
 
   function commitPort(field: 'socksPort' | 'httpPort', raw: string) {
-    const parsed = Number(raw.trim())
-    const valid = /^\d+$/.test(raw.trim()) && parsed >= 1 && parsed <= 65535
+    const trimmed = raw.trim()
+    const parsed = Number(trimmed)
+    const valid = /^\d+$/.test(trimmed) && parsed >= 1 && parsed <= 65535
     if (!valid) {
       setFieldErrors((prev) => ({ ...prev, [field]: 'Порт должен быть от 1 до 65535.' }))
       return
@@ -162,12 +163,15 @@ export default function App() {
       delete next.httpPort
       return next
     })
-    updateSettings((prev) => ({ ...prev, [field]: parsed }))
+    if (settings[field] !== parsed) {
+      updateSettings((prev) => ({ ...prev, [field]: parsed }))
+    }
   }
 
   function commitMtu(raw: string) {
-    const parsed = Number(raw.trim())
-    const valid = /^\d+$/.test(raw.trim()) && parsed >= 576 && parsed <= 65535
+    const trimmed = raw.trim()
+    const parsed = Number(trimmed)
+    const valid = /^\d+$/.test(trimmed) && parsed >= 576 && parsed <= 65535
     if (!valid) {
       setFieldErrors((prev) => ({ ...prev, tunMtu: 'MTU должен быть от 576 до 65535.' }))
       return
@@ -177,7 +181,9 @@ export default function App() {
       delete next.tunMtu
       return next
     })
-    updateSettings((prev) => ({ ...prev, tunMtu: parsed }))
+    if (settings.tunMtu !== parsed) {
+      updateSettings((prev) => ({ ...prev, tunMtu: parsed }))
+    }
   }
 
   function commitTunName(raw: string) {
@@ -194,7 +200,9 @@ export default function App() {
       delete next.tunName
       return next
     })
-    updateSettings((prev) => ({ ...prev, tunName: trimmed }))
+    if (settings.tunName !== trimmed) {
+      updateSettings((prev) => ({ ...prev, tunName: trimmed }))
+    }
   }
 
   const activePreset = useMemo(
@@ -1020,9 +1028,18 @@ export default function App() {
                       aria-invalid={Boolean(fieldErrors.socksPort)}
                       className="font-mono-num"
                       value={socksDraft}
-                      onChange={(e) => {
-                        setSocksDraft(e.target.value)
-                        commitPort('socksPort', e.target.value)
+                      onChange={(e) => setSocksDraft(e.target.value)}
+                      onBlur={() => commitPort('socksPort', socksDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitPort('socksPort', socksDraft)
+                        if (e.key === 'Escape') {
+                          setSocksDraft(String(settings.socksPort))
+                          setFieldErrors((prev) => {
+                            const next = { ...prev }
+                            delete next.socksPort
+                            return next
+                          })
+                        }
                       }}
                     />
                     {fieldErrors.socksPort ? (
@@ -1039,9 +1056,18 @@ export default function App() {
                       aria-invalid={Boolean(fieldErrors.httpPort)}
                       className="font-mono-num"
                       value={httpDraft}
-                      onChange={(e) => {
-                        setHttpDraft(e.target.value)
-                        commitPort('httpPort', e.target.value)
+                      onChange={(e) => setHttpDraft(e.target.value)}
+                      onBlur={() => commitPort('httpPort', httpDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitPort('httpPort', httpDraft)
+                        if (e.key === 'Escape') {
+                          setHttpDraft(String(settings.httpPort))
+                          setFieldErrors((prev) => {
+                            const next = { ...prev }
+                            delete next.httpPort
+                            return next
+                          })
+                        }
                       }}
                     />
                     {fieldErrors.httpPort ? (
@@ -1084,9 +1110,18 @@ export default function App() {
                       aria-invalid={Boolean(fieldErrors.tunName)}
                       className="font-mono-num"
                       value={tunNameDraft}
-                      onChange={(e) => {
-                        setTunNameDraft(e.target.value)
-                        commitTunName(e.target.value)
+                      onChange={(e) => setTunNameDraft(e.target.value)}
+                      onBlur={() => commitTunName(tunNameDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitTunName(tunNameDraft)
+                        if (e.key === 'Escape') {
+                          setTunNameDraft(settings.tunName)
+                          setFieldErrors((prev) => {
+                            const next = { ...prev }
+                            delete next.tunName
+                            return next
+                          })
+                        }
                       }}
                     />
                     {fieldErrors.tunName ? (
@@ -1103,9 +1138,18 @@ export default function App() {
                       aria-invalid={Boolean(fieldErrors.tunMtu)}
                       className="font-mono-num"
                       value={mtuDraft}
-                      onChange={(e) => {
-                        setMtuDraft(e.target.value)
-                        commitMtu(e.target.value)
+                      onChange={(e) => setMtuDraft(e.target.value)}
+                      onBlur={() => commitMtu(mtuDraft)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitMtu(mtuDraft)
+                        if (e.key === 'Escape') {
+                          setMtuDraft(String(settings.tunMtu))
+                          setFieldErrors((prev) => {
+                            const next = { ...prev }
+                            delete next.tunMtu
+                            return next
+                          })
+                        }
                       }}
                     />
                     {fieldErrors.tunMtu ? (
