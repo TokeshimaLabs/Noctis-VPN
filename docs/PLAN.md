@@ -126,28 +126,28 @@ Noctis/
 │   └── workflows/
 │       ├── ci.yml                  # windows-latest: fetch-xray, fmt, clippy, tsc, eslint, test, audit
 │       └── release.yml             # по тегу v*: проверка версий, сборка Installer + Portable, подпись, Releases
-├── scripts/
-│   └── fetch-xray.ps1              # скачивание Xray v26.11.9 + wintun.dll с проверкой зашитых SHA-256
-├── src/                            # React + TS + Tailwind + shadcn/ui
-│   ├── components/ui/              # Button, Select, Dialog, Switch, Tabs, Table
-│   ├── features/                   # connect, servers, routing, settings, logs
-│   ├── lib/                        # IPC-обёртки, state, форматирование
-│   └── styles/                     # токены тёмной/светлой темы (WCAG AA)
-├── src-tauri/                      # Rust (Tauri v2)
-│   ├── capabilities/               # минимальные разрешения WebView2
-│   ├── binaries/                   # xray-x86_64-pc-windows-msvc.exe + wintun.dll (.gitignore)
-│   ├── resources/                  # дефолтные geoip.dat, geosite.dat (.gitignore)
-│   └── src/
-│       ├── commands/               # Tauri IPC-команды
-│       ├── store/                  # settings.json (schema_version, atomic write, Portable/AppData)
-│       ├── xray/                   # парсер URI/подписок, генератор конфига+DNS, stdin runner, metrics/observatory
-│       ├── routing/                # пресеты, валидатор geo-тегов, компилятор правил Xray
-│       └── system/                 # Windows Proxy (HKCU+ProxyOverride+refresh), Job Object, WFP Kill Switch, трей, процессы, UAC, диагностика
-├── docs/                           # PLAN.md, логотип, архивный ui-prototype.html, скриншоты
-├── CHANGELOG.md
+├── app/                            # исходники, конфиги и сборка приложения
+│   ├── scripts/
+│   │   └── fetch-xray.ps1          # скачивание Xray v26.11.9 + wintun.dll с проверкой зашитых SHA-256
+│   ├── src/                        # React + TS + Tailwind + shadcn/ui
+│   │   ├── components/ui/          # Button, Select, Dialog, Switch, Badge, Input
+│   │   ├── lib/                    # IPC-обёртки, типы, утилиты
+│   │   └── styles/                 # токены тёмной/светлой темы (WCAG AA)
+│   ├── src-tauri/                  # Rust (Tauri v2)
+│   │   ├── capabilities/           # минимальные разрешения WebView2
+│   │   ├── binaries/               # xray-x86_64-pc-windows-msvc.exe + wintun.dll (.gitignore)
+│   │   ├── resources/              # дефолтные geoip.dat, geosite.dat (.gitignore)
+│   │   └── src/
+│   │       ├── commands/           # Tauri IPC-команды
+│   │       ├── store/              # settings.json (schema_version, atomic write, Portable/AppData)
+│   │       ├── xray/               # парсер URI/подписок, генератор конфига+DNS, stdin runner, metrics/observatory
+│   │       ├── routing/            # пресеты, валидатор geo-тегов, компилятор правил Xray
+│   │       └── system/             # Windows Proxy (HKCU+ProxyOverride+refresh), Job Object, WFP Kill Switch, трей, процессы, UAC, диагностика
+│   └── package.json                # и конфиги Vite, TS, ESLint, shadcn
+├── docs/                           # PLAN.md, CHANGELOG.md, THIRD_PARTY_NOTICES.md, licenses/, логотип, архивный ui-prototype.html
 ├── LICENSE
-├── THIRD_PARTY_NOTICES.md          # MPL-2.0 (Xray-core), лицензии Wintun и geo-баз
 ├── README.md
+├── .gitattributes
 └── .gitignore
 ```
 
@@ -157,7 +157,7 @@ Noctis/
 
 | Этап / Релиз | Что входит | Критерий готовности |
 | :--- | :--- | :--- |
-| **Этап 1. Каркас и CI** *(без релиза)* | Каркас Tauri v2 + React + TS + Tailwind + `shadcn/ui` в `D:\Development\Noctis`, `git` (`main` + `test`), `ci.yml` (`windows-latest`), `scripts/fetch-xray.ps1` (закреплённая `v26.11.9` + зашитые SHA-256), `store/` (`schema_version` + атомарная запись), `tauri-plugin-single-instance`, векторный `logo.svg` и базовый минимальный UI. | `npm run build`, `cargo check`, `cargo clippy -- -D warnings`, запуск `npm run tauri dev`. |
+| **Этап 1. Каркас и CI** *(без релиза)* | Каркас Tauri v2 + React + TS + Tailwind + `shadcn/ui` в `D:\Development\Noctis\app`, `git` (`main` + `test`), `ci.yml` (`windows-latest`), `app/scripts/fetch-xray.ps1` (закреплённая `v26.11.9` + зашитые SHA-256), `store/` (`schema_version` + атомарная запись), `tauri-plugin-single-instance`, векторный `logo.svg` и базовый минимальный UI. | `npm run build`, `cargo check`, `cargo clippy -- -D warnings`, запуск `npm run tauri dev`. |
 | **Этап 2. MVP → Релиз `v0.1.1`** | Парсер (`vless://` Reality/XHTTP/gRPC/httpupgrade/Vision, `vmess://` оба формата, `trojan://`, `ss://` SIP002/SS2022/legacy, подписки base64/plain/JSON + `subscription-userinfo`, raw JSON, явные ошибки для `hy2://`/`tuic://`), удаление профилей, `xray run -c stdin:` (с закрытием `stdin`) в Job Object, `System Proxy` (возврат исходного прокси + полный `ProxyOverride` `172.16–172.31` + `InternetSetOptionW`), проверка занятости портов, **`Real Delay`** (отдельный временный `xray.exe` с `burstObservatory` / `/debug/vars`), счётчик скорости (`stats` + `policy` + `/debug/vars`), маршрутизация (кастомные пресеты: Домены + IP + `Proxy`/`Direct`/`Block` + авто-копирование geo-баз из `resources/` и валидатор geo-тегов), **DNS (Remote / Direct)**, логи, **`release.yml`** + сборка **Installer** (с очисткой в деинсталляторе NSIS). | `cargo test` (**JSON snapshot-тесты эталонных ключей** + `xray run -test` после `fetch-xray.ps1`), реальное подключение в Windows, публикация **`v0.1.1`**. |
 | **Этап 3. TUN, процессы, трей → Релиз `v0.2.1`** | Первым шагом — короткий прототип нативного `Xray TUN` (`wintun.dll`, `MTU 1500`, dual-stack `gateway`, `autoSystemRoutingTable`, `autoOutboundsInterface`, отключаемый `autoSystemWfpBlockLeak: ["dns", "misconfigtun"]`, FakeIP DNS + `DnsFlushResolverCache`, проверка прав админа, реинициализация после сна/смены сети). Далее: сканер процессов `.exe` и выделенных служб (матчинг по имени/папке + `self/`/`xray/`, 2→5-строчный скролл чипсов, предупреждение в UI для `System Proxy`), **Kill Switch (динамическая WFP-сессия Noctis: разрешены `xray.exe`, `wintun`, loopback и LAN + флаг `--reset-network`)**, безопасный UAC-перезапуск (выход старой копии только после успеха `ShellExecuteExW`), автозапуск (`HKCU\Run` + Планировщик Windows для TUN), 4-вариантный упрощённый трей (`SystemUsesLightTheme`), `TLS Fragment` (off по умолчанию), `Allow LAN` (с опциональным логином/паролем), обновление geo-баз с перевалидацией всех пресетов. | Проверка TUN (IPv4+IPv6), сброса DNS при FakeIP, маршрутизации по `.exe`/папкам, Kill Switch + `--reset-network`, UAC/Планировщика и трея → публикация **`v0.2.1`**. |
 | **Этап 4. Portable, Updater, Debug → Релиз `v0.3.1`** | Сборка **Portable (`.zip` с маркером `portable`, `.\data\` и авто-синхронизацией путей автозапуска при переносе папки)**, автообновление **`tauri-plugin-updater`** (Ed25519 + `latest.json` для NSIS/MSI; для Portable — проверка GitHub Releases и ссылка на `.zip`), режим **Debug** + экспорт `.zip`-архива диагностики (с предпросмотром и маскированием секретов/адресов/SNI/IP/MAC), `web-design-guidelines`, `security-and-hardening`, `ponytail-review`, Playwright-проверка ровности вёрстки. | Зелёный CI и `release.yml`, проверенный запуск Installer и Portable, чистый аудит → публикация **`v0.3.1`**. |
@@ -169,8 +169,8 @@ Noctis/
 - **Недоверенный ввод:** URI и JSON валидируются строгими структурами Rust (`serde`); `xray.exe` запускается напрямую массивом аргументов, конфиг передаётся в `stdin:` с закрытием потока.
 - **Подписки:** по умолчанию `https://` (для `http://` и локальных/private-адресов показывается предупреждение, без жёсткой блокировки LAN-панелей); таймаут, лимит размера ответа и опция «Обновлять через туннель».
 - **Секреты и Debug-архив:** в логах и при экспорте `.zip` маскируются `uuid`, `password`, публичный ключ Reality `pbk`, `shortId` (`sid`), адреса/хосты серверов, `sni`, URL подписок, локальные IP и MAC-адреса. Перед сохранением архива показывается список включаемых файлов и предупреждение, что Debug-лог может содержать посещённые домены.
-- **Права и сетевое восстановление:** узкие `src-tauri/capabilities/`, строгий CSP; при отмене UAC старая копия не закрывается и остаётся в `System Proxy`; динамическая WFP-сессия Kill Switch автоматически снимается при выходе/краше Noctis; `Noctis.exe --reset-network` восстанавливает сеть (прокси и DNS-кэш), а деинсталлятор NSIS вызывает `Noctis.exe --uninstall-cleanup` (сеть, `HKCU\Run` и задача Планировщика с UAC при наличии).
-- **Юридическая чистота и поставка:** `LICENSE` для Noctis + `THIRD_PARTY_NOTICES.md` (MPL-2.0 для `Xray-core`, лицензии Wintun и geo-баз); в `README.md` указаны SmartScreen для неподписанных сборок и требование WebView2 Runtime на Windows 10 для Portable.
+- **Права и сетевое восстановление:** узкие `app/src-tauri/capabilities/`, строгий CSP; при отмене UAC старая копия не закрывается и остаётся в `System Proxy`; динамическая WFP-сессия Kill Switch автоматически снимается при выходе/краше Noctis; `Noctis.exe --reset-network` восстанавливает сеть (прокси и DNS-кэш), а деинсталлятор NSIS вызывает `Noctis.exe --uninstall-cleanup` (сеть, `HKCU\Run` и задача Планировщика с UAC при наличии).
+- **Юридическая чистота и поставка:** `LICENSE` для Noctis + `docs/THIRD_PARTY_NOTICES.md` и `docs/licenses/` (MPL-2.0 для `Xray-core`, Wintun Prebuilt Binaries License и geo-базы); в `README.md` указаны SmartScreen для неподписанных сборок и требование WebView2 Runtime на Windows 10 для Portable.
 
 ---
 
@@ -188,8 +188,8 @@ flowchart LR
 - **`test`** — основная рабочая ветка.
 - **Схема версий:** `v0.1.X` (небольшие фичи и исправления), `v0.X.1` (существенные дополнения: `v0.2.1`, `v0.3.1`), `v1.0.0` (первый стабильный релиз).
 - **`ci.yml` (`runs-on: windows-latest`, на `push` в `test` и `pull_request` в `main`):**
-  1. `scripts/fetch-xray.ps1` (скачивает закреплённую `v26.11.9` с проверкой SHA-256 для `xray run -test`)
-  2. `npx tsc --noEmit`, `npm run lint`, `npm run build`
+  1. `app/scripts/fetch-xray.ps1` (скачивает закреплённую `v26.11.9` с проверкой SHA-256 для `xray run -test`)
+  2. `npm run lint`, `npm run build` (`tsc --noEmit && vite build`)
   3. `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`
-  4. `npm audit --omit=dev --audit-level=high` и `cargo audit`
-- **`release.yml` (добавляется уже в Этапе 2, триггер на тег `v*`):** сверяет совпадение тега с версиями в `package.json`, `Cargo.toml` и `tauri.conf.json`, собирает **Installer** (и с Этапа 4 — подписывает Ed25519 для `tauri-plugin-updater` + собирает **Portable `.zip`**), публикует в GitHub Releases. Приватный ключ подписи апдейтера хранится в GitHub Actions Secrets + резервная копия у владельца.
+  4. `npm audit --omit=dev --audit-level=high` и `cargo audit` (через `taiki-e/install-action`)
+- **`release.yml` (добавляется уже в Этапе 2, триггер на тег `v*`):** сверяет совпадение тега с версиями в `app/package.json`, `app/src-tauri/Cargo.toml` и `app/src-tauri/tauri.conf.json`, собирает **Installer** (и с Этапа 4 — подписывает Ed25519 для `tauri-plugin-updater` + собирает **Portable `.zip`**), публикует в GitHub Releases. Приватный ключ подписи апдейтера хранится в GitHub Actions Secrets + резервная копия у владельца.

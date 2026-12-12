@@ -59,8 +59,11 @@ jobs:
         working-directory: app
         run: npm audit --omit=dev --audit-level=high
 
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
       - name: Audit Rust dependencies
         working-directory: app/src-tauri
-        run: |
-          cargo install cargo-audit --locked
-          cargo audit
+        run: cargo audit

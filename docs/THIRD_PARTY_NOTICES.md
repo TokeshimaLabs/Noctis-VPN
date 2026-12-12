@@ -15,4 +15,4 @@ Noctis uses or bundles the following third-party software and data assets:
    - Optional user-selected rule sets (e.g. extended `ru-blocked` lists) retain their respective upstream licenses.
 
 4. **Tauri / React / Radix UI / Lucide Icons**
-   - Licensed under MIT / Apache-2.0 / ISC licenses (see `package.json` and `src-tauri/Cargo.toml`).
+   - Licensed under MIT / Apache-2.0 / ISC licenses (see the upstream source repository for the full dependency manifest).
