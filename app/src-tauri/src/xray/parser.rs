@@ -1,0 +1,1151 @@
+use base64::{engine::general_purpose, Engine as _};
+use percent_encoding::percent_decode_str;
+use serde_json::{json, Map, Value};
+use std::{
+    collections::HashMap,
+    io::Read,
+    net::IpAddr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use url::Url;
+
+use crate::store::ServerProfile;
+
+const MAX_SUBSCRIPTION_BYTES: usize = 5 * 1024 * 1024;
+const SUBSCRIPTION_TIMEOUT_SECS: u64 = 15;
+
+static ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_id(prefix: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{ts:x}-{seq:x}")
+}
+
+#[derive(Debug, Default)]
+pub struct ParseBatchResult {
+    pub servers: Vec<ServerProfile>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct SubscriptionFetchResult {
+    pub name_hint: Option<String>,
+    pub servers: Vec<ServerProfile>,
+    pub errors: Vec<String>,
+    pub warning: Option<String>,
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
+    pub update_interval_hours: Option<u32>,
+}
+
+/// Parses one or more proxy URIs, a base64-encoded URI list, or raw Xray JSON.
+pub fn parse_import_text(raw: &str) -> ParseBatchResult {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(raw.trim())
+        .trim();
+    if trimmed.is_empty() {
+        return ParseBatchResult {
+            servers: Vec::new(),
+            errors: vec![
+                "Пустой ввод — вставьте ссылку vless://, vmess://, trojan://, ss:// или Xray JSON."
+                    .to_string(),
+            ],
+        };
+    }
+
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return parse_xray_json(trimmed);
+    }
+
+    // If there are no scheme separators, try decoding the whole payload as base64 (subscription format).
+    let decoded_storage: String;
+    let source = if !trimmed.contains("://") {
+        if let Some(decoded) = decode_base64_utf8(trimmed) {
+            let d = decoded.trim();
+            if d.starts_with('{') || d.starts_with('[') {
+                return parse_xray_json(d);
+            }
+            if d.contains("://") {
+                decoded_storage = decoded;
+                decoded_storage.as_str()
+            } else {
+                trimmed
+            }
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+
+    let mut out = ParseBatchResult::default();
+    for (idx, line) in source.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        match parse_single_uri(line) {
+            Ok(server) => out.servers.push(server),
+            Err(err) => out.errors.push(format!("Строка {}: {err}", idx + 1)),
+        }
+    }
+
+    if out.servers.is_empty() && out.errors.is_empty() {
+        out.errors
+            .push("Не найдено поддерживаемых ссылок или конфигов.".to_string());
+    }
+    out
+}
+
+pub fn parse_single_uri(uri: &str) -> Result<ServerProfile, String> {
+    let uri = uri.trim();
+    let Some((scheme_raw, _)) = uri.split_once("://") else {
+        return Err(
+            "Ожидалась ссылка вида vless://, vmess://, trojan://, ss:// или JSON.".to_string(),
+        );
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    match scheme.as_str() {
+        "vless" => parse_vless(uri),
+        "vmess" => parse_vmess(uri),
+        "trojan" => parse_trojan(uri),
+        "ss" => parse_shadowsocks(uri),
+        "hy2" | "hysteria2" | "hysteria" | "tuic" | "wireguard" | "wg" => Err(format!(
+            "Протокол {scheme}:// не поддерживается ядром Xray-core."
+        )),
+        other => Err(format!("Неподдерживаемая схема «{other}://».")),
+    }
+}
+
+fn decode_percent(s: &str) -> String {
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
+}
+
+fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let normalized = clean.replace('-', "+").replace('_', "/");
+    let padded = match normalized.len() % 4 {
+        0 => normalized,
+        2 => format!("{normalized}=="),
+        3 => format!("{normalized}="),
+        _ => return None,
+    };
+    general_purpose::STANDARD.decode(padded.as_bytes()).ok()
+}
+
+fn decode_base64_utf8(input: &str) -> Option<String> {
+    decode_base64_bytes(input).and_then(|b| String::from_utf8(b).ok())
+}
+
+fn query_map(url: &Url) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (k, v) in url.query_pairs() {
+        map.insert(k.to_ascii_lowercase(), v.into_owned());
+    }
+    map
+}
+
+fn parse_bool_flag(v: Option<&String>) -> bool {
+    matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+fn clean_host(url: &Url) -> Result<String, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Не указан адрес сервера.".to_string())?;
+    Ok(host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_string())
+}
+
+fn require_port(url: &Url) -> Result<u16, String> {
+    url.port()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "Не указан порт сервера.".to_string())
+}
+
+fn build_stream_settings(
+    net_raw: &str,
+    sec_raw: &str,
+    host_fallback: &str,
+    q: &HashMap<String, String>,
+) -> Result<(Value, String, String), String> {
+    let net_lower = net_raw.trim().to_ascii_lowercase();
+    let (network, transport_label) = match net_lower.as_str() {
+        "" | "tcp" | "raw" => ("raw", "TCP"),
+        "ws" | "websocket" => ("ws", "WS"),
+        "grpc" => ("grpc", "gRPC"),
+        "xhttp" | "splithttp" => ("xhttp", "XHTTP"),
+        "httpupgrade" => ("httpupgrade", "HTTPUpgrade"),
+        other => {
+            return Err(format!("Неподдерживаемый транспорт «{other}»."));
+        }
+    };
+
+    let sec_lower = sec_raw.trim().to_ascii_lowercase();
+    let (security, security_label) = match sec_lower.as_str() {
+        "" | "none" => ("none", "NONE"),
+        "tls" => ("tls", "TLS"),
+        "reality" => ("reality", "REALITY"),
+        other => {
+            return Err(format!("Неподдерживаемый тип безопасности «{other}»."));
+        }
+    };
+
+    let mut stream = Map::new();
+    stream.insert("network".to_string(), Value::String(network.to_string()));
+    stream.insert("security".to_string(), Value::String(security.to_string()));
+
+    match security {
+        "tls" => {
+            let sni = q
+                .get("sni")
+                .or_else(|| q.get("servername"))
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| host_fallback.to_string());
+            let mut tls = Map::new();
+            tls.insert("serverName".to_string(), Value::String(sni));
+            if let Some(fp) = q.get("fp").filter(|s| !s.trim().is_empty()) {
+                tls.insert(
+                    "fingerprint".to_string(),
+                    Value::String(fp.trim().to_string()),
+                );
+            }
+            if let Some(alpn) = q.get("alpn").filter(|s| !s.trim().is_empty()) {
+                let list: Vec<Value> = alpn
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| Value::String(s.to_string()))
+                    .collect();
+                if !list.is_empty() {
+                    tls.insert("alpn".to_string(), Value::Array(list));
+                }
+            }
+            if parse_bool_flag(q.get("allowinsecure").or_else(|| q.get("insecure"))) {
+                tls.insert("allowInsecure".to_string(), Value::Bool(true));
+            }
+            stream.insert("tlsSettings".to_string(), Value::Object(tls));
+        }
+        "reality" => {
+            let pbk = q
+                .get("pbk")
+                .or_else(|| q.get("publickey"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Reality требует параметр pbk (publicKey).".to_string())?;
+            let sni = q
+                .get("sni")
+                .or_else(|| q.get("servername"))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(host_fallback);
+            let fp = q
+                .get("fp")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("chrome");
+            let mut reality = Map::new();
+            reality.insert("publicKey".to_string(), Value::String(pbk.to_string()));
+            reality.insert("serverName".to_string(), Value::String(sni.to_string()));
+            reality.insert("fingerprint".to_string(), Value::String(fp.to_string()));
+            if let Some(sid) = q.get("sid").or_else(|| q.get("shortid")) {
+                reality.insert("shortId".to_string(), Value::String(sid.trim().to_string()));
+            }
+            if let Some(spx) = q
+                .get("spx")
+                .or_else(|| q.get("spiderx"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                reality.insert("spiderX".to_string(), Value::String(spx.trim().to_string()));
+            }
+            stream.insert("realitySettings".to_string(), Value::Object(reality));
+        }
+        _ => {}
+    }
+
+    match network {
+        "ws" => {
+            let mut ws = Map::new();
+            let path = q
+                .get("path")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "/".to_string());
+            ws.insert("path".to_string(), Value::String(path));
+            if let Some(host) = q.get("host").filter(|s| !s.trim().is_empty()) {
+                ws.insert("host".to_string(), Value::String(host.trim().to_string()));
+            }
+            stream.insert("wsSettings".to_string(), Value::Object(ws));
+        }
+        "grpc" => {
+            let mut grpc = Map::new();
+            let service = q
+                .get("servicename")
+                .or_else(|| q.get("path"))
+                .cloned()
+                .unwrap_or_default();
+            grpc.insert("serviceName".to_string(), Value::String(service));
+            if let Some(auth) = q.get("authority").filter(|s| !s.trim().is_empty()) {
+                grpc.insert(
+                    "authority".to_string(),
+                    Value::String(auth.trim().to_string()),
+                );
+            }
+            if q.get("mode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("multi"))
+            {
+                grpc.insert("multiMode".to_string(), Value::Bool(true));
+            }
+            stream.insert("grpcSettings".to_string(), Value::Object(grpc));
+        }
+        "xhttp" => {
+            let mut xhttp = Map::new();
+            let path = q
+                .get("path")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "/".to_string());
+            xhttp.insert("path".to_string(), Value::String(path));
+            if let Some(host) = q.get("host").filter(|s| !s.trim().is_empty()) {
+                xhttp.insert("host".to_string(), Value::String(host.trim().to_string()));
+            }
+            if let Some(mode) = q.get("mode").filter(|s| !s.trim().is_empty()) {
+                xhttp.insert("mode".to_string(), Value::String(mode.trim().to_string()));
+            }
+            stream.insert("xhttpSettings".to_string(), Value::Object(xhttp));
+        }
+        "httpupgrade" => {
+            let mut hu = Map::new();
+            let path = q
+                .get("path")
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "/".to_string());
+            hu.insert("path".to_string(), Value::String(path));
+            if let Some(host) = q.get("host").filter(|s| !s.trim().is_empty()) {
+                hu.insert("host".to_string(), Value::String(host.trim().to_string()));
+            }
+            stream.insert("httpupgradeSettings".to_string(), Value::Object(hu));
+        }
+        _ => {}
+    }
+
+    Ok((
+        Value::Object(stream),
+        security_label.to_string(),
+        transport_label.to_string(),
+    ))
+}
+
+fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
+    let url = Url::parse(uri).map_err(|e| format!("Некорректная VLESS-ссылка: {e}"))?;
+    let uuid = decode_percent(url.username());
+    if uuid.trim().is_empty() {
+        return Err("В VLESS-ссылке отсутствует UUID.".to_string());
+    }
+    let address = clean_host(&url)?;
+    let port = require_port(&url)?;
+    let q = query_map(&url);
+
+    let net = q.get("type").map(String::as_str).unwrap_or("tcp");
+    let sec = q.get("security").map(String::as_str).unwrap_or("none");
+    let (stream_settings, sec_label, transport_label) =
+        build_stream_settings(net, sec, &address, &q)?;
+
+    let encryption = q
+        .get("encryption")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "none".to_string());
+    let mut user = json!({
+        "id": uuid,
+        "encryption": encryption,
+    });
+    if let Some(flow) = q.get("flow").filter(|s| !s.trim().is_empty()) {
+        user["flow"] = Value::String(flow.trim().to_string());
+    }
+
+    let outbound = json!({
+        "protocol": "vless",
+        "settings": {
+            "vnext": [{
+                "address": address,
+                "port": port,
+                "users": [user]
+            }]
+        },
+        "streamSettings": stream_settings
+    });
+
+    let name = url
+        .fragment()
+        .map(decode_percent)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{address}:{port}"));
+
+    Ok(ServerProfile {
+        id: next_id("srv"),
+        name,
+        protocol: "VLESS".to_string(),
+        security: sec_label,
+        transport: transport_label,
+        address,
+        port,
+        ping_ms: None,
+        subscription_id: None,
+        outbound,
+    })
+}
+
+fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
+    let url = Url::parse(uri).map_err(|e| format!("Некорректная Trojan-ссылка: {e}"))?;
+    let password = decode_percent(url.username());
+    if password.is_empty() {
+        return Err("В Trojan-ссылке отсутствует пароль.".to_string());
+    }
+    let address = clean_host(&url)?;
+    let port = require_port(&url)?;
+    let q = query_map(&url);
+
+    let net = q.get("type").map(String::as_str).unwrap_or("tcp");
+    let sec = q.get("security").map(String::as_str).unwrap_or("tls");
+    let (stream_settings, sec_label, transport_label) =
+        build_stream_settings(net, sec, &address, &q)?;
+
+    let outbound = json!({
+        "protocol": "trojan",
+        "settings": {
+            "servers": [{
+                "address": address,
+                "port": port,
+                "password": password
+            }]
+        },
+        "streamSettings": stream_settings
+    });
+
+    let name = url
+        .fragment()
+        .map(decode_percent)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{address}:{port}"));
+
+    Ok(ServerProfile {
+        id: next_id("srv"),
+        name,
+        protocol: "Trojan".to_string(),
+        security: sec_label,
+        transport: transport_label,
+        address,
+        port,
+        ping_ms: None,
+        subscription_id: None,
+        outbound,
+    })
+}
+
+fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
+    let rest = uri
+        .strip_prefix("vmess://")
+        .or_else(|| uri.strip_prefix("VMESS://"))
+        .ok_or_else(|| "Некорректная VMess-ссылка.".to_string())?;
+
+    // Format 1: standard base64-encoded JSON (`vmess://<base64-json>`).
+    if !rest.contains('@') {
+        let json_str = decode_base64_utf8(rest)
+            .ok_or_else(|| "Не удалось декодировать base64 в VMess-ссылке.".to_string())?;
+        let obj: Value = serde_json::from_str(&json_str)
+            .map_err(|e| format!("Некорректный JSON внутри VMess-ссылки: {e}"))?;
+        let address = obj
+            .get("add")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "В VMess отсутствует поле add (адрес).".to_string())?
+            .to_string();
+        let port: u16 = match obj.get("port") {
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|&p| p > 0),
+            Some(Value::String(s)) => s.trim().parse::<u16>().ok().filter(|&p| p > 0),
+            _ => None,
+        }
+        .ok_or_else(|| "В VMess указан некорректный порт.".to_string())?;
+        let uuid = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "В VMess отсутствует поле id (UUID).".to_string())?
+            .to_string();
+        let security_cipher = obj
+            .get("scy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto")
+            .to_string();
+        let net = obj.get("net").and_then(Value::as_str).unwrap_or("tcp");
+        let tls = obj.get("tls").and_then(Value::as_str).unwrap_or("none");
+
+        let mut q = HashMap::new();
+        for (src, dst) in [
+            ("host", "host"),
+            ("path", "path"),
+            ("sni", "sni"),
+            ("alpn", "alpn"),
+            ("fp", "fp"),
+            ("mode", "mode"),
+            ("authority", "authority"),
+            ("serviceName", "servicename"),
+        ] {
+            if let Some(val) = obj.get(src).and_then(Value::as_str) {
+                if !val.trim().is_empty() {
+                    q.insert(dst.to_string(), val.trim().to_string());
+                }
+            }
+        }
+        if obj
+            .get("skip-cert-verify")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            q.insert("allowinsecure".to_string(), "1".to_string());
+        }
+
+        let (stream_settings, sec_label, transport_label) =
+            build_stream_settings(net, tls, &address, &q)?;
+
+        let outbound = json!({
+            "protocol": "vmess",
+            "settings": {
+                "vnext": [{
+                    "address": address,
+                    "port": port,
+                    "users": [{
+                        "id": uuid,
+                        "security": security_cipher
+                    }]
+                }]
+            },
+            "streamSettings": stream_settings
+        });
+
+        let name = obj
+            .get("ps")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{address}:{port}"));
+
+        // Show transport in second badge when no TLS (e.g. VMess WS) or TLS when TLS is used.
+        let badge_sec = if sec_label == "NONE" {
+            transport_label.clone()
+        } else {
+            sec_label
+        };
+
+        return Ok(ServerProfile {
+            id: next_id("srv"),
+            name,
+            protocol: "VMess".to_string(),
+            security: badge_sec,
+            transport: transport_label,
+            address,
+            port,
+            ping_ms: None,
+            subscription_id: None,
+            outbound,
+        });
+    }
+
+    // Format 2: URI query form (`vmess://uuid@host:port?type=ws&security=tls#name`).
+    let url = Url::parse(uri).map_err(|e| format!("Некорректная VMess-ссылка: {e}"))?;
+    let uuid = decode_percent(url.username());
+    if uuid.trim().is_empty() {
+        return Err("В VMess-ссылке отсутствует UUID.".to_string());
+    }
+    let address = clean_host(&url)?;
+    let port = require_port(&url)?;
+    let q = query_map(&url);
+    let net = q.get("type").map(String::as_str).unwrap_or("tcp");
+    let sec = q.get("security").map(String::as_str).unwrap_or("none");
+    let (stream_settings, sec_label, transport_label) =
+        build_stream_settings(net, sec, &address, &q)?;
+    let cipher = q
+        .get("encryption")
+        .or_else(|| q.get("scy"))
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "auto".to_string());
+
+    let outbound = json!({
+        "protocol": "vmess",
+        "settings": {
+            "vnext": [{
+                "address": address,
+                "port": port,
+                "users": [{
+                    "id": uuid,
+                    "security": cipher
+                }]
+            }]
+        },
+        "streamSettings": stream_settings
+    });
+
+    let name = url
+        .fragment()
+        .map(decode_percent)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{address}:{port}"));
+    let badge_sec = if sec_label == "NONE" {
+        transport_label.clone()
+    } else {
+        sec_label
+    };
+
+    Ok(ServerProfile {
+        id: next_id("srv"),
+        name,
+        protocol: "VMess".to_string(),
+        security: badge_sec,
+        transport: transport_label,
+        address,
+        port,
+        ping_ms: None,
+        subscription_id: None,
+        outbound,
+    })
+}
+
+fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
+    let rest = uri
+        .strip_prefix("ss://")
+        .or_else(|| uri.strip_prefix("SS://"))
+        .ok_or_else(|| "Некорректная Shadowsocks-ссылка.".to_string())?;
+
+    let (without_frag, frag) = match rest.split_once('#') {
+        Some((l, r)) => (l, Some(decode_percent(r))),
+        None => (rest, None),
+    };
+    let (body, _query) = match without_frag.split_once('?') {
+        Some((l, r)) => (l, Some(r)),
+        None => (without_frag, None),
+    };
+
+    let (method, password, address, port) =
+        if let Some((userinfo, hostport)) = body.rsplit_once('@') {
+            // SIP002: userinfo may be plain `method:password` (percent-encoded) or base64(method:password).
+            let (method, password) = if let Some((m, p)) = userinfo.split_once(':') {
+                (decode_percent(m), decode_percent(p))
+            } else {
+                let decoded = decode_base64_utf8(userinfo)
+                    .ok_or_else(|| "Не удалось декодировать userinfo в ss://.".to_string())?;
+                let (m, p) = decoded
+                    .split_once(':')
+                    .ok_or_else(|| "Некорректный формат method:password в ss://.".to_string())?;
+                (m.to_string(), p.to_string())
+            };
+            let (addr, port) = split_host_port(hostport)?;
+            (method, password, addr, port)
+        } else {
+            // Legacy full base64: `ss://base64(method:password@host:port)#name`.
+            let decoded = decode_base64_utf8(body)
+                .ok_or_else(|| "Не удалось декодировать legacy ss:// ссылку.".to_string())?;
+            let (creds, hostport) = decoded
+                .rsplit_once('@')
+                .ok_or_else(|| "В legacy ss:// отсутствует разделитель '@'.".to_string())?;
+            let (m, p) = creds
+                .split_once(':')
+                .ok_or_else(|| "В legacy ss:// отсутствует разделитель ':'.".to_string())?;
+            let (addr, port) = split_host_port(hostport)?;
+            (m.to_string(), p.to_string(), addr, port)
+        };
+
+    if method.trim().is_empty() || password.is_empty() {
+        return Err("В ss:// не указан метод шифрования или пароль.".to_string());
+    }
+
+    let sec_badge = if method.to_ascii_lowercase().starts_with("2022-") {
+        "SS2022"
+    } else {
+        "AEAD"
+    };
+
+    let outbound = json!({
+        "protocol": "shadowsocks",
+        "settings": {
+            "servers": [{
+                "address": address,
+                "port": port,
+                "method": method,
+                "password": password
+            }]
+        }
+    });
+
+    let name = frag
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{address}:{port}"));
+
+    Ok(ServerProfile {
+        id: next_id("srv"),
+        name,
+        protocol: "Shadowsocks".to_string(),
+        security: sec_badge.to_string(),
+        transport: "TCP".to_string(),
+        address,
+        port,
+        ping_ms: None,
+        subscription_id: None,
+        outbound,
+    })
+}
+
+fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
+    let trimmed = hostport.trim().trim_end_matches('/');
+    let dummy = format!("http://{trimmed}");
+    let parsed = Url::parse(&dummy).map_err(|_| format!("Некорректный адрес:порт «{trimmed}»."))?;
+    let host = clean_host(&parsed)?;
+    let port = require_port(&parsed)?;
+    Ok((host, port))
+}
+
+fn parse_xray_json(raw: &str) -> ParseBatchResult {
+    let mut res = ParseBatchResult::default();
+    let value: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            res.errors.push(format!("Ошибка разбора JSON: {err}"));
+            return res;
+        }
+    };
+
+    let candidates: Vec<&Value> =
+        if let Some(arr) = value.get("outbounds").and_then(Value::as_array) {
+            arr.iter().collect()
+        } else if let Some(arr) = value.as_array() {
+            arr.iter().collect()
+        } else {
+            vec![&value]
+        };
+
+    for item in candidates {
+        let Some(proto) = item.get("protocol").and_then(Value::as_str) else {
+            continue;
+        };
+        let proto_lower = proto.to_ascii_lowercase();
+        if matches!(
+            proto_lower.as_str(),
+            "freedom" | "blackhole" | "dns" | "loopback"
+        ) {
+            continue;
+        }
+        match server_from_outbound_json(item, &proto_lower) {
+            Ok(srv) => res.servers.push(srv),
+            Err(err) => res.errors.push(err),
+        }
+    }
+
+    if res.servers.is_empty() && res.errors.is_empty() {
+        res.errors.push(
+            "В JSON не найдено прокси-outbounds (vless, vmess, trojan, shadowsocks).".to_string(),
+        );
+    }
+    res
+}
+
+fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerProfile, String> {
+    let (protocol_label, address, port, default_sec) = match proto_lower {
+        "vless" | "vmess" => {
+            let vnext = item.pointer("/settings/vnext/0").ok_or_else(|| {
+                format!("В JSON outbound {proto_lower} отсутствует settings.vnext[0].")
+            })?;
+            let addr = vnext
+                .get("address")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Отсутствует address в settings.vnext[0].".to_string())?
+                .to_string();
+            let port = vnext
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "Некорректный port в settings.vnext[0].".to_string())?;
+            let label = if proto_lower == "vless" {
+                "VLESS"
+            } else {
+                "VMess"
+            };
+            (label, addr, port, "NONE")
+        }
+        "trojan" | "shadowsocks" => {
+            let srv = item.pointer("/settings/servers/0").ok_or_else(|| {
+                format!("В JSON outbound {proto_lower} отсутствует settings.servers[0].")
+            })?;
+            let addr = srv
+                .get("address")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Отсутствует address в settings.servers[0].".to_string())?
+                .to_string();
+            let port = srv
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .ok_or_else(|| "Некорректный port в settings.servers[0].".to_string())?;
+            let (label, sec) = if proto_lower == "trojan" {
+                ("Trojan", "TLS")
+            } else {
+                let method = srv.get("method").and_then(Value::as_str).unwrap_or("");
+                let badge = if method.to_ascii_lowercase().starts_with("2022-") {
+                    "SS2022"
+                } else {
+                    "AEAD"
+                };
+                ("Shadowsocks", badge)
+            };
+            (label, addr, port, sec)
+        }
+        other => {
+            return Err(format!(
+                "Протокол JSON outbound «{other}» не поддерживается."
+            ));
+        }
+    };
+
+    let sec = item
+        .pointer("/streamSettings/security")
+        .and_then(Value::as_str)
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "reality" => "REALITY",
+            "tls" => "TLS",
+            _ => default_sec,
+        })
+        .unwrap_or(default_sec);
+
+    let transport = item
+        .pointer("/streamSettings/network")
+        .and_then(Value::as_str)
+        .map(|n| match n.to_ascii_lowercase().as_str() {
+            "ws" | "websocket" => "WS",
+            "grpc" => "gRPC",
+            "xhttp" | "splithttp" => "XHTTP",
+            "httpupgrade" => "HTTPUpgrade",
+            _ => "TCP",
+        })
+        .unwrap_or("TCP");
+
+    let name = item
+        .get("tag")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("proxy"))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{address}:{port}"));
+
+    Ok(ServerProfile {
+        id: next_id("srv"),
+        name,
+        protocol: protocol_label.to_string(),
+        security: sec.to_string(),
+        transport: transport.to_string(),
+        address,
+        port,
+        ping_ms: None,
+        subscription_id: None,
+        outbound: item.clone(),
+    })
+}
+
+pub fn subscription_url_warning(raw_url: &str) -> Result<Option<String>, String> {
+    let url = Url::parse(raw_url.trim()).map_err(|e| format!("Некорректный URL подписки: {e}"))?;
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err("Подписка должна использовать http:// или https://.".to_string());
+    }
+    let mut notes = Vec::new();
+    if scheme == "http" {
+        notes.push("используется незашифрованный HTTP");
+    }
+    if let Some(host) = url.host_str() {
+        if is_local_or_private_host(host) {
+            notes.push("указан локальный/частный адрес");
+        }
+    }
+    if notes.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(format!(
+            "Предупреждение для подписки: {}.",
+            notes.join(", ")
+        )))
+    }
+}
+
+fn is_local_or_private_host(host: &str) -> bool {
+    let h = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+        .to_ascii_lowercase();
+    if h == "localhost" || h.ends_with(".local") || h.ends_with(".lan") {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+    }
+    false
+}
+
+pub fn parse_subscription_userinfo(
+    header: &str,
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let mut upload = None;
+    let mut download = None;
+    let mut total = None;
+    let mut expire = None;
+    for part in header.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            let val = v.trim().parse::<u64>().ok();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "upload" => upload = val,
+                "download" => download = val,
+                "total" => total = val,
+                "expire" => expire = val,
+                _ => {}
+            }
+        }
+    }
+    (upload, download, total, expire)
+}
+
+pub fn fetch_subscription(
+    raw_url: &str,
+    socks_proxy_port: Option<u16>,
+) -> Result<SubscriptionFetchResult, String> {
+    let warning = subscription_url_warning(raw_url)?;
+
+    let mut cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)));
+
+    if let Some(port) = socks_proxy_port {
+        let proxy = ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))
+            .map_err(|e| format!("Не удалось настроить SOCKS5 для подписки: {e}"))?;
+        cfg = cfg.proxy(Some(proxy));
+    }
+
+    let agent: ureq::Agent = cfg.build().into();
+    let mut response = agent
+        .get(raw_url.trim())
+        .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
+
+    let (upload, download, total, expire) = response
+        .headers()
+        .get("subscription-userinfo")
+        .and_then(|v| v.to_str().ok())
+        .map(parse_subscription_userinfo)
+        .unwrap_or((None, None, None, None));
+
+    let update_interval_hours = response
+        .headers()
+        .get("profile-update-interval")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u32>().ok());
+
+    let name_hint = response
+        .headers()
+        .get("profile-title")
+        .and_then(|v| v.to_str().ok())
+        .map(|raw_title| {
+            let t = raw_title.trim();
+            if let Some(b64) = t.strip_prefix("base64:") {
+                decode_base64_utf8(b64).unwrap_or_else(|| t.to_string())
+            } else {
+                t.to_string()
+            }
+        })
+        .filter(|s| !s.trim().is_empty());
+
+    let mut buf = Vec::new();
+    let mut reader = response
+        .body_mut()
+        .as_reader()
+        .take((MAX_SUBSCRIPTION_BYTES + 1) as u64);
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Ошибка чтения ответа подписки: {e}"))?;
+    if buf.len() > MAX_SUBSCRIPTION_BYTES {
+        return Err("Ответ подписки превышает лимит 5 МБ.".to_string());
+    }
+    let body = String::from_utf8(buf)
+        .map_err(|_| "Ответ подписки не является корректным UTF-8 текстом.".to_string())?;
+
+    let parsed = parse_import_text(&body);
+    if parsed.servers.is_empty() {
+        return Err(parsed
+            .errors
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Подписка не содержит поддерживаемых серверов.".to_string()));
+    }
+
+    Ok(SubscriptionFetchResult {
+        name_hint,
+        servers: parsed.servers,
+        errors: parsed.errors,
+        warning,
+        upload,
+        download,
+        total,
+        expire,
+        update_interval_hours,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_vless_reality_vision_and_xhttp() {
+        let uri = "vless://11111111-1111-1111-1111-111111111111@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=01ab&spx=%2F&type=tcp#DE%20Frankfurt";
+        let srv = parse_single_uri(uri).unwrap();
+        assert_eq!(srv.name, "DE Frankfurt");
+        assert_eq!(srv.protocol, "VLESS");
+        assert_eq!(srv.security, "REALITY");
+        assert_eq!(srv.transport, "TCP");
+        assert_eq!(
+            srv.outbound.pointer("/settings/vnext/0/users/0/flow"),
+            Some(&Value::String("xtls-rprx-vision".to_string()))
+        );
+        assert_eq!(
+            srv.outbound
+                .pointer("/streamSettings/realitySettings/publicKey"),
+            Some(&Value::String(
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()
+            ))
+        );
+
+        let xhttp = "vless://11111111-1111-1111-1111-111111111111@cdn.example.com:443?type=xhttp&security=tls&path=%2Fx&host=cdn.example.com&mode=auto#XHTTP";
+        let srv2 = parse_single_uri(xhttp).unwrap();
+        assert_eq!(srv2.transport, "XHTTP");
+        assert_eq!(srv2.security, "TLS");
+        assert_eq!(
+            srv2.outbound.pointer("/streamSettings/xhttpSettings/path"),
+            Some(&Value::String("/x".to_string()))
+        );
+    }
+
+    #[test]
+    fn parses_vmess_base64_and_uri_formats() {
+        let vmess_json = r#"{"v":"2","ps":"NL WS","add":"1.2.3.4","port":"443","id":"22222222-2222-2222-2222-222222222222","aid":"0","scy":"auto","net":"ws","type":"none","host":"ws.example.com","path":"/ws","tls":"tls","sni":"ws.example.com"}"#;
+        let uri = format!(
+            "vmess://{}",
+            general_purpose::STANDARD.encode(vmess_json.as_bytes())
+        );
+        let srv = parse_single_uri(&uri).unwrap();
+        assert_eq!(srv.name, "NL WS");
+        assert_eq!(srv.protocol, "VMess");
+        assert_eq!(srv.security, "TLS");
+        assert_eq!(srv.transport, "WS");
+        assert_eq!(srv.port, 443);
+
+        let uri2 = "vmess://22222222-2222-2222-2222-222222222222@5.6.7.8:8080?type=httpupgrade&path=%2Fup#VMessQuery";
+        let srv2 = parse_single_uri(uri2).unwrap();
+        assert_eq!(srv2.transport, "HTTPUpgrade");
+        assert_eq!(srv2.security, "HTTPUpgrade");
+    }
+
+    #[test]
+    fn parses_trojan_grpc_and_shadowsocks_variants() {
+        let tr = "trojan://secretpass@tr.example.com:443?type=grpc&serviceName=mygrpc&security=tls&sni=tr.example.com#TrojanGRPC";
+        let s1 = parse_single_uri(tr).unwrap();
+        assert_eq!(s1.protocol, "Trojan");
+        assert_eq!(s1.security, "TLS");
+        assert_eq!(s1.transport, "gRPC");
+
+        let sip002_ss2022 = format!(
+            "ss://{}@ss.example.com:8388#SS2022Node",
+            general_purpose::URL_SAFE_NO_PAD
+                .encode("2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA==")
+        );
+        let s2 = parse_single_uri(&sip002_ss2022).unwrap();
+        assert_eq!(s2.protocol, "Shadowsocks");
+        assert_eq!(s2.security, "SS2022");
+
+        let legacy = format!(
+            "ss://{}#LegacySS",
+            general_purpose::STANDARD.encode("aes-256-gcm:pass123@9.8.7.6:9000")
+        );
+        let s3 = parse_single_uri(&legacy).unwrap();
+        assert_eq!(s3.protocol, "Shadowsocks");
+        assert_eq!(s3.security, "AEAD");
+        assert_eq!(s3.address, "9.8.7.6");
+        assert_eq!(s3.port, 9000);
+    }
+
+    #[test]
+    fn reports_unsupported_schemes_explicitly_and_parses_base64_bundle() {
+        let bundle = "vless://11111111-1111-1111-1111-111111111111@a.example.com:443?security=tls#OK\nhy2://pass@b.example.com:443#No\ntuic://u:p@c.example.com:443#No2";
+        let encoded = general_purpose::STANDARD.encode(bundle.as_bytes());
+        let res = parse_import_text(&encoded);
+        assert_eq!(res.servers.len(), 1);
+        assert_eq!(res.errors.len(), 2);
+        assert!(res.errors[0].contains("hy2://"));
+        assert!(res.errors[1].contains("tuic://"));
+    }
+
+    #[test]
+    fn parses_raw_xray_json_and_subscription_headers() {
+        let raw = r#"{"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"MyNode","protocol":"vless","settings":{"vnext":[{"address":"1.1.1.1","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]},"streamSettings":{"network":"ws","security":"tls"}}]}"#;
+        let res = parse_import_text(raw);
+        assert_eq!(res.servers.len(), 1);
+        assert_eq!(res.servers[0].name, "MyNode");
+        assert_eq!(res.servers[0].transport, "WS");
+
+        let (u, d, t, e) =
+            parse_subscription_userinfo("upload=100; download=200; total=1000; expire=1799999999");
+        assert_eq!(
+            (u, d, t, e),
+            (Some(100), Some(200), Some(1000), Some(1799999999))
+        );
+
+        assert!(subscription_url_warning("http://192.168.1.5/sub")
+            .unwrap()
+            .is_some());
+        assert!(subscription_url_warning("https://sub.example.com/v1")
+            .unwrap()
+            .is_none());
+    }
+}

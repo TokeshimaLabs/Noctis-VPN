@@ -6,19 +6,106 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+/// Stored server. `outbound` holds the ready Xray outbound JSON (with secrets) and never
+/// leaves the Rust side; the WebView only receives [`ServerView`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ServerProfile {
     pub id: String,
     pub name: String,
     pub protocol: String,
     pub security: String,
+    pub transport: String,
     pub address: String,
     pub port: u16,
-    pub meta: String,
-    pub ping_ms: Option<u32>,
+    /// Last Real Delay in ms; -1 = probe failed, None = not tested.
+    pub ping_ms: Option<i32>,
+    pub subscription_id: Option<String>,
+    pub outbound: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerView {
+    pub id: String,
+    pub name: String,
+    pub protocol: String,
+    pub security: String,
+    pub transport: String,
+    pub address: String,
+    pub port: u16,
+    pub ping_ms: Option<i32>,
+    pub subscription_id: Option<String>,
+}
+
+impl From<&ServerProfile> for ServerView {
+    fn from(s: &ServerProfile) -> Self {
+        Self {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            protocol: s.protocol.clone(),
+            security: s.security.clone(),
+            transport: s.transport.clone(),
+            address: s.address.clone(),
+            port: s.port,
+            ping_ms: s.ping_ms,
+            subscription_id: s.subscription_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Subscription {
+    pub id: String,
+    pub name: String,
+    /// Contains the access token, so it stays on the Rust side (see [`SubscriptionView`]).
+    pub url: String,
+    pub via_tunnel: bool,
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
+    pub update_interval_hours: Option<u32>,
+    pub updated_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionView {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub via_tunnel: bool,
+    pub upload: Option<u64>,
+    pub download: Option<u64>,
+    pub total: Option<u64>,
+    pub expire: Option<u64>,
+    pub update_interval_hours: Option<u32>,
+    pub updated_at: Option<u64>,
+}
+
+impl From<&Subscription> for SubscriptionView {
+    fn from(s: &Subscription) -> Self {
+        let host = url::Url::parse(&s.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default();
+        Self {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            host,
+            via_tunnel: s.via_tunnel,
+            upload: s.upload,
+            download: s.download,
+            total: s.total,
+            expire: s.expire,
+            update_interval_hours: s.update_interval_hours,
+            updated_at: s.updated_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -63,10 +150,11 @@ impl Default for DnsSettings {
     }
 }
 
+/// Everything the UI may edit directly. Servers and subscriptions are changed only
+/// through dedicated backend commands so a stale UI copy can never overwrite them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
-pub struct NoctisSettings {
-    pub schema_version: u32,
+pub struct Preferences {
     pub theme: String,
     pub proxy_mode: String,
     pub socks_port: u16,
@@ -84,17 +172,37 @@ pub struct NoctisSettings {
     pub auto_check_updates: bool,
     pub debug_mode: bool,
     pub geo_source: String,
-    pub active_server_id: Option<String>,
     pub active_preset_id: String,
     pub dns: DnsSettings,
-    pub servers: Vec<ServerProfile>,
     pub presets: Vec<RoutingPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NoctisSettings {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub prefs: Preferences,
+    pub active_server_id: Option<String>,
+    pub servers: Vec<ServerProfile>,
+    pub subscriptions: Vec<Subscription>,
 }
 
 impl Default for NoctisSettings {
     fn default() -> Self {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
+            prefs: Preferences::default(),
+            active_server_id: None,
+            servers: Vec::new(),
+            subscriptions: Vec::new(),
+        }
+    }
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
             theme: "dark".to_string(),
             proxy_mode: "system".to_string(),
             socks_port: 10808,
@@ -112,16 +220,21 @@ impl Default for NoctisSettings {
             auto_check_updates: true,
             debug_mode: false,
             geo_source: "v2fly".to_string(),
-            active_server_id: None,
             active_preset_id: "bypass-ru".to_string(),
             dns: DnsSettings::default(),
-            servers: Vec::new(),
             presets: default_presets(),
         }
     }
 }
 
-impl NoctisSettings {
+impl Preferences {
+    pub fn active_preset(&self) -> Option<&RoutingPreset> {
+        self.presets
+            .iter()
+            .find(|p| p.id == self.active_preset_id)
+            .or_else(|| self.presets.first())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.socks_port == 0 {
             return Err("SOCKS5 порт должен быть в диапазоне 1–65535.".to_string());
@@ -152,6 +265,33 @@ impl NoctisSettings {
         }
         if !matches!(self.proxy_mode.as_str(), "system" | "tun" | "manual") {
             return Err("Некорректный режим прокси.".to_string());
+        }
+        for (label, value) in [
+            ("Remote DNS", &self.dns.remote_dns),
+            ("Direct DNS", &self.dns.direct_dns),
+        ] {
+            if crate::xray::config::dns_host(value).is_none() {
+                return Err(format!("{label}: укажите IP, хост или https://-адрес DoH."));
+            }
+        }
+        for preset in &self.presets {
+            if !matches!(
+                preset.domain_strategy.as_str(),
+                "AsIs" | "IPIfNonMatch" | "IPOnDemand"
+            ) || !matches!(preset.default_outbound.as_str(), "proxy" | "direct")
+            {
+                return Err(format!("Некорректные параметры пресета «{}».", preset.name));
+            }
+            if preset
+                .rules
+                .iter()
+                .any(|r| !matches!(r.action.as_str(), "proxy" | "direct" | "block"))
+            {
+                return Err(format!(
+                    "Некорректное действие в пресете «{}».",
+                    preset.name
+                ));
+            }
         }
         Ok(())
     }
@@ -367,10 +507,10 @@ impl Store {
     /// Truly atomic write: write + flush/sync_all to `.tmp`, then replace via `fs::rename`
     /// (which uses MoveFileExW + MOVEFILE_REPLACE_EXISTING on Windows).
     pub fn save(&self, settings: &NoctisSettings) -> Result<(), String> {
-        settings.validate()?;
+        settings.prefs.validate()?;
         let mut normalized = settings.clone();
         normalized.schema_version = CURRENT_SCHEMA_VERSION;
-        normalized.tun_name = normalized.tun_name.trim().to_string();
+        normalized.prefs.tun_name = normalized.prefs.tun_name.trim().to_string();
 
         let payload = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
         let target = self.settings_path();
@@ -386,11 +526,20 @@ impl Store {
 }
 
 fn migrate(mut settings: NoctisSettings) -> NoctisSettings {
-    if settings.schema_version == 0 {
-        settings.schema_version = CURRENT_SCHEMA_VERSION;
+    // v1 servers were UI placeholders without an Xray outbound, so they cannot connect.
+    if settings.schema_version < 2 {
+        settings.servers.retain(|s| !s.outbound.is_null());
     }
-    if settings.presets.is_empty() {
-        settings.presets = default_presets();
+    settings.schema_version = CURRENT_SCHEMA_VERSION;
+    if settings.prefs.presets.is_empty() {
+        settings.prefs.presets = default_presets();
+    }
+    if settings
+        .active_server_id
+        .as_ref()
+        .is_some_and(|id| !settings.servers.iter().any(|s| &s.id == id))
+    {
+        settings.active_server_id = settings.servers.first().map(|s| s.id.clone());
     }
     settings
 }
@@ -416,18 +565,23 @@ mod tests {
         assert!(outcome.warning.is_none());
         let mut s = outcome.settings;
         assert_eq!(s.schema_version, CURRENT_SCHEMA_VERSION);
-        assert!(!s.tls_fragment);
-        assert_eq!(s.tun_mtu, 1500);
+        assert!(!s.prefs.tls_fragment);
+        assert_eq!(s.prefs.tun_mtu, 1500);
 
-        s.socks_port = 20808;
-        s.debug_mode = true;
+        s.prefs.socks_port = 20808;
+        s.prefs.debug_mode = true;
         store.save(&s).unwrap();
 
         assert!(!dir.join("settings.json.tmp").exists());
+        let raw = fs::read_to_string(store.settings_path()).unwrap();
+        assert!(
+            raw.contains("\"socksPort\": 20808"),
+            "prefs stay flat in JSON"
+        );
         let reloaded = store.load_with_recovery();
         assert!(reloaded.warning.is_none());
-        assert_eq!(reloaded.settings.socks_port, 20808);
-        assert!(reloaded.settings.debug_mode);
+        assert_eq!(reloaded.settings.prefs.socks_port, 20808);
+        assert!(reloaded.settings.prefs.debug_mode);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -496,8 +650,26 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v1_and_drops_placeholder_servers() {
+        let dir = temp_test_dir("migrate_v1");
+        let store = Store::new_at(dir.clone(), false).unwrap();
+        fs::write(
+            store.settings_path(),
+            r#"{"schemaVersion":1,"socksPort":11000,"activeServerId":"a","servers":[{"id":"a","name":"x","protocol":"VLESS","security":"TLS","address":"h","port":1,"meta":"","pingMs":null}]}"#,
+        )
+        .unwrap();
+        let out = store.load_with_recovery();
+        assert!(out.warning.is_none());
+        assert_eq!(out.settings.schema_version, 2);
+        assert_eq!(out.settings.prefs.socks_port, 11000);
+        assert!(out.settings.servers.is_empty());
+        assert!(out.settings.active_server_id.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rejects_invalid_ports_mtu_and_adapter_name() {
-        let mut s = NoctisSettings {
+        let mut s = Preferences {
             socks_port: 0,
             ..Default::default()
         };
@@ -512,6 +684,10 @@ mod tests {
 
         s.tun_mtu = 1500;
         s.tun_name = "bad name!".to_string();
+        assert!(s.validate().is_err());
+
+        s.tun_name = "noctis0".to_string();
+        s.dns.remote_dns = "   ".to_string();
         assert!(s.validate().is_err());
     }
 

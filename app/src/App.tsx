@@ -7,6 +7,8 @@ import {
   ArrowUp,
   ClipboardPaste,
   GitFork,
+  Link2,
+  Loader2,
   Monitor,
   Moon,
   Plus,
@@ -40,19 +42,52 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import { DEFAULT_SETTINGS, loadAppInfo, loadSettings, saveSettings } from '@/lib/ipc'
+import {
+  formatBytes,
+  formatDuration,
+  formatExpireDate,
+  formatLogTime,
+  formatSpeed,
+} from '@/lib/format'
+import {
+  DEFAULT_PREFS,
+  EMPTY_CONNECTION,
+  EMPTY_TRAFFIC,
+  addSubscription,
+  clearCoreLogs,
+  connectCore,
+  deleteServer,
+  deleteSubscription,
+  disconnectCore,
+  getBootstrapState,
+  importConfigs,
+  refreshSubscription,
+  savePreferences,
+  selectServer,
+  setSubscriptionViaTunnel,
+  subscribeCoreEvents,
+  testAllDelays,
+  validatePresetGeo,
+} from '@/lib/ipc'
 import type {
   AppInfo,
+  ConnectionStatus,
   DomainStrategy,
   GeoSource,
-  NoctisSettings,
+  GeoTagIssue,
+  LogEntry,
+  Preferences,
   ProxyMode,
   RuleAction,
+  ServerView,
+  SubscriptionView,
   ThemeMode,
+  TrafficStats,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 type TabId = 'connect' | 'servers' | 'routing' | 'settings' | 'logs'
+type LogLevelFilter = 'ALL' | 'INFO' | 'WARN' | 'ERROR' | 'DEBUG'
 
 const NAV_ITEMS: { id: TabId; label: string; icon: typeof Activity }[] = [
   { id: 'connect', label: 'Подключение', icon: Activity },
@@ -62,9 +97,29 @@ const NAV_ITEMS: { id: TabId; label: string; icon: typeof Activity }[] = [
   { id: 'logs', label: 'Логи', icon: Terminal },
 ]
 
+const SPARKLINE_POINTS = 28
+
+function extractErr(err: unknown): string {
+  if (typeof err === 'string') return err
+  if (err instanceof Error) return err.message
+  return String(err)
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabId>('connect')
-  const [settings, setSettings] = useState<NoctisSettings>(DEFAULT_SETTINGS)
+  const [prefs, setPrefs] = useState<Preferences>(DEFAULT_PREFS)
+  const [servers, setServers] = useState<ServerView[]>([])
+  const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([])
+  const [activeServerId, setActiveServerId] = useState<string | null>(null)
+  const [connection, setConnection] = useState<ConnectionStatus>(EMPTY_CONNECTION)
+  const [traffic, setTraffic] = useState<TrafficStats>(EMPTY_TRAFFIC)
+  const [speedHistory, setSpeedHistory] = useState<number[]>(() =>
+    Array.from({ length: SPARKLINE_POINTS }, () => 0),
+  )
+  const [logs, setLogs] = useState<LogEntry[]>([])
+  const [logFilter, setLogFilter] = useState<LogLevelFilter>('ALL')
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+
   const [appInfo, setAppInfo] = useState<AppInfo>({
     version: '0.1.1',
     xrayVersion: 'v26.11.9',
@@ -74,21 +129,42 @@ export default function App() {
     readOnly: false,
   })
   const [ready, setReady] = useState(false)
-  const [saveError, setSaveError] = useState<string | null>(null)
-  const dirtyRef = useRef(false)
+  const [bannerError, setBannerError] = useState<string | null>(null)
+  const [statusMessage, setStatusMessage] = useState<string>(
+    'Добавьте профиль сервера и нажмите «Подключить».',
+  )
+  const [connecting, setConnecting] = useState(false)
+  const [testingDelays, setTestingDelays] = useState(false)
+  const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null)
+  const [serverFilter, setServerFilter] = useState<string>('all')
+  const [geoIssues, setGeoIssues] = useState<GeoTagIssue[]>([])
 
-  // String drafts for numeric/validated fields so users can clear & type freely
-  const [socksDraft, setSocksDraft] = useState(String(DEFAULT_SETTINGS.socksPort))
-  const [httpDraft, setHttpDraft] = useState(String(DEFAULT_SETTINGS.httpPort))
-  const [mtuDraft, setMtuDraft] = useState(String(DEFAULT_SETTINGS.tunMtu))
-  const [tunNameDraft, setTunNameDraft] = useState(DEFAULT_SETTINGS.tunName)
+  const dirtyRef = useRef(false)
+  const latestPrefsRef = useRef(prefs)
+  const logsEndRef = useRef<HTMLDivElement | null>(null)
+
+  // String drafts for validated inputs (commit onBlur/Enter, revert on Escape)
+  const [socksDraft, setSocksDraft] = useState(String(DEFAULT_PREFS.socksPort))
+  const [httpDraft, setHttpDraft] = useState(String(DEFAULT_PREFS.httpPort))
+  const [mtuDraft, setMtuDraft] = useState(String(DEFAULT_PREFS.tunMtu))
+  const [tunNameDraft, setTunNameDraft] = useState(DEFAULT_PREFS.tunName)
+  const [remoteDnsDraft, setRemoteDnsDraft] = useState(DEFAULT_PREFS.dns.remoteDns)
+  const [directDnsDraft, setDirectDnsDraft] = useState(DEFAULT_PREFS.dns.directDns)
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
 
-  const [statusMessage, setStatusMessage] = useState<string>(
-    'Каркас Noctis готов. Ядро Xray и парсер подключатся на Этапе 2.',
-  )
+  // Dialog states
   const [importOpen, setImportOpen] = useState(false)
   const [importText, setImportText] = useState('')
+  const [importFeedback, setImportFeedback] = useState<string | null>(null)
+  const [importing, setImporting] = useState(false)
+
+  const [subOpen, setSubOpen] = useState(false)
+  const [subName, setSubName] = useState('')
+  const [subUrl, setSubUrl] = useState('')
+  const [subViaTunnel, setSubViaTunnel] = useState(false)
+  const [subSubmitting, setSubSubmitting] = useState(false)
+  const [subFeedback, setSubFeedback] = useState<string | null>(null)
+
   const [ruleModalOpen, setRuleModalOpen] = useState(false)
   const [draftRuleName, setDraftRuleName] = useState('')
   const [draftRuleAction, setDraftRuleAction] = useState<RuleAction>('proxy')
@@ -98,31 +174,120 @@ export default function App() {
   const [draftProcInput, setDraftProcInput] = useState('')
 
   useEffect(() => {
-    void Promise.all([loadSettings(), loadAppInfo()]).then(([loaded, info]) => {
-      setSettings(loaded)
-      setAppInfo(info)
-      setSocksDraft(String(loaded.socksPort))
-      setHttpDraft(String(loaded.httpPort))
-      setMtuDraft(String(loaded.tunMtu))
-      setTunNameDraft(loaded.tunName)
+    let unlisten: (() => void) | null = null
+    let cancelled = false
+
+    void getBootstrapState().then((boot) => {
+      if (cancelled) return
+      setAppInfo(boot.info)
+      setPrefs(boot.prefs)
+      setServers(boot.servers)
+      setSubscriptions(boot.subscriptions)
+      setActiveServerId(boot.activeServerId)
+      setConnection(boot.connection)
+      setTraffic(boot.traffic)
+      setLogs(boot.logs)
+      setSocksDraft(String(boot.prefs.socksPort))
+      setHttpDraft(String(boot.prefs.httpPort))
+      setMtuDraft(String(boot.prefs.tunMtu))
+      setTunNameDraft(boot.prefs.tunName)
+      setRemoteDnsDraft(boot.prefs.dns.remoteDns)
+      setDirectDnsDraft(boot.prefs.dns.directDns)
+      if (boot.servers.length > 0) {
+        setStatusMessage(
+          boot.connection.connected
+            ? `Подключено (${boot.connection.proxyMode === 'system' ? 'System Proxy' : 'Manual'}).`
+            : 'Готов к подключению.',
+        )
+      }
       setReady(true)
     })
+
+    void subscribeCoreEvents({
+      onConnection: (status) => {
+        setConnection(status)
+        if (status.error) {
+          setBannerError(status.error)
+          setStatusMessage(status.error)
+        } else if (status.connected) {
+          setBannerError(null)
+          setStatusMessage(
+            `Подключено: ${status.serverName ?? ''} (${status.proxyMode === 'system' ? 'System Proxy' : 'Manual'}).`,
+          )
+        } else {
+          setStatusMessage('Отключено.')
+        }
+      },
+      onTraffic: (sample) => {
+        setTraffic(sample)
+        setSpeedHistory((prev) => [
+          ...prev.slice(1),
+          sample.downBps + sample.upBps,
+        ])
+      },
+      onLog: (entry) => {
+        setLogs((prev) => {
+          const next = [...prev, entry]
+          return next.length > 500 ? next.slice(next.length - 500) : next
+        })
+      },
+    }).then((fn) => {
+      if (cancelled) {
+        fn()
+      } else {
+        unlisten = fn
+      }
+    })
+
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
   }, [])
 
-  // Debounced persistence outside state updaters (StrictMode-safe)
+  // Keep ref synced for flush-on-unload without touching refs during render
+  useEffect(() => {
+    latestPrefsRef.current = prefs
+  }, [prefs])
+
+  // Debounced preferences persistence + immediate flush on window unload
   useEffect(() => {
     if (!ready || !dirtyRef.current) return
     const timer = window.setTimeout(() => {
       dirtyRef.current = false
-      void saveSettings(settings)
-        .then(() => setSaveError(null))
+      void savePreferences(prefs)
+        .then((nextConn) => {
+          setBannerError(null)
+          setConnection(nextConn)
+        })
         .catch((err: unknown) => {
-          setSaveError(typeof err === 'string' ? err : String(err))
+          setBannerError(extractErr(err))
         })
     }, 300)
     return () => window.clearTimeout(timer)
-  }, [ready, settings])
+  }, [ready, prefs])
 
+  useEffect(() => {
+    const flushOnExit = () => {
+      if (dirtyRef.current) {
+        dirtyRef.current = false
+        void savePreferences(latestPrefsRef.current)
+      }
+    }
+    window.addEventListener('beforeunload', flushOnExit)
+    return () => window.removeEventListener('beforeunload', flushOnExit)
+  }, [])
+
+  // Session duration ticker when connected
+  useEffect(() => {
+    if (!connection.connected) return
+    const id = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000))
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [connection.connected])
+
+  // Theme application
   useEffect(() => {
     const root = document.documentElement
     const applyTheme = (mode: ThemeMode) => {
@@ -131,17 +296,96 @@ export default function App() {
         (mode === 'system' && window.matchMedia('(prefers-color-scheme: light)').matches)
       root.classList.toggle('light', preferLight)
     }
-    applyTheme(settings.theme)
-    if (settings.theme !== 'system') return
+    applyTheme(prefs.theme)
+    if (prefs.theme !== 'system') return
     const mq = window.matchMedia('(prefers-color-scheme: light)')
     const onChange = () => applyTheme('system')
     mq.addEventListener('change', onChange)
     return () => mq.removeEventListener('change', onChange)
-  }, [settings.theme])
+  }, [prefs.theme])
 
-  function updateSettings(updater: (prev: NoctisSettings) => NoctisSettings) {
+  // Global Ctrl+V shortcut to open quick import with clipboard content
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'v') return
+      if (importOpen || subOpen || ruleModalOpen) return
+      const el = document.activeElement
+      if (
+        el &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          (el as HTMLElement).isContentEditable)
+      ) {
+        return
+      }
+      if (!navigator.clipboard?.readText) return
+      void navigator.clipboard.readText().then((clip) => {
+        const text = clip.trim()
+        if (!text) return
+        setImportText(text)
+        setImportFeedback(null)
+        setImportOpen(true)
+      })
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [importOpen, subOpen, ruleModalOpen])
+
+  // Auto-scroll logs when viewing Logs tab
+  useEffect(() => {
+    if (tab === 'logs') {
+      logsEndRef.current?.scrollIntoView({ behavior: 'auto' })
+    }
+  }, [tab, logs.length])
+
+  const activePreset = useMemo(
+    () => prefs.presets.find((p) => p.id === prefs.activePresetId) ?? prefs.presets[0],
+    [prefs.presets, prefs.activePresetId],
+  )
+
+  // Validate geosite:/geoip: tags in the active preset against actual .dat files
+  useEffect(() => {
+    if (!ready || !activePreset) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      void validatePresetGeo(activePreset.id)
+        .then((issues) => {
+          if (!cancelled) setGeoIssues(issues)
+        })
+        .catch(() => {
+          if (!cancelled) setGeoIssues([])
+        })
+    }, 350)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [ready, activePreset])
+
+  const invalidGeoTagSet = useMemo(
+    () => new Set(geoIssues.map((i) => `${i.ruleId}::${i.tag}`)),
+    [geoIssues],
+  )
+
+  const activeServer = useMemo(
+    () => servers.find((s) => s.id === activeServerId) ?? servers[0] ?? null,
+    [servers, activeServerId],
+  )
+
+  const filteredServers = useMemo(() => {
+    if (serverFilter === 'all') return servers
+    if (serverFilter === 'manual') return servers.filter((s) => s.subscriptionId === null)
+    return servers.filter((s) => s.subscriptionId === serverFilter)
+  }, [servers, serverFilter])
+
+  const filteredLogs = useMemo(() => {
+    if (logFilter === 'ALL') return logs
+    return logs.filter((l) => l.level === logFilter)
+  }, [logs, logFilter])
+
+  function updatePrefs(updater: (prev: Preferences) => Preferences) {
     dirtyRef.current = true
-    setSettings(updater)
+    setPrefs(updater)
   }
 
   function commitPort(field: 'socksPort' | 'httpPort', raw: string) {
@@ -152,7 +396,7 @@ export default function App() {
       setFieldErrors((prev) => ({ ...prev, [field]: 'Порт должен быть от 1 до 65535.' }))
       return
     }
-    const other = field === 'socksPort' ? settings.httpPort : settings.socksPort
+    const other = field === 'socksPort' ? prefs.httpPort : prefs.socksPort
     if (parsed === other) {
       setFieldErrors((prev) => ({ ...prev, [field]: 'SOCKS5 и HTTP порты не могут совпадать.' }))
       return
@@ -163,8 +407,8 @@ export default function App() {
       delete next.httpPort
       return next
     })
-    if (settings[field] !== parsed) {
-      updateSettings((prev) => ({ ...prev, [field]: parsed }))
+    if (prefs[field] !== parsed) {
+      updatePrefs((prev) => ({ ...prev, [field]: parsed }))
     }
   }
 
@@ -181,8 +425,8 @@ export default function App() {
       delete next.tunMtu
       return next
     })
-    if (settings.tunMtu !== parsed) {
-      updateSettings((prev) => ({ ...prev, tunMtu: parsed }))
+    if (prefs.tunMtu !== parsed) {
+      updatePrefs((prev) => ({ ...prev, tunMtu: parsed }))
     }
   }
 
@@ -200,50 +444,208 @@ export default function App() {
       delete next.tunName
       return next
     })
-    if (settings.tunName !== trimmed) {
-      updateSettings((prev) => ({ ...prev, tunName: trimmed }))
+    if (prefs.tunName !== trimmed) {
+      updatePrefs((prev) => ({ ...prev, tunName: trimmed }))
     }
   }
 
-  const activePreset = useMemo(
-    () =>
-      settings.presets.find((p) => p.id === settings.activePresetId) ?? settings.presets[0],
-    [settings.presets, settings.activePresetId],
-  )
-
-  const activeServer = useMemo(
-    () =>
-      settings.servers.find((s) => s.id === settings.activeServerId) ??
-      settings.servers[0] ??
-      null,
-    [settings.servers, settings.activeServerId],
-  )
+  function commitDns(field: 'remoteDns' | 'directDns', raw: string) {
+    const trimmed = raw.trim()
+    if (!trimmed || /\s/.test(trimmed)) {
+      setFieldErrors((prev) => ({
+        ...prev,
+        [field]: 'Укажите IP, хост или https://-адрес DoH без пробелов.',
+      }))
+      return
+    }
+    setFieldErrors((prev) => {
+      const next = { ...prev }
+      delete next[field]
+      return next
+    })
+    if (prefs.dns[field] !== trimmed) {
+      updatePrefs((prev) => ({ ...prev, dns: { ...prev.dns, [field]: trimmed } }))
+    }
+  }
 
   function cycleTheme() {
     const order: ThemeMode[] = ['dark', 'light', 'system']
-    const next = order[(order.indexOf(settings.theme) + 1) % order.length]
-    updateSettings((prev) => ({ ...prev, theme: next }))
+    const next = order[(order.indexOf(prefs.theme) + 1) % order.length]
+    updatePrefs((prev) => ({ ...prev, theme: next }))
   }
 
   function setProxyMode(mode: ProxyMode) {
-    updateSettings((prev) => ({ ...prev, proxyMode: mode }))
     if (mode === 'tun') {
       setStatusMessage('Режим TUN будет подключён на Этапе 3 (потребуются права администратора).')
+      return
+    }
+    updatePrefs((prev) => ({ ...prev, proxyMode: mode }))
+  }
+
+  async function handleToggleConnection() {
+    if (connecting) return
+    setConnecting(true)
+    setBannerError(null)
+    try {
+      // Flush any unsaved preferences before connecting so Xray uses latest ports/rules/DNS.
+      if (dirtyRef.current) {
+        dirtyRef.current = false
+        await savePreferences(prefs)
+      }
+      if (connection.connected) {
+        const next = await disconnectCore()
+        setConnection(next)
+        setStatusMessage('Отключено.')
+      } else {
+        setStatusMessage('Запуск Xray-core...')
+        const next = await connectCore()
+        setConnection(next)
+        setStatusMessage(
+          `Подключено: ${next.serverName ?? ''} (${next.proxyMode === 'system' ? 'System Proxy' : 'Manual'}).`,
+        )
+      }
+    } catch (err) {
+      const msg = extractErr(err)
+      setBannerError(msg)
+      setStatusMessage(msg)
+    } finally {
+      setConnecting(false)
     }
   }
 
-  function deleteProfile(id: string) {
-    updateSettings((prev) => {
-      const servers = prev.servers.filter((s) => s.id !== id)
-      const activeServerId =
-        prev.activeServerId === id ? (servers[0]?.id ?? null) : prev.activeServerId
-      return { ...prev, servers, activeServerId }
-    })
+  async function handleSelectServer(id: string) {
+    setActiveServerId(id)
+    try {
+      const next = await selectServer(id)
+      setConnection(next)
+      setBannerError(null)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    }
+  }
+
+  async function handleDeleteServer(id: string) {
+    try {
+      const res = await deleteServer(id)
+      setServers(res.servers)
+      setActiveServerId(res.activeServerId)
+      setConnection(res.connection)
+      setBannerError(null)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    }
+  }
+
+  async function handleImportSubmit() {
+    if (!importText.trim() || importing) return
+    setImporting(true)
+    setImportFeedback(null)
+    try {
+      const res = await importConfigs(importText)
+      setServers(res.servers)
+      setActiveServerId(res.activeServerId)
+      setBannerError(null)
+      if (res.errors.length > 0) {
+        setImportFeedback(
+          `Добавлено профилей: ${res.importedCount}. Пропущено с ошибками:\n${res.errors.join('\n')}`,
+        )
+      } else {
+        setImportText('')
+        setImportOpen(false)
+        setStatusMessage(`Импортировано профилей: ${res.importedCount}.`)
+      }
+    } catch (err) {
+      setImportFeedback(extractErr(err))
+    } finally {
+      setImporting(false)
+    }
+  }
+
+  async function handleAddSubscription() {
+    if (!subUrl.trim() || subSubmitting) return
+    setSubSubmitting(true)
+    setSubFeedback(null)
+    try {
+      const res = await addSubscription(subName, subUrl, subViaTunnel)
+      setSubscriptions(res.subscriptions)
+      setServers(res.servers)
+      setActiveServerId(res.activeServerId)
+      setBannerError(res.warning)
+      if (res.errors.length > 0) {
+        setSubFeedback(
+          `Подписка добавлена (${res.importedCount} серверов). Ошибки строк:\n${res.errors.join('\n')}`,
+        )
+      } else {
+        setSubName('')
+        setSubUrl('')
+        setSubViaTunnel(false)
+        setSubOpen(false)
+        setStatusMessage(`Подписка добавлена (${res.importedCount} серверов).`)
+      }
+    } catch (err) {
+      setSubFeedback(extractErr(err))
+    } finally {
+      setSubSubmitting(false)
+    }
+  }
+
+  async function handleRefreshSubscription(id: string) {
+    if (refreshingSubId) return
+    setRefreshingSubId(id)
+    setBannerError(null)
+    try {
+      const res = await refreshSubscription(id)
+      setSubscriptions(res.subscriptions)
+      setServers(res.servers)
+      setActiveServerId(res.activeServerId)
+      if (res.warning) setBannerError(res.warning)
+      setStatusMessage(`Подписка обновлена (${res.importedCount} серверов).`)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    } finally {
+      setRefreshingSubId(null)
+    }
+  }
+
+  async function handleToggleSubViaTunnel(id: string, viaTunnel: boolean) {
+    try {
+      const updated = await setSubscriptionViaTunnel(id, viaTunnel)
+      setSubscriptions(updated)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    }
+  }
+
+  async function handleDeleteSubscription(id: string) {
+    try {
+      const res = await deleteSubscription(id)
+      setSubscriptions(res.subscriptions)
+      setServers(res.servers)
+      setActiveServerId(res.activeServerId)
+      if (res.connection) setConnection(res.connection)
+      if (serverFilter === id) setServerFilter('all')
+    } catch (err) {
+      setBannerError(extractErr(err))
+    }
+  }
+
+  async function handleTestDelays() {
+    if (testingDelays || servers.length === 0) return
+    setTestingDelays(true)
+    setBannerError(null)
+    try {
+      const updated = await testAllDelays()
+      setServers(updated)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    } finally {
+      setTestingDelays(false)
+    }
   }
 
   function addPreset() {
     const id = `custom-${crypto.randomUUID()}`
-    updateSettings((prev) => ({
+    updatePrefs((prev) => ({
       ...prev,
       activePresetId: id,
       presets: [
@@ -263,7 +665,7 @@ export default function App() {
 
   function deleteActivePreset() {
     if (!activePreset || activePreset.builtin) return
-    updateSettings((prev) => {
+    updatePrefs((prev) => {
       const presets = prev.presets.filter((p) => p.id !== activePreset.id)
       return { ...prev, presets, activePresetId: presets[0]?.id ?? 'bypass-ru' }
     })
@@ -292,7 +694,7 @@ export default function App() {
       ips,
       processes: draftProcesses,
     }
-    updateSettings((prev) => ({
+    updatePrefs((prev) => ({
       ...prev,
       presets: prev.presets.map((p) =>
         p.id === activePreset.id ? { ...p, rules: [...p.rules, newRule] } : p,
@@ -306,7 +708,7 @@ export default function App() {
   }
 
   function moveRule(ruleId: string, dir: -1 | 1) {
-    updateSettings((prev) => ({
+    updatePrefs((prev) => ({
       ...prev,
       presets: prev.presets.map((p) => {
         if (p.id !== activePreset.id) return p
@@ -321,7 +723,7 @@ export default function App() {
   }
 
   function toggleRule(ruleId: string, enabled: boolean) {
-    updateSettings((prev) => ({
+    updatePrefs((prev) => ({
       ...prev,
       presets: prev.presets.map((p) =>
         p.id === activePreset.id
@@ -332,7 +734,7 @@ export default function App() {
   }
 
   function deleteRule(ruleId: string) {
-    updateSettings((prev) => ({
+    updatePrefs((prev) => ({
       ...prev,
       presets: prev.presets.map((p) =>
         p.id === activePreset.id
@@ -342,8 +744,19 @@ export default function App() {
     }))
   }
 
+  const sparklinePoints = useMemo(() => {
+    const max = Math.max(...speedHistory, 1024)
+    return speedHistory
+      .map((val, idx) => {
+        const x = (idx / (SPARKLINE_POINTS - 1)) * 100
+        const y = 26 - (val / max) * 22
+        return `${x.toFixed(1)},${y.toFixed(1)}`
+      })
+      .join(' ')
+  }, [speedHistory])
+
   const ThemeIcon =
-    settings.theme === 'dark' ? Moon : settings.theme === 'light' ? Sun : Monitor
+    prefs.theme === 'dark' ? Moon : prefs.theme === 'light' ? Sun : Monitor
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -365,7 +778,7 @@ export default function App() {
             variant="outline"
             size="icon"
             onClick={cycleTheme}
-            title={`Тема: ${settings.theme}`}
+            title={`Тема: ${prefs.theme}`}
             aria-label="Переключить тему"
           >
             <ThemeIcon />
@@ -391,7 +804,7 @@ export default function App() {
                 <span className="truncate">{label}</span>
                 {id === 'servers' ? (
                   <span className="ml-auto rounded-md bg-elevated px-1.5 py-0.5 font-mono-num text-xs text-muted-foreground">
-                    {settings.servers.length}
+                    {servers.length}
                   </span>
                 ) : null}
               </button>
@@ -400,14 +813,21 @@ export default function App() {
         </nav>
 
         <div className="flex flex-col gap-2.5 border-t border-border p-3">
-          <Button variant="outline" className="w-full" onClick={() => setImportOpen(true)}>
+          <Button
+            variant="outline"
+            className="w-full"
+            onClick={() => {
+              setImportFeedback(null)
+              setImportOpen(true)
+            }}
+          >
             <ClipboardPaste />
             Вставить конфиг
           </Button>
           <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
             <span>SOCKS / HTTP</span>
             <span className="font-mono-num">
-              {settings.socksPort} / {settings.httpPort}
+              {prefs.socksPort} / {prefs.httpPort}
             </span>
           </div>
         </div>
@@ -418,8 +838,17 @@ export default function App() {
         {/* Top bar — exact h-14 height aligned with sidebar header */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-5">
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="size-2.5 shrink-0 rounded-full bg-muted-foreground" />
-            <span className="truncate text-sm font-medium">Отключено</span>
+            <span
+              className={cn(
+                'size-2.5 shrink-0 rounded-full transition-colors',
+                connection.connected ? 'bg-primary' : 'bg-muted-foreground',
+              )}
+            />
+            <span className="truncate text-sm font-medium">
+              {connection.connected
+                ? `Подключено · ${connection.serverName ?? ''}`
+                : 'Отключено'}
+            </span>
             <Badge variant="muted" className="hidden sm:inline-flex">
               v{appInfo.version}
               {appInfo.isPortable ? ' · Portable' : ''}
@@ -438,7 +867,7 @@ export default function App() {
                 ['manual', 'Manual'],
               ] as const
             ).map(([mode, label]) => {
-              const active = settings.proxyMode === mode
+              const active = prefs.proxyMode === mode
               return (
                 <button
                   key={mode}
@@ -458,14 +887,25 @@ export default function App() {
           </div>
         </header>
 
-        {/* Startup / Save error banner */}
-        {appInfo.startupWarning || saveError ? (
+        {/* Startup / Runtime error banner */}
+        {appInfo.startupWarning || bannerError ? (
           <div
             role="alert"
-            className="flex items-start gap-2.5 border-b border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] px-5 py-2.5 text-xs text-destructive"
+            className="flex items-start justify-between gap-2.5 border-b border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] px-5 py-2.5 text-xs text-destructive"
           >
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-            <span>{saveError ?? appInfo.startupWarning}</span>
+            <div className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <span>{bannerError ?? appInfo.startupWarning}</span>
+            </div>
+            {bannerError ? (
+              <button
+                type="button"
+                onClick={() => setBannerError(null)}
+                className="shrink-0 font-medium underline cursor-pointer"
+              >
+                Скрыть
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -473,7 +913,13 @@ export default function App() {
         {tab === 'connect' ? (
           <section className="flex flex-1 flex-col justify-between gap-6 overflow-y-auto p-6">
             <div className="flex flex-1 flex-col items-center justify-center gap-5">
-              <div className="relative flex size-44 items-center justify-center">
+              <div
+                className={cn(
+                  'relative flex size-44 items-center justify-center',
+                  connection.connected && 'core-connected',
+                  connecting && 'core-connecting',
+                )}
+              >
                 <svg
                   className="pointer-events-none absolute inset-0 size-full -rotate-90"
                   viewBox="0 0 176 176"
@@ -500,25 +946,47 @@ export default function App() {
                 </svg>
                 <button
                   type="button"
-                  onClick={() =>
-                    setStatusMessage(
-                      activeServer
-                        ? 'Запуск Xray-core подключается на Этапе 2.'
-                        : 'Сначала добавьте профиль сервера через «Вставить конфиг».',
-                    )
-                  }
-                  className="btn-tactile flex size-32 flex-col items-center justify-center gap-1.5 rounded-full border border-border-strong bg-card cursor-pointer hover:border-turq-border"
+                  disabled={connecting}
+                  onClick={() => void handleToggleConnection()}
+                  className={cn(
+                    'btn-tactile flex size-32 flex-col items-center justify-center gap-1.5 rounded-full border bg-card cursor-pointer disabled:opacity-70',
+                    connection.connected
+                      ? 'border-turq-border bg-turq-soft'
+                      : 'border-border-strong hover:border-turq-border',
+                  )}
                 >
-                  <Power className="size-8 text-foreground" />
-                  <span className="text-xs font-medium text-muted-foreground">Подключить</span>
+                  {connecting ? (
+                    <Loader2 className="size-8 animate-spin text-turq-text" />
+                  ) : (
+                    <Power
+                      className={cn(
+                        'size-8',
+                        connection.connected ? 'text-turq-text' : 'text-foreground',
+                      )}
+                    />
+                  )}
+                  <span
+                    className={cn(
+                      'text-xs font-medium',
+                      connection.connected ? 'text-turq-text' : 'text-muted-foreground',
+                    )}
+                  >
+                    {connecting
+                      ? 'Запуск...'
+                      : connection.connected
+                        ? 'Отключить'
+                        : 'Подключить'}
+                  </span>
                 </button>
               </div>
 
               <div className="flex flex-col items-center gap-1 text-center">
                 <div className="font-mono-num text-2xl font-semibold tracking-tight">
-                  00:00:00
+                  {connection.connected
+                    ? formatDuration(connection.startedAt, nowSec)
+                    : '00:00:00'}
                 </div>
-                <div className="text-xs text-muted-foreground">{statusMessage}</div>
+                <div className="max-w-md text-xs text-muted-foreground">{statusMessage}</div>
               </div>
 
               <div className="flex w-full max-w-md items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5">
@@ -526,9 +994,7 @@ export default function App() {
                   {activeServer ? (
                     <>
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium">
-                          {activeServer.name}
-                        </span>
+                        <span className="truncate text-sm font-medium">{activeServer.name}</span>
                         <ProtocolBadges
                           protocol={activeServer.protocol}
                           security={activeServer.security}
@@ -536,13 +1002,18 @@ export default function App() {
                       </div>
                       <span className="truncate font-mono-num text-xs text-muted-foreground">
                         {activeServer.address}:{activeServer.port}
+                        {activeServer.pingMs !== null
+                          ? activeServer.pingMs < 0
+                            ? ' · таймаут'
+                            : ` · ${activeServer.pingMs} ms`
+                          : ''}
                       </span>
                     </>
                   ) : (
                     <>
                       <span className="text-sm font-medium">Профиль не выбран</span>
                       <span className="text-xs text-muted-foreground">
-                        Вставьте ссылку vless://, vmess://, trojan://, ss:// или JSON
+                        Вставьте ссылку vless://, vmess://, trojan://, ss:// или JSON (Ctrl+V)
                       </span>
                     </>
                   )}
@@ -557,11 +1028,28 @@ export default function App() {
               <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
                   <span>Трафик</span>
-                  <span className="font-mono-num text-turq-text">0 KB/s</span>
+                  <span className="font-mono-num text-turq-text">
+                    {formatSpeed(traffic.downBps + traffic.upBps)}
+                  </span>
                 </div>
+                <svg
+                  viewBox="0 0 100 28"
+                  preserveAspectRatio="none"
+                  className="h-7 w-full"
+                  aria-hidden="true"
+                >
+                  <polyline
+                    fill="none"
+                    stroke="var(--turq)"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    points={sparklinePoints}
+                  />
+                </svg>
                 <div className="flex items-center justify-between font-mono-num text-xs text-muted-foreground">
-                  <span>↓ 0.0 MB</span>
-                  <span>↑ 0.0 MB</span>
+                  <span>↓ {formatBytes(traffic.totalDown)}</span>
+                  <span>↑ {formatBytes(traffic.totalUp)}</span>
                 </div>
               </div>
 
@@ -587,7 +1075,14 @@ export default function App() {
                 <span className="text-xs text-muted-foreground">
                   URI, подписка или сырой Xray JSON
                 </span>
-                <Button size="sm" className="w-full" onClick={() => setImportOpen(true)}>
+                <Button
+                  size="sm"
+                  className="w-full"
+                  onClick={() => {
+                    setImportFeedback(null)
+                    setImportOpen(true)
+                  }}
+                >
                   Вставить конфиг
                 </Button>
               </div>
@@ -595,58 +1090,186 @@ export default function App() {
           </section>
         ) : null}
 
-        {/* View 2: Servers */}
+        {/* View 2: Servers & Subscriptions */}
         {tab === 'servers' ? (
           <section className="flex flex-1 flex-col gap-4 overflow-y-auto p-6">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-col gap-0.5">
                 <h2 className="text-base font-semibold">Серверы и подписки</h2>
                 <p className="text-xs text-muted-foreground">
-                  Управление профилями VLESS, VMess, Trojan, Shadowsocks и подписками.
+                  Профили VLESS, VMess, Trojan, Shadowsocks, подписки и замер Real Delay.
                 </p>
               </div>
               <div className="flex items-center gap-2">
-                <Button variant="outline" size="sm" disabled>
-                  Проверить пинг
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={testingDelays || servers.length === 0}
+                  onClick={() => void handleTestDelays()}
+                >
+                  <RefreshCw className={cn(testingDelays && 'animate-spin')} />
+                  {testingDelays ? 'Замер...' : 'Проверить пинг'}
                 </Button>
-                <Button size="sm" onClick={() => setImportOpen(true)}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setSubFeedback(null)
+                    setSubOpen(true)
+                  }}
+                >
+                  <Link2 />
+                  Подписка
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setImportFeedback(null)
+                    setImportOpen(true)
+                  }}
+                >
                   <Plus />
                   Вставить конфиг
                 </Button>
               </div>
             </div>
 
+            {subscriptions.length > 0 ? (
+              <div className="flex flex-col gap-2.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      ['all', `Все (${servers.length})`],
+                      [
+                        'manual',
+                        `Вручную (${servers.filter((s) => s.subscriptionId === null).length})`,
+                      ],
+                      ...subscriptions.map(
+                        (sub) =>
+                          [
+                            sub.id,
+                            `${sub.name} (${servers.filter((s) => s.subscriptionId === sub.id).length})`,
+                          ] as const,
+                      ),
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setServerFilter(id)}
+                      className={cn(
+                        'h-7 rounded-lg border px-2.5 text-xs font-medium cursor-pointer transition-colors',
+                        serverFilter === id
+                          ? 'border-turq-border bg-turq-soft text-turq-text'
+                          : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                  {subscriptions.map((sub) => {
+                    const used = (sub.upload ?? 0) + (sub.download ?? 0)
+                    const expireStr = formatExpireDate(sub.expire)
+                    return (
+                      <div
+                        key={sub.id}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5"
+                      >
+                        <div className="flex min-w-0 flex-col gap-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-sm font-medium">{sub.name}</span>
+                            <span className="truncate font-mono-num text-xs text-muted-foreground">
+                              {sub.host}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 font-mono-num text-xs text-muted-foreground">
+                            {sub.total ? (
+                              <span>
+                                {formatBytes(used)} / {formatBytes(sub.total)}
+                              </span>
+                            ) : null}
+                            {expireStr ? <span>до {expireStr}</span> : null}
+                            {sub.updateIntervalHours ? (
+                              <span>каждые {sub.updateIntervalHours}ч</span>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                            <span>Через туннель</span>
+                            <Switch
+                              checked={sub.viaTunnel}
+                              onCheckedChange={(v) => void handleToggleSubViaTunnel(sub.id, v)}
+                            />
+                          </label>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            disabled={refreshingSubId !== null}
+                            aria-label={`Обновить подписку ${sub.name}`}
+                            onClick={() => void handleRefreshSubscription(sub.id)}
+                          >
+                            <RefreshCw
+                              className={cn(refreshingSubId === sub.id && 'animate-spin')}
+                            />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`Удалить подписку ${sub.name}`}
+                            onClick={() => void handleDeleteSubscription(sub.id)}
+                            className="text-muted-foreground hover:text-destructive"
+                          >
+                            <Trash2 />
+                          </Button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            ) : null}
+
             <div className="overflow-hidden rounded-xl border border-border bg-card">
               <table className="w-full table-fixed border-collapse text-left">
                 <thead>
                   <tr className="border-b border-border text-xs text-muted-foreground">
-                    <th className="w-[34%] px-4 py-2.5 font-medium">Профиль</th>
-                    <th className="w-[24%] px-3 py-2.5 font-medium">Протокол</th>
-                    <th className="w-[24%] px-3 py-2.5 font-medium">Адрес</th>
-                    <th className="w-[10%] px-3 py-2.5 text-right font-medium">Пинг</th>
+                    <th className="w-[32%] px-4 py-2.5 font-medium">Профиль</th>
+                    <th className="w-[26%] px-3 py-2.5 font-medium">Протокол</th>
+                    <th className="w-[22%] px-3 py-2.5 font-medium">Адрес</th>
+                    <th className="w-[12%] px-3 py-2.5 text-right font-medium">Real Delay</th>
                     <th className="w-[8%] px-4 py-2.5 text-right font-medium">Удал.</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border text-sm">
-                  {settings.servers.length === 0 ? (
+                  {filteredServers.length === 0 ? (
                     <tr>
                       <td
                         colSpan={5}
                         className="px-4 py-10 text-center text-xs text-muted-foreground"
                       >
-                        Список серверов пуст. Нажмите «Вставить конфиг», чтобы добавить профиль
-                        (полный парсер URI/JSON подключается на Этапе 2).
+                        Список серверов пуст. Нажмите «Вставить конфиг» (или Ctrl+V), чтобы
+                        импортировать vless://, vmess://, trojan://, ss:// или Xray JSON.
                       </td>
                     </tr>
                   ) : (
-                    settings.servers.map((srv) => {
+                    filteredServers.map((srv) => {
                       const active = srv.id === activeServer?.id
+                      const pingClass =
+                        srv.pingMs === null
+                          ? 'text-muted-foreground'
+                          : srv.pingMs < 0
+                            ? 'text-destructive'
+                            : srv.pingMs < 200
+                              ? 'text-turq-text'
+                              : 'text-warn'
                       return (
                         <tr
                           key={srv.id}
-                          onClick={() =>
-                            updateSettings((prev) => ({ ...prev, activeServerId: srv.id }))
-                          }
+                          onClick={() => void handleSelectServer(srv.id)}
                           className={cn(
                             'cursor-pointer transition-colors',
                             active ? 'bg-turq-soft' : 'hover:bg-elevated',
@@ -654,13 +1277,22 @@ export default function App() {
                         >
                           <td className="truncate px-4 py-3 font-medium">{srv.name}</td>
                           <td className="px-3 py-3">
-                            <ProtocolBadges protocol={srv.protocol} security={srv.security} />
+                            <div className="flex flex-wrap items-center gap-1">
+                              <ProtocolBadges protocol={srv.protocol} security={srv.security} />
+                              {srv.transport !== 'TCP' && srv.transport !== srv.security ? (
+                                <Badge variant="muted">{srv.transport}</Badge>
+                              ) : null}
+                            </div>
                           </td>
                           <td className="truncate px-3 py-3 font-mono-num text-xs text-muted-foreground">
                             {srv.address}:{srv.port}
                           </td>
-                          <td className="px-3 py-3 text-right font-mono-num text-xs text-turq-text">
-                            {srv.pingMs !== null ? `${srv.pingMs} ms` : '—'}
+                          <td className={cn('px-3 py-3 text-right font-mono-num text-xs', pingClass)}>
+                            {srv.pingMs === null
+                              ? '—'
+                              : srv.pingMs < 0
+                                ? 'Таймаут'
+                                : `${srv.pingMs} ms`}
                           </td>
                           <td className="px-4 py-3 text-right">
                             <Button
@@ -669,7 +1301,7 @@ export default function App() {
                               aria-label={`Удалить профиль ${srv.name}`}
                               onClick={(e) => {
                                 e.stopPropagation()
-                                deleteProfile(srv.id)
+                                void handleDeleteServer(srv.id)
                               }}
                               className="text-muted-foreground hover:text-destructive"
                             >
@@ -706,14 +1338,14 @@ export default function App() {
             <div className="grid grid-cols-12 items-start gap-4">
               {/* Presets column */}
               <div className="col-span-4 flex flex-col gap-2">
-                {settings.presets.map((preset) => {
+                {prefs.presets.map((preset) => {
                   const active = preset.id === activePreset.id
                   return (
                     <button
                       key={preset.id}
                       type="button"
                       onClick={() =>
-                        updateSettings((prev) => ({ ...prev, activePresetId: preset.id }))
+                        updatePrefs((prev) => ({ ...prev, activePresetId: preset.id }))
                       }
                       className={cn(
                         'btn-tactile flex flex-col gap-1 rounded-xl border p-3 text-left cursor-pointer',
@@ -759,13 +1391,29 @@ export default function App() {
                   </div>
                 </div>
 
+                {geoIssues.length > 0 ? (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2 rounded-lg border border-[rgba(248,113,113,0.34)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+                  >
+                    <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                    <span>
+                      Неизвестные теги в текущей geo-базе:{' '}
+                      <span className="font-mono-num">
+                        {geoIssues.map((i) => i.tag).join(', ')}
+                      </span>
+                      . Удалите их или выберите расширенную базу.
+                    </span>
+                  </div>
+                ) : null}
+
                 <div className="grid grid-cols-2 gap-3">
                   <div className="flex flex-col gap-1.5">
                     <span className="text-xs text-muted-foreground">DomainStrategy</span>
                     <Select
                       value={activePreset.domainStrategy}
                       onValueChange={(val) =>
-                        updateSettings((prev) => ({
+                        updatePrefs((prev) => ({
                           ...prev,
                           presets: prev.presets.map((p) =>
                             p.id === activePreset.id
@@ -795,7 +1443,7 @@ export default function App() {
                     <Select
                       value={activePreset.defaultOutbound}
                       onValueChange={(val) =>
-                        updateSettings((prev) => ({
+                        updatePrefs((prev) => ({
                           ...prev,
                           presets: prev.presets.map((p) =>
                             p.id === activePreset.id
@@ -888,12 +1536,22 @@ export default function App() {
 
                         <div className="flex flex-wrap gap-1.5">
                           {rule.domains.map((d) => (
-                            <Badge key={`d-${d}`} variant="muted">
+                            <Badge
+                              key={`d-${d}`}
+                              variant={
+                                invalidGeoTagSet.has(`${rule.id}::${d}`) ? 'destructive' : 'muted'
+                              }
+                            >
                               dom: {d}
                             </Badge>
                           ))}
                           {rule.ips.map((ip) => (
-                            <Badge key={`ip-${ip}`} variant="muted">
+                            <Badge
+                              key={`ip-${ip}`}
+                              variant={
+                                invalidGeoTagSet.has(`${rule.id}::${ip}`) ? 'destructive' : 'muted'
+                              }
+                            >
                               ip: {ip}
                             </Badge>
                           ))}
@@ -911,7 +1569,7 @@ export default function App() {
             </div>
 
             {/* DNS Card */}
-            <div className="grid grid-cols-3 items-end gap-4 rounded-xl border border-border bg-card p-4">
+            <div className="grid grid-cols-3 items-start gap-4 rounded-xl border border-border bg-card p-4">
               <div className="flex flex-col gap-1.5">
                 <label
                   htmlFor="remote-dns"
@@ -921,15 +1579,26 @@ export default function App() {
                 </label>
                 <Input
                   id="remote-dns"
+                  aria-invalid={Boolean(fieldErrors.remoteDns)}
                   className="font-mono-num"
-                  value={settings.dns.remoteDns}
-                  onChange={(e) =>
-                    updateSettings((prev) => ({
-                      ...prev,
-                      dns: { ...prev.dns, remoteDns: e.target.value },
-                    }))
-                  }
+                  value={remoteDnsDraft}
+                  onChange={(e) => setRemoteDnsDraft(e.target.value)}
+                  onBlur={() => commitDns('remoteDns', remoteDnsDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitDns('remoteDns', remoteDnsDraft)
+                    if (e.key === 'Escape') {
+                      setRemoteDnsDraft(prefs.dns.remoteDns)
+                      setFieldErrors((prev) => {
+                        const next = { ...prev }
+                        delete next.remoteDns
+                        return next
+                      })
+                    }
+                  }}
                 />
+                {fieldErrors.remoteDns ? (
+                  <span className="text-xs text-destructive">{fieldErrors.remoteDns}</span>
+                ) : null}
               </div>
 
               <div className="flex flex-col gap-1.5">
@@ -941,26 +1610,37 @@ export default function App() {
                 </label>
                 <Input
                   id="direct-dns"
+                  aria-invalid={Boolean(fieldErrors.directDns)}
                   className="font-mono-num"
-                  value={settings.dns.directDns}
-                  onChange={(e) =>
-                    updateSettings((prev) => ({
-                      ...prev,
-                      dns: { ...prev.dns, directDns: e.target.value },
-                    }))
-                  }
+                  value={directDnsDraft}
+                  onChange={(e) => setDirectDnsDraft(e.target.value)}
+                  onBlur={() => commitDns('directDns', directDnsDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitDns('directDns', directDnsDraft)
+                    if (e.key === 'Escape') {
+                      setDirectDnsDraft(prefs.dns.directDns)
+                      setFieldErrors((prev) => {
+                        const next = { ...prev }
+                        delete next.directDns
+                        return next
+                      })
+                    }
+                  }}
                 />
+                {fieldErrors.directDns ? (
+                  <span className="text-xs text-destructive">{fieldErrors.directDns}</span>
+                ) : null}
               </div>
 
-              <div className="flex h-9 items-center justify-between gap-3">
+              <div className="flex h-9 items-center justify-between gap-3 pt-5">
                 <div className="flex flex-col">
                   <span className="text-xs font-medium">FakeIP (TUN)</span>
                   <span className="text-xs text-muted-foreground">Сброс DNS-кэша при выходе</span>
                 </div>
                 <Switch
-                  checked={settings.dns.fakeIp}
+                  checked={prefs.dns.fakeIp}
                   onCheckedChange={(v) =>
-                    updateSettings((prev) => ({
+                    updatePrefs((prev) => ({
                       ...prev,
                       dns: { ...prev.dns, fakeIp: v },
                     }))
@@ -993,9 +1673,9 @@ export default function App() {
                   <span className="text-xs text-muted-foreground">Источник geo-баз</span>
                   <div className="flex items-center gap-2">
                     <Select
-                      value={settings.geoSource}
+                      value={prefs.geoSource}
                       onValueChange={(v) =>
-                        updateSettings((prev) => ({ ...prev, geoSource: v as GeoSource }))
+                        updatePrefs((prev) => ({ ...prev, geoSource: v as GeoSource }))
                       }
                     >
                       <SelectTrigger>
@@ -1033,7 +1713,7 @@ export default function App() {
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') commitPort('socksPort', socksDraft)
                         if (e.key === 'Escape') {
-                          setSocksDraft(String(settings.socksPort))
+                          setSocksDraft(String(prefs.socksPort))
                           setFieldErrors((prev) => {
                             const next = { ...prev }
                             delete next.socksPort
@@ -1061,7 +1741,7 @@ export default function App() {
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') commitPort('httpPort', httpDraft)
                         if (e.key === 'Escape') {
-                          setHttpDraft(String(settings.httpPort))
+                          setHttpDraft(String(prefs.httpPort))
                           setFieldErrors((prev) => {
                             const next = { ...prev }
                             delete next.httpPort
@@ -1079,20 +1759,20 @@ export default function App() {
                 <SettingRow
                   title="Разрешить подключения из LAN"
                   desc="Открывает прокси в локальной сети (учтите Брандмауэр Windows)"
-                  checked={settings.allowLan}
-                  onChange={(v) => updateSettings((prev) => ({ ...prev, allowLan: v }))}
+                  checked={prefs.allowLan}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, allowLan: v }))}
                 />
                 <SettingRow
                   title="Mux (мультиплексирование)"
                   desc="Отключается автоматически для XTLS Vision"
-                  checked={settings.muxEnabled}
-                  onChange={(v) => updateSettings((prev) => ({ ...prev, muxEnabled: v }))}
+                  checked={prefs.muxEnabled}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, muxEnabled: v }))}
                 />
                 <SettingRow
                   title="TLS Fragment"
                   desc="Выключено по умолчанию — применяется к соединению до сервера"
-                  checked={settings.tlsFragment}
-                  onChange={(v) => updateSettings((prev) => ({ ...prev, tlsFragment: v }))}
+                  checked={prefs.tlsFragment}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, tlsFragment: v }))}
                 />
               </div>
 
@@ -1115,7 +1795,7 @@ export default function App() {
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') commitTunName(tunNameDraft)
                         if (e.key === 'Escape') {
-                          setTunNameDraft(settings.tunName)
+                          setTunNameDraft(prefs.tunName)
                           setFieldErrors((prev) => {
                             const next = { ...prev }
                             delete next.tunName
@@ -1143,7 +1823,7 @@ export default function App() {
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') commitMtu(mtuDraft)
                         if (e.key === 'Escape') {
-                          setMtuDraft(String(settings.tunMtu))
+                          setMtuDraft(String(prefs.tunMtu))
                           setFieldErrors((prev) => {
                             const next = { ...prev }
                             delete next.tunMtu
@@ -1161,39 +1841,33 @@ export default function App() {
                 <SettingRow
                   title="Защита от утечек WFP (dns, misconfigtun)"
                   desc="Может мешать NAT VM, captive portal и другим VPN"
-                  checked={settings.tunWfpBlockLeak}
-                  onChange={(v) =>
-                    updateSettings((prev) => ({ ...prev, tunWfpBlockLeak: v }))
-                  }
+                  checked={prefs.tunWfpBlockLeak}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, tunWfpBlockLeak: v }))}
                 />
                 <SettingRow
                   title="Автоповышение прав при старте в TUN"
                   desc="Запрашивает UAC при запуске, если выбран режим TUN"
-                  checked={settings.tunAutoElevate}
-                  onChange={(v) =>
-                    updateSettings((prev) => ({ ...prev, tunAutoElevate: v }))
-                  }
+                  checked={prefs.tunAutoElevate}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, tunAutoElevate: v }))}
                 />
                 <SettingRow
                   title="Kill Switch (только в TUN)"
                   desc="Динамическая WFP-сессия: блокирует трафик при обрыве xray.exe"
-                  checked={settings.killSwitch}
-                  disabled={settings.proxyMode !== 'tun'}
-                  onChange={(v) => updateSettings((prev) => ({ ...prev, killSwitch: v }))}
+                  checked={prefs.killSwitch}
+                  disabled={prefs.proxyMode !== 'tun'}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, killSwitch: v }))}
                 />
                 <SettingRow
                   title="Сворачивать в трей при закрытии"
                   desc="Откат прокси происходит только при выходе из приложения"
-                  checked={settings.minimizeToTray}
-                  onChange={(v) => updateSettings((prev) => ({ ...prev, minimizeToTray: v }))}
+                  checked={prefs.minimizeToTray}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, minimizeToTray: v }))}
                 />
                 <SettingRow
                   title="Автоматически проверять обновления"
                   desc={`Текущая версия: v${appInfo.version}`}
-                  checked={settings.autoCheckUpdates}
-                  onChange={(v) =>
-                    updateSettings((prev) => ({ ...prev, autoCheckUpdates: v }))
-                  }
+                  checked={prefs.autoCheckUpdates}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, autoCheckUpdates: v }))}
                 />
                 <div className="flex justify-end pt-1">
                   <Button variant="outline" size="sm" disabled>
@@ -1208,7 +1882,7 @@ export default function App() {
 
         {/* View 5: Logs & Debug */}
         {tab === 'logs' ? (
-          <section className="flex flex-1 flex-col gap-4 overflow-y-auto p-6">
+          <section className="flex flex-1 flex-col gap-4 overflow-hidden p-6">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-col gap-0.5">
                 <h2 className="text-base font-semibold">Логи и диагностика</h2>
@@ -1220,10 +1894,20 @@ export default function App() {
                 <div className="flex items-center gap-2 text-xs">
                   <span className="text-muted-foreground">Режим Debug</span>
                   <Switch
-                    checked={settings.debugMode}
-                    onCheckedChange={(v) => updateSettings((prev) => ({ ...prev, debugMode: v }))}
+                    checked={prefs.debugMode}
+                    onCheckedChange={(v) => updatePrefs((prev) => ({ ...prev, debugMode: v }))}
                   />
                 </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    void clearCoreLogs()
+                    setLogs([])
+                  }}
+                >
+                  Очистить
+                </Button>
                 <Button variant="outline" size="sm" disabled>
                   <Archive />
                   Собрать архив (.zip)
@@ -1231,12 +1915,51 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto rounded-xl border border-border bg-sidebar p-4 font-mono-num text-xs text-muted-foreground">
-              <div>
-                [INFO] Noctis v{appInfo.version} (Этап 1) · Xray {appInfo.xrayVersion}
-              </div>
-              <div>[INFO] Папка данных: {appInfo.dataDir}</div>
-              <div>[INFO] Поток логов ядра подключится на Этапе 2.</div>
+            <div className="flex items-center gap-1.5">
+              {(['ALL', 'INFO', 'WARN', 'ERROR', 'DEBUG'] as const).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => setLogFilter(lvl)}
+                  className={cn(
+                    'h-7 rounded-lg border px-2.5 font-mono-num text-xs font-medium cursor-pointer transition-colors',
+                    logFilter === lvl
+                      ? 'border-turq-border bg-turq-soft text-turq-text'
+                      : 'border-border bg-card text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {lvl === 'ALL' ? `Все (${logs.length})` : lvl}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 overflow-y-auto rounded-xl border border-border bg-sidebar p-4 font-mono-num text-xs leading-relaxed">
+              {filteredLogs.length === 0 ? (
+                <div className="text-muted-foreground">Нет записей лога для выбранного фильтра.</div>
+              ) : (
+                filteredLogs.map((entry) => {
+                  const lvlColor =
+                    entry.level === 'ERROR'
+                      ? 'text-destructive'
+                      : entry.level === 'WARN'
+                        ? 'text-warn'
+                        : entry.level === 'DEBUG'
+                          ? 'text-turq-text'
+                          : 'text-muted-foreground'
+                  return (
+                    <div key={entry.id} className="flex gap-2 break-all">
+                      <span className="shrink-0 text-muted-foreground">
+                        {formatLogTime(entry.ts)}
+                      </span>
+                      <span className={cn('w-12 shrink-0 font-semibold', lvlColor)}>
+                        [{entry.level}]
+                      </span>
+                      <span className="text-foreground">{entry.message}</span>
+                    </div>
+                  )
+                })
+              )}
+              <div ref={logsEndRef} />
             </div>
           </section>
         ) : null}
@@ -1246,37 +1969,104 @@ export default function App() {
       <Dialog open={importOpen} onOpenChange={setImportOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Вставить конфиг или подписку</DialogTitle>
+            <DialogTitle>Вставить конфиг</DialogTitle>
             <DialogDescription>
-              Полный парсер vless://, vmess://, trojan://, ss://, подписок и JSON подключается на
-              Этапе 2.
+              Поддерживаются ссылки vless://, vmess://, trojan://, ss:// (по одной на строку или
+              base64) и сырой Xray JSON.
             </DialogDescription>
           </DialogHeader>
           <Textarea
-            rows={5}
+            rows={6}
             className="font-mono-num"
-            placeholder="vless://uuid@host:443?security=reality&sni=example.com#Server"
+            placeholder="vless://uuid@host:443?security=reality&sni=example.com&pbk=...#Server"
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
           />
+          {importFeedback ? (
+            <div
+              role="alert"
+              className="whitespace-pre-wrap rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+            >
+              {importFeedback}
+            </div>
+          ) : null}
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setImportOpen(false)}>
               Отмена
             </Button>
             <Button
-              onClick={() => {
-                setImportText('')
-                setImportOpen(false)
-                setStatusMessage('Импорт URI/JSON заработает после подключения парсера на Этапе 2.')
-              }}
+              disabled={importing || !importText.trim()}
+              onClick={() => void handleImportSubmit()}
             >
-              Готово
+              {importing ? 'Разбор...' : 'Импортировать'}
             </Button>
           </div>
         </DialogContent>
       </Dialog>
 
-      {/* Add Routing Rule Dialog (with collapsible 2->5 row scrollable process chips) */}
+      {/* Add Subscription Dialog */}
+      <Dialog open={subOpen} onOpenChange={setSubOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Добавить подписку</DialogTitle>
+            <DialogDescription>
+              Загружает список серверов по HTTPS/HTTP и читает заголовки трафика и срока действия.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="sub-name" className="text-xs text-muted-foreground">
+                Название (опционально)
+              </label>
+              <Input
+                id="sub-name"
+                placeholder="Например: Мой провайдер"
+                value={subName}
+                onChange={(e) => setSubName(e.target.value)}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="sub-url" className="text-xs text-muted-foreground">
+                URL подписки
+              </label>
+              <Input
+                id="sub-url"
+                className="font-mono-num"
+                placeholder="https://example.com/sub/..."
+                value={subUrl}
+                onChange={(e) => setSubUrl(e.target.value)}
+              />
+            </div>
+            <SettingRow
+              title="Обновлять через туннель"
+              desc="Использовать активный SOCKS5 прокси Noctis при загрузке"
+              checked={subViaTunnel}
+              onChange={setSubViaTunnel}
+            />
+            {subFeedback ? (
+              <div
+                role="alert"
+                className="whitespace-pre-wrap rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+              >
+                {subFeedback}
+              </div>
+            ) : null}
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setSubOpen(false)}>
+              Отмена
+            </Button>
+            <Button
+              disabled={subSubmitting || !subUrl.trim()}
+              onClick={() => void handleAddSubscription()}
+            >
+              {subSubmitting ? 'Загрузка...' : 'Добавить'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Add Routing Rule Dialog */}
       <Dialog open={ruleModalOpen} onOpenChange={setRuleModalOpen}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>

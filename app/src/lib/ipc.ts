@@ -1,7 +1,18 @@
-import type { AppInfo, NoctisSettings } from '@/lib/types'
+import type {
+  BootstrapState,
+  ConnectionStatus,
+  DeleteServerResponse,
+  GeoTagIssue,
+  ImportResponse,
+  LogEntry,
+  Preferences,
+  ServerView,
+  SubscriptionMutationResponse,
+  SubscriptionView,
+  TrafficStats,
+} from '@/lib/types'
 
-export const DEFAULT_SETTINGS: NoctisSettings = {
-  schemaVersion: 1,
+export const DEFAULT_PREFS: Preferences = {
   theme: 'dark',
   proxyMode: 'system',
   socksPort: 10808,
@@ -19,14 +30,12 @@ export const DEFAULT_SETTINGS: NoctisSettings = {
   autoCheckUpdates: true,
   debugMode: false,
   geoSource: 'v2fly',
-  activeServerId: null,
   activePresetId: 'bypass-ru',
   dns: {
     remoteDns: 'https://1.1.1.1/dns-query',
     directDns: '77.88.8.8',
     fakeIp: true,
   },
-  servers: [],
   presets: [
     {
       id: 'bypass-ru',
@@ -87,33 +96,163 @@ export const DEFAULT_SETTINGS: NoctisSettings = {
   ],
 }
 
+export const EMPTY_CONNECTION: ConnectionStatus = {
+  connected: false,
+  serverId: null,
+  serverName: null,
+  proxyMode: 'system',
+  startedAt: null,
+  error: null,
+}
+
+export const EMPTY_TRAFFIC: TrafficStats = {
+  upBps: 0,
+  downBps: 0,
+  totalUp: 0,
+  totalDown: 0,
+}
+
 function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
-export async function loadSettings(): Promise<NoctisSettings> {
-  if (!isTauriRuntime()) return DEFAULT_SETTINGS
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core')
-  return invoke<NoctisSettings>('get_settings')
+  return invoke<T>(cmd, args)
 }
 
-export async function saveSettings(settings: NoctisSettings): Promise<void> {
-  if (!isTauriRuntime()) return
-  const { invoke } = await import('@tauri-apps/api/core')
-  await invoke('save_settings', { settings })
-}
-
-export async function loadAppInfo(): Promise<AppInfo> {
+export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
-      version: '0.1.1',
-      xrayVersion: 'v26.11.9',
-      isPortable: false,
-      dataDir: '%APPDATA%\\Noctis',
-      startupWarning: null,
-      readOnly: false,
+      info: {
+        version: '0.1.1',
+        xrayVersion: 'v26.11.9',
+        isPortable: false,
+        dataDir: '%APPDATA%\\Noctis',
+        startupWarning: null,
+        readOnly: false,
+      },
+      prefs: DEFAULT_PREFS,
+      servers: [],
+      subscriptions: [],
+      activeServerId: null,
+      connection: EMPTY_CONNECTION,
+      traffic: EMPTY_TRAFFIC,
+      logs: [],
     }
   }
-  const { invoke } = await import('@tauri-apps/api/core')
-  return invoke<AppInfo>('get_app_info')
+  return call<BootstrapState>('get_bootstrap_state')
+}
+
+export async function savePreferences(prefs: Preferences): Promise<ConnectionStatus> {
+  if (!isTauriRuntime()) return EMPTY_CONNECTION
+  return call<ConnectionStatus>('save_preferences', { prefs })
+}
+
+export async function selectServer(id: string): Promise<ConnectionStatus> {
+  if (!isTauriRuntime()) return EMPTY_CONNECTION
+  return call<ConnectionStatus>('select_server', { id })
+}
+
+export async function importConfigs(raw: string): Promise<ImportResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error('Импорт доступен только в десктопном приложении Noctis.')
+  }
+  return call<ImportResponse>('import_configs', { raw })
+}
+
+export async function deleteServer(id: string): Promise<DeleteServerResponse> {
+  if (!isTauriRuntime()) {
+    return { servers: [], activeServerId: null, connection: EMPTY_CONNECTION }
+  }
+  return call<DeleteServerResponse>('delete_server', { id })
+}
+
+export async function addSubscription(
+  name: string,
+  url: string,
+  viaTunnel: boolean,
+): Promise<SubscriptionMutationResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error('Подписки доступны только в десктопном приложении Noctis.')
+  }
+  return call<SubscriptionMutationResponse>('add_subscription', { name, url, viaTunnel })
+}
+
+export async function refreshSubscription(id: string): Promise<SubscriptionMutationResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error('Подписки доступны только в десктопном приложении Noctis.')
+  }
+  return call<SubscriptionMutationResponse>('refresh_subscription', { id })
+}
+
+export async function setSubscriptionViaTunnel(
+  id: string,
+  viaTunnel: boolean,
+): Promise<SubscriptionView[]> {
+  if (!isTauriRuntime()) return []
+  return call<SubscriptionView[]>('set_subscription_via_tunnel', { id, viaTunnel })
+}
+
+export async function deleteSubscription(id: string): Promise<SubscriptionMutationResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      subscriptions: [],
+      servers: [],
+      activeServerId: null,
+      importedCount: 0,
+      warning: null,
+      errors: [],
+      connection: null,
+    }
+  }
+  return call<SubscriptionMutationResponse>('delete_subscription', { id })
+}
+
+export async function connectCore(): Promise<ConnectionStatus> {
+  if (!isTauriRuntime()) {
+    throw new Error('Запуск Xray доступен только в десктопном приложении Noctis.')
+  }
+  return call<ConnectionStatus>('connect')
+}
+
+export async function disconnectCore(): Promise<ConnectionStatus> {
+  if (!isTauriRuntime()) return EMPTY_CONNECTION
+  return call<ConnectionStatus>('disconnect')
+}
+
+export async function testAllDelays(): Promise<ServerView[]> {
+  if (!isTauriRuntime()) return []
+  return call<ServerView[]>('test_all_delays')
+}
+
+export async function validatePresetGeo(presetId: string): Promise<GeoTagIssue[]> {
+  if (!isTauriRuntime()) return []
+  return call<GeoTagIssue[]>('validate_preset_geo', { presetId })
+}
+
+export async function clearCoreLogs(): Promise<void> {
+  if (!isTauriRuntime()) return
+  await call<void>('clear_logs')
+}
+
+export async function subscribeCoreEvents(handlers: {
+  onConnection: (status: ConnectionStatus) => void
+  onTraffic: (stats: TrafficStats) => void
+  onLog: (entry: LogEntry) => void
+}): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {}
+  const { listen } = await import('@tauri-apps/api/event')
+  const unlistenConn = await listen<ConnectionStatus>('connection-state', (e) =>
+    handlers.onConnection(e.payload),
+  )
+  const unlistenTraffic = await listen<TrafficStats>('xray-traffic', (e) =>
+    handlers.onTraffic(e.payload),
+  )
+  const unlistenLog = await listen<LogEntry>('xray-log', (e) => handlers.onLog(e.payload))
+  return () => {
+    unlistenConn()
+    unlistenTraffic()
+    unlistenLog()
+  }
 }

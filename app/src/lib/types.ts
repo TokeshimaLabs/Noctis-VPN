@@ -4,15 +4,30 @@ export type RuleAction = 'proxy' | 'direct' | 'block'
 export type DomainStrategy = 'IPIfNonMatch' | 'AsIs' | 'IPOnDemand'
 export type GeoSource = 'v2fly' | 'ru-blocked'
 
-export interface ServerProfile {
+export interface ServerView {
   id: string
   name: string
   protocol: string
   security: string
+  transport: string
   address: string
   port: number
-  meta: string
+  /** Real Delay in ms; -1 means probe failed/timed out, null means not tested. */
   pingMs: number | null
+  subscriptionId: string | null
+}
+
+export interface SubscriptionView {
+  id: string
+  name: string
+  host: string
+  viaTunnel: boolean
+  upload: number | null
+  download: number | null
+  total: number | null
+  expire: number | null
+  updateIntervalHours: number | null
+  updatedAt: number | null
 }
 
 export interface RoutingRule {
@@ -41,8 +56,7 @@ export interface DnsSettings {
   fakeIp: boolean
 }
 
-export interface NoctisSettings {
-  schemaVersion: number
+export interface Preferences {
   theme: ThemeMode
   proxyMode: ProxyMode
   socksPort: number
@@ -60,10 +74,8 @@ export interface NoctisSettings {
   autoCheckUpdates: boolean
   debugMode: boolean
   geoSource: GeoSource
-  activeServerId: string | null
   activePresetId: string
   dns: DnsSettings
-  servers: ServerProfile[]
   presets: RoutingPreset[]
 }
 
@@ -74,4 +86,67 @@ export interface AppInfo {
   dataDir: string
   startupWarning: string | null
   readOnly: boolean
+}
+
+export interface ConnectionStatus {
+  connected: boolean
+  serverId: string | null
+  serverName: string | null
+  proxyMode: string
+  startedAt: number | null
+  error: string | null
+}
+
+export interface TrafficStats {
+  upBps: number
+  downBps: number
+  totalUp: number
+  totalDown: number
+}
+
+export interface LogEntry {
+  id: number
+  ts: number
+  level: string
+  message: string
+}
+
+export interface GeoTagIssue {
+  ruleId: string
+  ruleName: string
+  tag: string
+}
+
+export interface BootstrapState {
+  info: AppInfo
+  prefs: Preferences
+  servers: ServerView[]
+  subscriptions: SubscriptionView[]
+  activeServerId: string | null
+  connection: ConnectionStatus
+  traffic: TrafficStats
+  logs: LogEntry[]
+}
+
+export interface ImportResponse {
+  servers: ServerView[]
+  activeServerId: string | null
+  importedCount: number
+  errors: string[]
+}
+
+export interface DeleteServerResponse {
+  servers: ServerView[]
+  activeServerId: string | null
+  connection: ConnectionStatus
+}
+
+export interface SubscriptionMutationResponse {
+  subscriptions: SubscriptionView[]
+  servers: ServerView[]
+  activeServerId: string | null
+  importedCount: number
+  warning: string | null
+  errors: string[]
+  connection: ConnectionStatus | null
 }

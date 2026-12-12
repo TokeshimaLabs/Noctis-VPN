@@ -8,19 +8,19 @@
   Minimalist Windows desktop VPN client built with <strong>Rust (Tauri v2)</strong>, <strong>React</strong>, and <strong>Xray-core</strong>.
 </p>
 
-> **Status:** Stage 1 (application scaffold, UI shell, atomic `settings.json` store, and CI) is complete. Core runtime features below are implemented incrementally across Stages 2–4 (see [docs/PLAN.md](./docs/PLAN.md)).
+> **Status:** Stage 2 (`v0.1.1` MVP) is implemented — URI/subscription/JSON import, Xray-core `v26.11.9` runner, Windows System Proxy, live speed & Real Delay, Domain/IP routing + DNS, live logs, and NSIS Installer workflow. See [docs/PLAN.md](./docs/PLAN.md).
 
-## Implemented (Stage 1)
+## Implemented (`v0.1.1`)
 
-- Tauri v2 + Rust + React + TypeScript + Tailwind v4 + `shadcn/ui` desktop shell (`800×600` minimum, WCAG AA dark/light/system themes).
-- Atomic `settings.json` store with `schema_version`, corrupt-file backup, Portable marker detection (`portable` → `.\data\`), and Rust boundary validation.
-- Pinned **Xray-core (`v26.11.9`)** download script with repo-pinned SHA-256 verification and `windows-latest` CI.
+- **Core & Protocols:** `vless://` (Reality, TLS, XHTTP, gRPC, HTTPUpgrade, Vision), `vmess://`, `trojan://`, `ss://` (SIP002 / SS2022 / legacy), subscriptions (`subscription-userinfo`, optional update via tunnel), and raw Xray JSON.
+- **Xray Runner & Windows System Proxy:** `xray run -c stdin:` inside a Windows Job Object (`KILL_ON_JOB_CLOSE`), original user proxy backup/restore with full `172.16–172.31` bypass + `InternetSetOptionW` refresh, crash recovery, and NSIS uninstaller cleanup (`--uninstall-cleanup`).
+- **Routing, DNS & Telemetry:** Custom presets (`Proxy` / `Direct` / `Block`), live `geosite:` / `geoip:` tag validation against bundled `.dat` files, Remote/Direct DNS rules bound to `dns-in`, live traffic speed (`/debug/vars`), isolated `Real Delay` (`burstObservatory`), and streaming logs.
+- **Security & Storage:** Atomic `settings.json` (`schemaVersion: 2`) with secret-free WebView projections, pinned **Xray-core (`v26.11.9`)** SHA-256 download script, and `windows-latest` CI + NSIS release workflow.
 
 ## Planned Roadmap
 
-- **Stage 2 (`v0.1.1`):** URI/subscription/JSON parser, `xray run -c stdin:` in a Windows Job Object, System Proxy with original-proxy restore, `Real Delay`, live speed counter (`/debug/vars`), Domain/IP routing + DNS, and NSIS Installer.
-- **Stage 3 (`v0.2.1`):** Native Xray TUN (`wintun.dll`), process/folder routing, FakeIP DNS cache flush, dynamic WFP Kill Switch, UAC elevation handoff, and system tray.
-- **Stage 4 (`v0.3.1`):** Portable `.zip` release, `tauri-plugin-updater`, Debug diagnostic `.zip` bundle, and `--reset-network` / `--uninstall-cleanup` flags.
+- **Stage 3 (`v0.2.1`):** Native Xray TUN (`wintun.dll`), process/folder routing, FakeIP DNS cache flush, dynamic WFP Kill Switch, UAC elevation handoff, and 4-variant system tray.
+- **Stage 4 (`v0.3.1`):** Portable `.zip` release, `tauri-plugin-updater` (Ed25519), Debug diagnostic `.zip` bundle, and full accessibility/motion audit.
 
 ## Development Setup (Windows)
 

@@ -19,3 +19,16 @@ tauri = { version = "2", features = [] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+url = "2"
+base64 = "0.23"
+percent-encoding = "2"
+ureq = { version = "3", features = ["socks-proxy"] }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_Networking_WinInet",
+] }
