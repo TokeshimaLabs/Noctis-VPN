@@ -1,0 +1,180 @@
+@import "tailwindcss";
+
+:root {
+  --bg-app: #060709;
+  --bg-sidebar: #0b0d10;
+  --bg-surface: #111419;
+  --bg-elevated: #171b22;
+  --border-subtle: #1f252e;
+  --border-strong: #2c3440;
+  --ink-main: #f7f9fa;
+  --ink-muted: #8b95a1;
+  --turq: #00dfc8;
+  --turq-text: #00dfc8;
+  --turq-hover: #24f0da;
+  --turq-soft: rgba(0, 223, 200, 0.11);
+  --turq-border: rgba(0, 223, 200, 0.34);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --warn: #fbbf24;
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Semantic tokens for shadcn/ui components */
+  --background: var(--bg-app);
+  --foreground: var(--ink-main);
+  --card: var(--bg-surface);
+  --card-foreground: var(--ink-main);
+  --popover: var(--bg-surface);
+  --popover-foreground: var(--ink-main);
+  --primary: var(--turq);
+  --primary-foreground: #060709;
+  --secondary: var(--bg-elevated);
+  --secondary-foreground: var(--ink-main);
+  --muted: var(--bg-elevated);
+  --muted-foreground: var(--ink-muted);
+  --accent: var(--turq-soft);
+  --accent-foreground: var(--turq-text);
+  --destructive: var(--danger);
+  --destructive-foreground: #060709;
+  --border: var(--border-subtle);
+  --input: var(--border-strong);
+  --ring: var(--turq);
+  --radius: 0.5rem;
+}
+
+.light {
+  --bg-app: #f5f7f9;
+  --bg-sidebar: #ffffff;
+  --bg-surface: #ffffff;
+  --bg-elevated: #edf1f5;
+  --border-subtle: #e1e6ec;
+  --border-strong: #cbd3dc;
+  --ink-main: #0b0d10;
+  --ink-muted: #5a6572;
+  --turq: #00a896;
+  --turq-text: #007265;
+  --turq-hover: #008f80;
+  --turq-soft: rgba(0, 114, 101, 0.1);
+  --turq-border: rgba(0, 114, 101, 0.34);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --warn: #b45309;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-turq: var(--turq);
+  --color-turq-text: var(--turq-text);
+  --color-turq-soft: var(--turq-soft);
+  --color-turq-border: var(--turq-border);
+  --color-sidebar: var(--bg-sidebar);
+  --color-elevated: var(--bg-elevated);
+  --color-border-strong: var(--border-strong);
+  --color-warn: var(--warn);
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--border-subtle);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background-color: var(--bg-app);
+  color: var(--ink-main);
+  font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+input,
+textarea,
+pre,
+code {
+  user-select: text;
+}
+
+.font-mono-num {
+  font-family: "Cascadia Code", "Consolas", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom thin scrollbars matching app palette */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-muted);
+}
+
+/* Tactile press feedback (Emil / Jakub: <150ms, transform only) */
+.btn-tactile {
+  transition:
+    transform 130ms var(--ease-out-expo),
+    background-color 150ms var(--ease-out-expo),
+    border-color 150ms var(--ease-out-expo),
+    color 150ms var(--ease-out-expo);
+}
+.btn-tactile:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Connect orbital ring */
+.core-ring-progress {
+  stroke-dasharray: 471.24;
+  stroke-dashoffset: 471.24;
+  transition:
+    stroke-dashoffset 420ms var(--ease-out-expo),
+    stroke 220ms var(--ease-out-expo);
+}
+.core-connected .core-ring-progress {
+  stroke-dashoffset: 0;
+}
+.core-connecting .core-ring-progress {
+  stroke-dashoffset: 165;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

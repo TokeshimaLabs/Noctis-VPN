@@ -1,0 +1,1474 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Noctis — VPN Client Prototype</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --bg-app: #060709;
+      --bg-sidebar: #0B0D10;
+      --bg-surface: #111419;
+      --bg-elevated: #171B22;
+      --border-subtle: #1F252E;
+      --border-strong: #2C3440;
+      --ink-main: #F7F9FA;
+      --ink-muted: #8B95A1;
+      --turq: #00DFC8;
+      --turq-hover: #24F0DA;
+      --turq-soft: rgba(0, 223, 200, 0.11);
+      --turq-border: rgba(0, 223, 200, 0.34);
+      --danger: #F87171;
+      --warn: #FBBF24;
+      --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    body.light-theme {
+      --bg-app: #F5F7F9;
+      --bg-sidebar: #FFFFFF;
+      --bg-surface: #FFFFFF;
+      --bg-elevated: #EDF1F5;
+      --border-subtle: #E1E6EC;
+      --border-strong: #CBD3DC;
+      --ink-main: #0B0D10;
+      --ink-muted: #5A6572;
+      --turq: #00A896;
+      --turq-hover: #008F80;
+      --turq-soft: rgba(0, 168, 150, 0.1);
+      --turq-border: rgba(0, 168, 150, 0.36);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg-app);
+      color: var(--ink-main);
+      font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .font-mono-num {
+      font-family: "Cascadia Code", "Consolas", ui-monospace, SFMono-Regular, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    textarea:focus-visible {
+      outline: 2px solid var(--turq);
+      outline-offset: 2px;
+    }
+
+    /* Tactile press feedback (Emil / Jakub weighting: < 180ms, transform only) */
+    .btn-tactile {
+      transition: transform 130ms var(--ease-out-expo), background-color 150ms var(--ease-out-expo), border-color 150ms var(--ease-out-expo), color 150ms var(--ease-out-expo);
+    }
+    .btn-tactile:active {
+      transform: scale(0.97);
+    }
+
+    /* Connect core orbital ring */
+    .core-ring-progress {
+      stroke-dasharray: 471.24;
+      stroke-dashoffset: 471.24;
+      transition: stroke-dashoffset 420ms var(--ease-out-expo), stroke 220ms var(--ease-out-expo);
+    }
+    .core-connected .core-ring-progress {
+      stroke-dashoffset: 0;
+    }
+    .core-connecting .core-ring-progress {
+      stroke-dashoffset: 165;
+    }
+
+    .core-button {
+      transition: transform 140ms var(--ease-out-expo), box-shadow 260ms var(--ease-out-expo), border-color 220ms var(--ease-out-expo), background-color 220ms var(--ease-out-expo);
+    }
+    .core-button:active {
+      transform: scale(0.96);
+    }
+    .core-connected .core-button {
+      box-shadow: 0 0 0 1px var(--turq-border), 0 0 42px -10px rgba(0, 223, 200, 0.45);
+    }
+
+    /* Switch control */
+    .switch-track {
+      width: 40px;
+      height: 22px;
+      border-radius: 999px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      position: relative;
+      cursor: pointer;
+      transition: background-color 180ms var(--ease-out-expo), border-color 180ms var(--ease-out-expo);
+      flex-shrink: 0;
+    }
+    .switch-thumb {
+      width: 16px;
+      height: 16px;
+      border-radius: 999px;
+      background: var(--ink-muted);
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 180ms var(--ease-out-expo), background-color 180ms var(--ease-out-expo);
+    }
+    .switch-track[aria-checked="true"] {
+      background: var(--turq);
+      border-color: var(--turq);
+    }
+    .switch-track[aria-checked="true"] .switch-thumb {
+      transform: translateX(18px);
+      background: #060709;
+    }
+
+    /* Subtle panel enter transition */
+    .view-panel {
+      animation: panelReveal 170ms var(--ease-out-expo) both;
+    }
+    @keyframes panelReveal {
+      from {
+        opacity: 0;
+        transform: translateY(4px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    dialog::backdrop {
+      background: rgba(0, 0, 0, 0.68);
+      backdrop-filter: blur(4px);
+    }
+    dialog[open] {
+      animation: modalIn 170ms var(--ease-out-expo) both;
+    }
+    @keyframes modalIn {
+      from {
+        opacity: 0;
+        transform: scale(0.96) translateY(6px);
+      }
+      to {
+        opacity: 1;
+        transform: scale(1) translateY(0);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+  <!-- Desktop App Shell -->
+  <div class="w-full max-w-[1160px] mx-auto my-0 md:my-5 flex-1 flex flex-col md:flex-row rounded-none md:rounded-2xl overflow-hidden border-0 md:border" style="border-color: var(--border-subtle); background: var(--bg-app);">
+
+    <!-- Sidebar Navigation -->
+    <aside class="w-full md:w-60 shrink-0 flex flex-col border-b md:border-b-0 md:border-r" style="background: var(--bg-sidebar); border-color: var(--border-subtle);">
+      <!-- Brand + Window Titlebar -->
+      <div class="px-5 py-4 flex items-center justify-between border-b" style="border-color: var(--border-subtle);">
+        <div class="flex items-center gap-2.5">
+          <div class="w-7 h-7 rounded-lg flex items-center justify-center font-bold text-xs" style="background: var(--turq); color: #060709;">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 2L4 6v6c0 5.5 3.4 9.7 8 11 4.6-1.3 8-5.5 8-11V6l-8-4z"/>
+              <path d="M9 12l2 2 4-4"/>
+            </svg>
+          </div>
+          <div>
+            <div class="font-semibold tracking-tight text-sm leading-tight">Noctis</div>
+            <div class="text-xs font-mono-num" style="color: var(--ink-muted);">Xray 25.3 · Rust</div>
+          </div>
+        </div>
+        <button id="themeToggle" type="button" class="btn-tactile w-8 h-8 rounded-lg flex items-center justify-center border text-xs" style="background: var(--bg-surface); border-color: var(--border-subtle); color: var(--ink-muted);" title="Переключить тему (Тёмная / Светлая)" aria-label="Переключить тему">
+          <svg id="themeIconSun" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          <svg id="themeIconMoon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </div>
+
+      <!-- Nav Links (horizontal scroll on mobile, vertical on desktop) -->
+      <nav class="flex md:flex-col gap-1 p-2.5 overflow-x-auto" aria-label="Разделы приложения">
+        <button type="button" data-tab="home" class="nav-btn btn-tactile flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap text-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+          Подключение
+        </button>
+        <button type="button" data-tab="servers" class="nav-btn btn-tactile flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap text-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><circle cx="6" cy="6.5" r="1"/><circle cx="6" cy="17.5" r="1"/></svg>
+          Серверы
+          <span id="serverCountBadge" class="ml-auto text-xs font-mono-num px-1.5 py-0.5 rounded-md" style="background: var(--bg-elevated); color: var(--ink-muted);">4</span>
+        </button>
+        <button type="button" data-tab="routing" class="nav-btn btn-tactile flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap text-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></svg>
+          Маршруты и DNS
+        </button>
+        <button type="button" data-tab="settings" class="nav-btn btn-tactile flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap text-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
+          Настройки ядра
+        </button>
+        <button type="button" data-tab="logs" class="nav-btn btn-tactile flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm font-medium whitespace-nowrap text-left">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+          Логи
+        </button>
+      </nav>
+
+      <!-- Quick Paste Config CTA in Sidebar Footer -->
+      <div class="hidden md:block mt-auto p-3 border-t space-y-2.5" style="border-color: var(--border-subtle);">
+        <button id="openImportSidebar" type="button" class="btn-tactile w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-xs font-medium border" style="background: var(--bg-surface); border-color: var(--border-strong); color: var(--ink-main);">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11v6m-3-3h6"/></svg>
+          Вставить конфиг
+        </button>
+        <div class="flex items-center justify-between text-xs px-1" style="color: var(--ink-muted);">
+          <span>SOCKS / HTTP</span>
+          <span class="font-mono-num">10808 / 10809</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="flex-1 min-w-0 flex flex-col">
+
+      <!-- Top Status Strip -->
+      <header class="px-5 py-3.5 border-b flex flex-wrap items-center justify-between gap-3" style="border-color: var(--border-subtle); background: var(--bg-app);">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <span id="statusDot" class="w-2.5 h-2.5 rounded-full shrink-0" style="background: var(--ink-muted);"></span>
+          <span id="headerStatusText" class="text-sm font-medium truncate">Отключено</span>
+          <span class="text-xs font-mono-num px-2 py-0.5 rounded-md border hidden sm:inline-block" style="border-color: var(--border-subtle); color: var(--ink-muted);" id="headerCoreChip">Xray-core</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <!-- Proxy Mode Segmented Control -->
+          <div class="inline-flex p-0.5 rounded-lg border text-xs" style="background: var(--bg-surface); border-color: var(--border-subtle);" role="group" aria-label="Режим перехвата трафика">
+            <button type="button" data-proxy-mode="system" class="proxy-mode-btn px-2.5 py-1 rounded-md font-medium transition-colors">System Proxy</button>
+            <button type="button" data-proxy-mode="tun" class="proxy-mode-btn px-2.5 py-1 rounded-md font-medium transition-colors">TUN</button>
+            <button type="button" data-proxy-mode="clear" class="proxy-mode-btn px-2.5 py-1 rounded-md font-medium transition-colors">Manual</button>
+          </div>
+          <button id="openImportTop" type="button" class="btn-tactile md:hidden px-2.5 py-1.5 rounded-lg text-xs font-medium border" style="background: var(--bg-surface); border-color: var(--border-strong);">+ Конфиг</button>
+        </div>
+      </header>
+
+      <!-- TAB 1: HOME (Connect View) -->
+      <section id="tab-home" class="view-panel flex-1 p-5 md:p-8 flex flex-col justify-between gap-6">
+        <!-- Hero Connect Core -->
+        <div class="flex-1 flex flex-col items-center justify-center py-4">
+          <div id="coreWrapper" class="relative w-44 h-44 flex items-center justify-center">
+            <!-- SVG Orbital Progress Ring -->
+            <svg class="absolute inset-0 w-full h-full -rotate-90 pointer-events-none" viewBox="0 0 176 176" aria-hidden="true">
+              <circle cx="88" cy="88" r="75" fill="none" stroke="var(--border-subtle)" stroke-width="2.5"></circle>
+              <circle cx="88" cy="88" r="75" fill="none" stroke="var(--turq)" stroke-width="3" stroke-linecap="round" class="core-ring-progress"></circle>
+            </svg>
+
+            <!-- Tactile Power Button -->
+            <button id="connectBtn" type="button" class="core-button w-32 h-32 rounded-full border flex flex-col items-center justify-center gap-1.5 cursor-pointer" style="background: var(--bg-surface); border-color: var(--border-strong);" aria-pressed="false">
+              <svg id="powerIcon" width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2v10"/>
+                <path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>
+              </svg>
+              <span id="connectLabel" class="text-xs font-medium" style="color: var(--ink-muted);">Подключить</span>
+            </button>
+          </div>
+
+          <!-- Session timer + IP readout -->
+          <div class="mt-5 text-center space-y-1">
+            <div id="sessionTimer" class="text-2xl font-semibold font-mono-num tracking-tight">00:00:00</div>
+            <div id="connectionSubline" class="text-xs" style="color: var(--ink-muted);">Нажмите на центр, чтобы поднять туннель</div>
+          </div>
+
+          <!-- Active Server Selector Pill -->
+          <div class="mt-6 w-full max-w-md rounded-xl border p-3.5 flex items-center justify-between gap-3" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <span id="activeServerName" class="font-medium text-sm truncate">Netherlands · Amsterdam #1</span>
+                <span id="activeServerProto" class="text-xs font-mono-num px-1.5 py-0.5 rounded" style="background: var(--turq-soft); color: var(--turq);">VLESS Reality</span>
+              </div>
+              <div id="activeServerAddr" class="text-xs font-mono-num mt-0.5 truncate" style="color: var(--ink-muted);">nl-ams-01.edge.net:443 · uTLS chrome</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span id="activeServerPing" class="text-xs font-mono-num font-medium" style="color: var(--turq);">38 ms</span>
+              <button type="button" data-go-tab="servers" class="btn-tactile px-2.5 py-1.5 rounded-lg text-xs border" style="background: var(--bg-elevated); border-color: var(--border-subtle);">Сменить</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Live Telemetry Strip (Traffic + Rule Mode + Quick Paste) -->
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="rounded-xl border p-3.5 flex flex-col justify-between" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+            <div class="flex items-center justify-between text-xs" style="color: var(--ink-muted);">
+              <span>Входящий / Исходящий</span>
+              <span class="font-mono-num" style="color: var(--turq);" id="speedLive">0 KB/s</span>
+            </div>
+            <svg id="sparkline" class="w-full h-10 mt-2" viewBox="0 0 240 40" preserveAspectRatio="none" aria-label="График скорости">
+              <polyline id="sparklinePath" fill="none" stroke="var(--turq)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="0,36 240,36" />
+            </svg>
+            <div class="flex justify-between text-xs font-mono-num mt-1" style="color: var(--ink-muted);">
+              <span id="totalDown">↓ 0.0 MB</span>
+              <span id="totalUp">↑ 0.0 MB</span>
+            </div>
+          </div>
+
+          <div class="rounded-xl border p-3.5 flex flex-col justify-between" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+            <div class="text-xs" style="color: var(--ink-muted);">Маршрутизация</div>
+            <div class="mt-2 font-medium text-sm" id="homeRoutingLabel">Обход локальных и RU</div>
+            <div class="mt-2 flex items-center justify-between">
+              <span class="text-xs" style="color: var(--ink-muted);" id="homeRoutingCount">Правил активно: 4</span>
+              <button type="button" data-go-tab="routing" class="text-xs font-medium" style="color: var(--turq);">Настроить</button>
+            </div>
+          </div>
+
+          <div class="rounded-xl border p-3.5 flex flex-col justify-between" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+            <div class="text-xs" style="color: var(--ink-muted);">Быстрый импорт</div>
+            <div class="mt-1.5 text-xs" style="color: var(--ink-muted);">Вставьте ссылку <span class="font-mono-num" style="color: var(--ink-main);">vless://</span>, подписку или Xray JSON</div>
+            <button id="openImportCard" type="button" class="btn-tactile mt-2.5 w-full py-1.5 rounded-lg text-xs font-semibold" style="background: var(--turq); color: #060709;">Вставить конфиг</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SERVERS & SUBSCRIPTIONS -->
+      <section id="tab-servers" class="view-panel hidden flex-1 p-5 md:p-6 space-y-5 overflow-y-auto">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold">Серверы и подписки</h2>
+            <p class="text-xs mt-0.5" style="color: var(--ink-muted);">Кликните по строке, чтобы выбрать активный профиль. Поддерживаются VLESS, VMess, Trojan, Shadowsocks и Hysteria2.</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="pingAllBtn" type="button" class="btn-tactile px-3 py-1.5 rounded-lg text-xs font-medium border" style="background: var(--bg-surface); border-color: var(--border-strong);">Проверить пинг</button>
+            <button id="refreshSubBtn" type="button" class="btn-tactile px-3 py-1.5 rounded-lg text-xs font-medium border" style="background: var(--bg-surface); border-color: var(--border-strong);">Обновить подписки</button>
+            <button id="openImportServers" type="button" class="btn-tactile px-3 py-1.5 rounded-lg text-xs font-semibold" style="background: var(--turq); color: #060709;">+ Вставить конфиг</button>
+          </div>
+        </div>
+
+        <!-- Subscription Groups -->
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="px-2.5 py-1 rounded-lg font-medium" style="background: var(--turq-soft); color: var(--turq); border: 1px solid var(--turq-border);">Все профили</span>
+          <span class="px-2.5 py-1 rounded-lg border" style="background: var(--bg-surface); border-color: var(--border-subtle); color: var(--ink-muted);">Основная подписка · обновлено 12 мин назад</span>
+          <span class="px-2.5 py-1 rounded-lg border" style="background: var(--bg-surface); border-color: var(--border-subtle); color: var(--ink-muted);">Вручную добавленные</span>
+        </div>
+
+        <!-- Server List Table -->
+        <div class="rounded-xl border overflow-x-auto" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+          <table class="w-full text-left border-collapse min-w-[560px]">
+            <thead>
+              <tr class="border-b text-xs" style="border-color: var(--border-subtle); color: var(--ink-muted);">
+                <th class="py-2.5 px-4 font-medium">Профиль</th>
+                <th class="py-2.5 px-3 font-medium">Протокол</th>
+                <th class="py-2.5 px-3 font-medium">Адрес</th>
+                <th class="py-2.5 px-3 font-medium text-right">Real Delay</th>
+                <th class="py-2.5 px-4 font-medium text-right">Действие</th>
+              </tr>
+            </thead>
+            <tbody id="serverTableBody" class="divide-y text-sm" style="border-color: var(--border-subtle);">
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- TAB 3: ROUTING & DNS (Flexible Custom Presets + IP / Domain / Running PC Processes & Services) -->
+      <section id="tab-routing" class="view-panel hidden flex-1 p-5 md:p-6 space-y-5 overflow-y-auto">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold">Маршрутизация и DNS</h2>
+            <p class="text-xs mt-0.5" style="color: var(--ink-muted);">Создавайте свои пресеты и комбинируйте в правилах домены, IP/CIDR и запущенные процессы или службы Windows.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button id="openNewPresetBtn" type="button" class="btn-tactile px-3 py-1.5 rounded-lg text-xs font-semibold" style="background: var(--turq); color: #060709;">+ Новый пресет</button>
+          </div>
+        </div>
+
+        <!-- Master-Detail Routing Layout -->
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+
+          <!-- Left Column: Routing Presets List -->
+          <div class="lg:col-span-4 space-y-2">
+            <div class="flex items-center justify-between px-1">
+              <span class="text-xs font-medium" style="color: var(--ink-muted);">Пресеты маршрутизации</span>
+              <span id="presetCountLabel" class="text-xs font-mono-num" style="color: var(--ink-muted);">3</span>
+            </div>
+            <div id="presetList" class="space-y-2"></div>
+          </div>
+
+          <!-- Right Column: Rules Inside Selected Preset -->
+          <div class="lg:col-span-8 rounded-xl border p-4 space-y-4" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+            <div class="flex flex-wrap items-start justify-between gap-3 pb-3 border-b" style="border-color: var(--border-subtle);">
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <h3 id="selectedPresetTitle" class="font-semibold text-sm truncate">Обход локальных и RU</h3>
+                  <span id="selectedPresetBadge" class="text-xs px-2 py-0.5 rounded-md font-medium" style="background: var(--turq-soft); color: var(--turq);">Активен</span>
+                </div>
+                <p id="selectedPresetDesc" class="text-xs mt-0.5" style="color: var(--ink-muted);">Локальная сеть и .ru напрямую, остальное через VPN.</p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="duplicatePresetBtn" type="button" class="btn-tactile px-2.5 py-1.5 rounded-lg text-xs border" style="background: var(--bg-elevated); border-color: var(--border-subtle);">Дублировать</button>
+                <button id="deletePresetBtn" type="button" class="btn-tactile hidden px-2.5 py-1.5 rounded-lg text-xs border" style="border-color: rgba(248,113,113,0.35); color: var(--danger);">Удалить</button>
+                <button id="openAddRuleBtn" type="button" class="btn-tactile px-3 py-1.5 rounded-lg text-xs font-semibold" style="background: var(--turq); color: #060709;">+ Добавить правило</button>
+              </div>
+            </div>
+
+            <!-- Preset Strategy Bar -->
+            <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div class="flex items-center gap-2">
+                <span style="color: var(--ink-muted);">DomainStrategy:</span>
+                <select id="domainStrategySelect" class="px-2.5 py-1 rounded-lg border font-mono-num text-xs" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);">
+                  <option value="IPIfNonMatch">IPIfNonMatch</option>
+                  <option value="AsIs">AsIs</option>
+                  <option value="IPOnDemand">IPOnDemand</option>
+                </select>
+              </div>
+              <div class="flex items-center gap-2">
+                <span style="color: var(--ink-muted);">Остальной трафик:</span>
+                <select id="defaultOutboundSelect" class="px-2.5 py-1 rounded-lg border font-mono-num text-xs" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);">
+                  <option value="proxy">Proxy (через VPN)</option>
+                  <option value="direct">Direct (напрямую)</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- Rules List -->
+            <div id="routingRulesList" class="space-y-2.5"></div>
+
+            <!-- Fallback Catch-All Footer Row -->
+            <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-dashed text-xs font-mono-num" style="border-color: var(--border-strong); color: var(--ink-muted);">
+              <span>* (весь несовпавший трафик по умолчанию)</span>
+              <span id="fallbackActionBadge" class="px-2 py-0.5 rounded font-medium" style="background: var(--turq-soft); color: var(--turq);">Proxy</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- DNS Settings -->
+        <div class="rounded-xl border p-4 grid grid-cols-1 sm:grid-cols-3 gap-4 items-end" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+          <label class="block space-y-1.5">
+            <span class="text-xs font-medium" style="color: var(--ink-muted);">Remote DNS (через туннель)</span>
+            <input type="text" value="https://1.1.1.1/dns-query" class="w-full px-3 py-2 rounded-lg border text-xs font-mono-num" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+          </label>
+          <label class="block space-y-1.5">
+            <span class="text-xs font-medium" style="color: var(--ink-muted);">Direct DNS (для прямых доменов)</span>
+            <input type="text" value="77.88.8.8" class="w-full px-3 py-2 rounded-lg border text-xs font-mono-num" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+          </label>
+          <div class="flex items-center justify-between gap-3 py-1.5">
+            <div>
+              <div class="text-xs font-medium">FakeIP (TUN)</div>
+              <div class="text-xs" style="color: var(--ink-muted);">Ускоряет DNS в TUN</div>
+            </div>
+            <button type="button" role="switch" aria-checked="true" class="switch-track"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: CORE & SYSTEM SETTINGS -->
+      <section id="tab-settings" class="view-panel hidden flex-1 p-5 md:p-6 space-y-5 overflow-y-auto">
+        <div>
+          <h2 class="text-base font-semibold">Настройки ядра и системы</h2>
+          <p class="text-xs mt-0.5" style="color: var(--ink-muted);">Полный набор сетевых и системных опций без перегруженных вкладок.</p>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <!-- Core & Ports -->
+          <div class="rounded-xl border p-4 space-y-4" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+            <div class="font-medium text-sm">Ядро и локальные порты</div>
+
+            <label class="block space-y-1.5">
+              <span class="text-xs" style="color: var(--ink-muted);">Движок ядра</span>
+              <select id="coreSelect" class="w-full px-3 py-2 rounded-lg border text-sm" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);">
+                <option value="Xray-core">Xray-core (v25.3.6 — встроенный TUN + process routing)</option>
+              </select>
+            </label>
+
+            <div class="grid grid-cols-2 gap-3">
+              <label class="block space-y-1.5">
+                <span class="text-xs" style="color: var(--ink-muted);">SOCKS5 порт</span>
+                <input type="number" value="10808" class="w-full px-3 py-1.5 rounded-lg border text-xs font-mono-num" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+              </label>
+              <label class="block space-y-1.5">
+                <span class="text-xs" style="color: var(--ink-muted);">HTTP порт</span>
+                <input type="number" value="10809" class="w-full px-3 py-1.5 rounded-lg border text-xs font-mono-num" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+              </label>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 pt-1">
+              <div>
+                <div class="text-sm">Разрешить подключения из LAN</div>
+                <div class="text-xs" style="color: var(--ink-muted);">Раздавать прокси на телефон или ТВ в локальной сети</div>
+              </div>
+              <button type="button" role="switch" aria-checked="false" class="switch-track"><span class="switch-thumb"></span></button>
+            </div>
+
+            <div class="flex items-center justify-between gap-3">
+              <div>
+                <div class="text-sm">Включить Mux (мультиплексирование)</div>
+                <div class="text-xs" style="color: var(--ink-muted);">Отключается автоматически для XTLS Vision</div>
+              </div>
+              <button type="button" role="switch" aria-checked="false" class="switch-track"><span class="switch-thumb"></span></button>
+            </div>
+
+            <div class="flex items-center justify-between gap-3">
+              <div>
+                <div class="text-sm">TLS Fragment</div>
+                <div class="text-xs" style="color: var(--ink-muted);">Разбивать TLS ClientHello для обхода DPI</div>
+              </div>
+              <button type="button" role="switch" aria-checked="true" class="switch-track"><span class="switch-thumb"></span></button>
+            </div>
+          </div>
+
+          <!-- TUN & System -->
+          <div class="rounded-xl border p-4 space-y-4" style="background: var(--bg-surface); border-color: var(--border-subtle);">
+            <div class="font-medium text-sm">TUN-режим и Windows</div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <label class="block space-y-1.5">
+                <span class="text-xs" style="color: var(--ink-muted);">Стек TUN</span>
+                <select class="w-full px-3 py-1.5 rounded-lg border text-xs" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);">
+                  <option>gVisor (стабильный)</option>
+                  <option>System (быстрый)</option>
+                  <option>Mixed</option>
+                </select>
+              </label>
+              <label class="block space-y-1.5">
+                <span class="text-xs" style="color: var(--ink-muted);">MTU</span>
+                <input type="number" value="9000" class="w-full px-3 py-1.5 rounded-lg border text-xs font-mono-num" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+              </label>
+            </div>
+
+            <div class="flex items-center justify-between gap-3 pt-1">
+              <div>
+                <div class="text-sm">Strict Route</div>
+                <div class="text-xs" style="color: var(--ink-muted);">Предотвращать утечки DNS и IPv6 вне туннеля</div>
+              </div>
+              <button type="button" role="switch" aria-checked="true" class="switch-track"><span class="switch-thumb"></span></button>
+            </div>
+
+            <div class="flex items-center justify-between gap-3">
+              <div>
+                <div class="text-sm">Kill Switch</div>
+                <div class="text-xs" style="color: var(--ink-muted);">Блокировать выход в сеть при обрыве ядра</div>
+              </div>
+              <button type="button" role="switch" aria-checked="false" class="switch-track"><span class="switch-thumb"></span></button>
+            </div>
+
+            <div class="flex items-center justify-between gap-3">
+              <div>
+                <div class="text-sm">Запускать с Windows в трее</div>
+                <div class="text-xs" style="color: var(--ink-muted);">Сворачивать окно в системный трей при закрытии</div>
+              </div>
+              <button type="button" role="switch" aria-checked="true" class="switch-track"><span class="switch-thumb"></span></button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: LIVE LOGS -->
+      <section id="tab-logs" class="view-panel hidden flex-1 p-5 md:p-6 flex flex-col gap-3 min-h-[380px]">
+        <div class="flex items-center justify-between">
+          <h2 class="text-base font-semibold">Логи ядра</h2>
+          <button id="clearLogsBtn" type="button" class="btn-tactile px-2.5 py-1 rounded-lg text-xs border" style="background: var(--bg-surface); border-color: var(--border-strong);">Очистить</button>
+        </div>
+        <div id="logBox" class="flex-1 rounded-xl border p-4 font-mono-num text-xs space-y-1.5 overflow-y-auto max-h-[420px]" style="background: var(--bg-sidebar); border-color: var(--border-subtle); color: var(--ink-muted);">
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Paste Config Modal (<dialog> native top-layer) -->
+  <dialog id="importDialog" class="rounded-2xl border p-0 w-[92vw] max-w-lg" style="background: var(--bg-surface); border-color: var(--border-strong); color: var(--ink-main);">
+    <form method="dialog" class="p-5 space-y-4" id="importForm">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-semibold">Вставить конфиг или подписку</h3>
+        <button type="button" id="closeImportBtn" class="w-7 h-7 rounded-lg flex items-center justify-center text-sm" style="color: var(--ink-muted);" aria-label="Закрыть">✕</button>
+      </div>
+      <p class="text-xs" style="color: var(--ink-muted);">
+        Вставьте одну или несколько ссылок (<span class="font-mono-num">vless://</span>, <span class="font-mono-num">vmess://</span>, <span class="font-mono-num">trojan://</span>, <span class="font-mono-num">ss://</span>, <span class="font-mono-num">https://...</span>) либо сырой JSON от Xray.
+      </p>
+      <textarea id="configInput" rows="5" placeholder="vless://uuid@de-fra.example.com:443?security=reality&sni=google.com#Germany-Frankfurt" class="w-full rounded-xl border p-3 text-xs font-mono-num resize-y" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);"></textarea>
+      <div id="importFeedback" class="text-xs hidden"></div>
+      <div class="flex items-center justify-between gap-2 pt-1">
+        <button type="button" id="fillDemoUri" class="text-xs font-medium" style="color: var(--turq);">Подставить пример VLESS</button>
+        <div class="flex items-center gap-2">
+          <button type="button" id="cancelImportBtn" class="btn-tactile px-3.5 py-2 rounded-lg text-xs border" style="border-color: var(--border-strong);">Отмена</button>
+          <button type="submit" id="confirmImportBtn" class="btn-tactile px-4 py-2 rounded-lg text-xs font-semibold" style="background: var(--turq); color: #060709;">Добавить и выбрать</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Create Custom Routing Preset Modal -->
+  <dialog id="presetDialog" class="rounded-2xl border p-0 w-[92vw] max-w-md" style="background: var(--bg-surface); border-color: var(--border-strong); color: var(--ink-main);">
+    <form method="dialog" class="p-5 space-y-4" id="presetForm">
+      <div class="flex items-center justify-between">
+        <h3 class="text-base font-semibold">Новый пресет маршрутизации</h3>
+        <button type="button" id="closePresetBtn" class="w-7 h-7 rounded-lg flex items-center justify-center text-sm" style="color: var(--ink-muted);" aria-label="Закрыть">✕</button>
+      </div>
+      <label class="block space-y-1.5">
+        <span class="text-xs font-medium" style="color: var(--ink-muted);">Название пресета</span>
+        <input id="presetNameInput" type="text" required placeholder="Например: Работа + AI без игр" class="w-full px-3 py-2 rounded-lg border text-sm" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+      </label>
+      <label class="block space-y-1.5">
+        <span class="text-xs font-medium" style="color: var(--ink-muted);">Короткое описание</span>
+        <input id="presetDescInput" type="text" placeholder="Что идёт через VPN, а что напрямую" class="w-full px-3 py-2 rounded-lg border text-xs" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+      </label>
+      <label class="block space-y-1.5">
+        <span class="text-xs font-medium" style="color: var(--ink-muted);">Маршрут по умолчанию (если правило не сработало)</span>
+        <select id="presetDefaultInput" class="w-full px-3 py-2 rounded-lg border text-xs" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);">
+          <option value="proxy">Proxy — всё остальное через VPN</option>
+          <option value="direct">Direct — всё остальное напрямую (whitelist-режим)</option>
+        </select>
+      </label>
+      <div class="flex items-center justify-end gap-2 pt-1">
+        <button type="button" id="cancelPresetBtn" class="btn-tactile px-3.5 py-2 rounded-lg text-xs border" style="border-color: var(--border-strong);">Отмена</button>
+        <button type="submit" class="btn-tactile px-4 py-2 rounded-lg text-xs font-semibold" style="background: var(--turq); color: #060709;">Создать пресет</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Add / Edit Routing Rule Modal (Domains + IPs + Running PC Processes & Windows Services) -->
+  <dialog id="ruleDialog" class="rounded-2xl border p-0 w-[94vw] max-w-2xl" style="background: var(--bg-surface); border-color: var(--border-strong); color: var(--ink-main);">
+    <form method="dialog" class="p-5 space-y-4 max-h-[88vh] overflow-y-auto" id="ruleForm">
+      <div class="flex items-center justify-between">
+        <h3 id="ruleDialogTitle" class="text-base font-semibold">Новое правило маршрутизации</h3>
+        <button type="button" id="closeRuleBtn" class="w-7 h-7 rounded-lg flex items-center justify-center text-sm" style="color: var(--ink-muted);" aria-label="Закрыть">✕</button>
+      </div>
+
+      <!-- Name + Action -->
+      <div class="grid grid-cols-1 sm:grid-cols-12 gap-3">
+        <label class="sm:col-span-7 block space-y-1.5">
+          <span class="text-xs font-medium" style="color: var(--ink-muted);">Название правила</span>
+          <input id="ruleNameInput" type="text" placeholder="Например: Discord и рабочие домены" class="w-full px-3 py-2 rounded-lg border text-sm" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+        </label>
+        <div class="sm:col-span-5 space-y-1.5">
+          <span class="block text-xs font-medium" style="color: var(--ink-muted);">Действие</span>
+          <div class="grid grid-cols-3 p-0.5 rounded-lg border text-xs" style="background: var(--bg-elevated); border-color: var(--border-strong);" role="group" aria-label="Действие правила">
+            <button type="button" data-rule-action="proxy" class="rule-action-btn py-1.5 rounded-md font-medium">Proxy</button>
+            <button type="button" data-rule-action="direct" class="rule-action-btn py-1.5 rounded-md font-medium">Direct</button>
+            <button type="button" data-rule-action="block" class="rule-action-btn py-1.5 rounded-md font-medium">Block</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Domains + IPs -->
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between">
+            <label for="ruleDomainsInput" class="text-xs font-medium" style="color: var(--ink-muted);">Домены / Geosite</label>
+            <span class="text-xs" style="color: var(--ink-muted);">через запятую или строку</span>
+          </div>
+          <textarea id="ruleDomainsInput" rows="3" placeholder="discord.com, geosite:openai, full:api.github.com" class="w-full rounded-xl border p-2.5 text-xs font-mono-num resize-y" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);"></textarea>
+          <div class="flex flex-wrap gap-1.5 text-xs">
+            <button type="button" data-quick-domain="geosite:ru" class="px-2 py-0.5 rounded border font-mono-num" style="border-color: var(--border-subtle); color: var(--ink-muted);">+ geosite:ru</button>
+            <button type="button" data-quick-domain="geosite:category-ads-all" class="px-2 py-0.5 rounded border font-mono-num" style="border-color: var(--border-subtle); color: var(--ink-muted);">+ ads</button>
+            <button type="button" data-quick-domain="geosite:openai" class="px-2 py-0.5 rounded border font-mono-num" style="border-color: var(--border-subtle); color: var(--ink-muted);">+ openai</button>
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between">
+            <label for="ruleIpsInput" class="text-xs font-medium" style="color: var(--ink-muted);">IP / CIDR / GeoIP</label>
+            <span class="text-xs" style="color: var(--ink-muted);">подсети и адреса</span>
+          </div>
+          <textarea id="ruleIpsInput" rows="3" placeholder="geoip:private, 192.168.0.0/16, 1.1.1.1" class="w-full rounded-xl border p-2.5 text-xs font-mono-num resize-y" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);"></textarea>
+          <div class="flex flex-wrap gap-1.5 text-xs">
+            <button type="button" data-quick-ip="geoip:private" class="px-2 py-0.5 rounded border font-mono-num" style="border-color: var(--border-subtle); color: var(--ink-muted);">+ geoip:private</button>
+            <button type="button" data-quick-ip="geoip:ru" class="px-2 py-0.5 rounded border font-mono-num" style="border-color: var(--border-subtle); color: var(--ink-muted);">+ geoip:ru</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Running PC Apps & Windows Services Picker -->
+      <div class="rounded-xl border p-3.5 space-y-3" style="background: var(--bg-app); border-color: var(--border-subtle);">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-xs font-semibold">Запущенные процессы и службы на ПК</div>
+            <div class="text-xs" style="color: var(--ink-muted);">Отметьте нужные программы (.exe) или системные службы Windows</div>
+          </div>
+          <div class="inline-flex p-0.5 rounded-lg border text-xs" style="background: var(--bg-surface); border-color: var(--border-subtle);" role="group" aria-label="Фильтр процессов">
+            <button type="button" data-proc-filter="all" class="proc-filter-btn px-2 py-1 rounded-md font-medium">Все</button>
+            <button type="button" data-proc-filter="app" class="proc-filter-btn px-2 py-1 rounded-md font-medium">Приложения</button>
+            <button type="button" data-proc-filter="service" class="proc-filter-btn px-2 py-1 rounded-md font-medium">Службы ПК</button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap gap-2">
+          <input id="procSearchInput" type="text" placeholder="Поиск среди запущенных процессов и служб..." class="flex-1 min-w-[180px] px-3 py-1.5 rounded-lg border text-xs" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+          <div class="flex items-center gap-1.5">
+            <input id="customProcInput" type="text" placeholder="mygame.exe или svc:MySvc" class="w-44 px-2.5 py-1.5 rounded-lg border text-xs font-mono-num" style="background: var(--bg-elevated); border-color: var(--border-strong); color: var(--ink-main);" />
+            <button id="addCustomProcBtn" type="button" class="btn-tactile px-2.5 py-1.5 rounded-lg text-xs border" style="background: var(--bg-surface); border-color: var(--border-strong);">+</button>
+          </div>
+        </div>
+
+        <div id="selectedProcChips" class="flex flex-wrap gap-1.5 empty:hidden"></div>
+
+        <div id="runningProcList" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1"></div>
+      </div>
+
+      <div id="ruleFeedback" class="text-xs hidden"></div>
+
+      <div class="flex items-center justify-end gap-2 pt-1">
+        <button type="button" id="cancelRuleBtn" class="btn-tactile px-3.5 py-2 rounded-lg text-xs border" style="border-color: var(--border-strong);">Отмена</button>
+        <button type="submit" id="saveRuleBtn" class="btn-tactile px-4 py-2 rounded-lg text-xs font-semibold" style="background: var(--turq); color: #060709;">Сохранить правило</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    const state = {
+      tab: 'home',
+      status: 'disconnected', // disconnected | connecting | connected
+      proxyMode: 'system',
+      activePresetId: 'bypass-ru',
+      core: 'Xray-core',
+      seconds: 0,
+      downMb: 0,
+      upMb: 0,
+      sparkPoints: new Array(24).fill(36),
+      activeServerId: 1,
+      runningProcesses: [
+        { id: 'chrome.exe', label: 'chrome.exe', desc: 'Google Chrome', type: 'app', pid: 14208 },
+        { id: 'discord.exe', label: 'discord.exe', desc: 'Discord Desktop', type: 'app', pid: 9844 },
+        { id: 'steam.exe', label: 'steam.exe', desc: 'Steam Client', type: 'app', pid: 6120 },
+        { id: 'telegram.exe', label: 'telegram.exe', desc: 'Telegram Desktop', type: 'app', pid: 11340 },
+        { id: 'qbittorrent.exe', label: 'qbittorrent.exe', desc: 'qBittorrent', type: 'app', pid: 18412 },
+        { id: 'Code.exe', label: 'Code.exe', desc: 'Visual Studio Code', type: 'app', pid: 15920 },
+        { id: 'svc:wuauserv', label: 'svc:wuauserv', desc: 'Центр обновления Windows', type: 'service', pid: 2140 },
+        { id: 'svc:Dnscache', label: 'svc:Dnscache', desc: 'DNS-клиент Windows', type: 'service', pid: 1788 },
+        { id: 'svc:DockerDesktopService', label: 'svc:DockerDesktopService', desc: 'Docker Engine Service', type: 'service', pid: 4316 },
+        { id: 'svc:Tailscaled', label: 'svc:Tailscaled', desc: 'Tailscale Daemon', type: 'service', pid: 5092 }
+      ],
+      routingPresets: [
+        {
+          id: 'bypass-ru',
+          name: 'Обход локальных и RU',
+          desc: 'Локальная сеть и .ru напрямую, остальное через VPN.',
+          builtin: true,
+          domainStrategy: 'IPIfNonMatch',
+          defaultOutbound: 'proxy',
+          rules: [
+            { id: 'r1', name: 'Блокировка рекламы', action: 'block', enabled: true, domains: ['geosite:category-ads-all'], ips: [], processes: [] },
+            { id: 'r2', name: 'Локальная сеть', action: 'direct', enabled: true, domains: ['geosite:private'], ips: ['geoip:private', '192.168.0.0/16'], processes: [] },
+            { id: 'r3', name: 'Российские сервисы', action: 'direct', enabled: true, domains: ['geosite:category-ru'], ips: ['geoip:ru'], processes: [] },
+            { id: 'r4', name: 'Игры и торренты мимо VPN', action: 'direct', enabled: true, domains: [], ips: [], processes: ['steam.exe', 'qbittorrent.exe'] }
+          ]
+        },
+        {
+          id: 'global',
+          name: 'Весь трафик (Global)',
+          desc: 'Все подключения идут через выбранный сервер.',
+          builtin: true,
+          domainStrategy: 'AsIs',
+          defaultOutbound: 'proxy',
+          rules: [
+            { id: 'g1', name: 'Локальные адреса LAN', action: 'direct', enabled: true, domains: [], ips: ['geoip:private'], processes: [] }
+          ]
+        },
+        {
+          id: 'gaming-discord',
+          name: 'Игры + Discord',
+          desc: 'Только Discord и выбранные домены через VPN, остальной ПК напрямую.',
+          builtin: false,
+          domainStrategy: 'IPIfNonMatch',
+          defaultOutbound: 'direct',
+          rules: [
+            { id: 'd1', name: 'Discord и голос', action: 'proxy', enabled: true, domains: ['discord.com', 'discord.gg', 'discordapp.net'], ips: [], processes: ['discord.exe'] },
+            { id: 'd2', name: 'Обновления Windows напрямую', action: 'direct', enabled: true, domains: [], ips: [], processes: ['svc:wuauserv'] }
+          ]
+        }
+      ],
+      servers: [
+        { id: 1, name: 'Netherlands · Amsterdam #1', proto: 'VLESS Reality', addr: 'nl-ams-01.edge.net:443', meta: 'uTLS chrome', ping: 38 },
+        { id: 2, name: 'Germany · Frankfurt Fast', proto: 'VLESS Reality', addr: 'de-fra-04.edge.net:443', meta: 'XTLS Vision', ping: 44 },
+        { id: 3, name: 'Finland · Helsinki Direct', proto: 'Trojan TLS', addr: 'fi-hel-02.edge.net:8443', meta: 'TCP + TLS 1.3', ping: 29 },
+        { id: 4, name: 'Japan · Tokyo Gaming', proto: 'Hysteria2', addr: 'jp-tyo-01.edge.net:443', meta: 'QUIC Brutal', ping: 142 }
+      ],
+      logs: []
+    };
+
+    const el = (id) => document.getElementById(id);
+    const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    let timerInterval = null;
+
+    function addLog(level, msg) {
+      const now = new Date().toTimeString().slice(0, 8);
+      state.logs.push({ time: now, level, msg });
+      if (state.logs.length > 60) state.logs.shift();
+      renderLogs();
+    }
+
+    function renderLogs() {
+      const box = el('logBox');
+      box.innerHTML = state.logs.map((l) => {
+        const color = l.level === 'INFO' ? 'var(--turq)' : l.level === 'WARN' ? 'var(--warn)' : 'var(--ink-muted)';
+        return `<div><span style="color: var(--ink-muted)">[${esc(l.time)}]</span> <span style="color:${color}">${esc(l.level)}</span> ${esc(l.msg)}</div>`;
+      }).join('');
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function setTab(tabName) {
+      state.tab = tabName;
+      document.querySelectorAll('section[id^="tab-"]').forEach((sec) => {
+        sec.classList.toggle('hidden', sec.id !== `tab-${tabName}`);
+      });
+      document.querySelectorAll('.nav-btn').forEach((btn) => {
+        const active = btn.dataset.tab === tabName;
+        btn.style.background = active ? 'var(--turq-soft)' : 'transparent';
+        btn.style.color = active ? 'var(--turq)' : 'var(--ink-muted)';
+      });
+    }
+
+    function setProxyMode(mode) {
+      state.proxyMode = mode;
+      document.querySelectorAll('.proxy-mode-btn').forEach((btn) => {
+        const active = btn.dataset.proxyMode === mode;
+        btn.style.background = active ? 'var(--turq)' : 'transparent';
+        btn.style.color = active ? '#060709' : 'var(--ink-muted)';
+      });
+      addLog('INFO', `Режим перехвата переключён на ${mode.toUpperCase()}`);
+    }
+
+    function getActivePreset() {
+      return state.routingPresets.find((p) => p.id === state.activePresetId) || state.routingPresets[0];
+    }
+
+    function actionBadgeStyle(action) {
+      if (action === 'proxy') return { bg: 'var(--turq-soft)', fg: 'var(--turq)', label: 'Proxy' };
+      if (action === 'block') return { bg: 'rgba(248,113,113,0.14)', fg: 'var(--danger)', label: 'Block' };
+      return { bg: 'var(--bg-surface)', fg: 'var(--ink-muted)', label: 'Direct' };
+    }
+
+    function renderRouting() {
+      const active = getActivePreset();
+      const enabledCount = active.rules.filter((r) => r.enabled).length;
+
+      // Sync Home screen summary card
+      el('homeRoutingLabel').textContent = active.name;
+      el('homeRoutingCount').textContent = `Правил активно: ${enabledCount}`;
+      el('presetCountLabel').textContent = String(state.routingPresets.length);
+
+      // Left column: presets list
+      el('presetList').innerHTML = state.routingPresets.map((p) => {
+        const isCurrent = p.id === active.id;
+        const cnt = p.rules.filter((r) => r.enabled).length;
+        return `
+          <button type="button" data-select-preset="${esc(p.id)}" class="btn-tactile w-full text-left p-3 rounded-xl border block" style="background: ${isCurrent ? 'var(--turq-soft)' : 'var(--bg-surface)'}; border-color: ${isCurrent ? 'var(--turq-border)' : 'var(--border-subtle)'};">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-medium text-sm truncate" style="color: ${isCurrent ? 'var(--ink-main)' : 'var(--ink-main)'};">${esc(p.name)}</span>
+              <span class="text-xs font-mono-num shrink-0 px-1.5 py-0.5 rounded" style="background: var(--bg-elevated); color: ${isCurrent ? 'var(--turq)' : 'var(--ink-muted)'};">${cnt}</span>
+            </div>
+            <div class="text-xs mt-1 line-clamp-2" style="color: var(--ink-muted);">${esc(p.desc || 'Пользовательский пресет')}</div>
+          </button>
+        `;
+      }).join('');
+
+      // Right column header & controls
+      el('selectedPresetTitle').textContent = active.name;
+      el('selectedPresetDesc').textContent = active.desc || 'Пользовательский набор правил маршрутизации.';
+      el('deletePresetBtn').classList.toggle('hidden', Boolean(active.builtin));
+      el('domainStrategySelect').value = active.domainStrategy;
+      el('defaultOutboundSelect').value = active.defaultOutbound;
+
+      const fbStyle = actionBadgeStyle(active.defaultOutbound);
+      el('fallbackActionBadge').textContent = fbStyle.label;
+      el('fallbackActionBadge').style.background = fbStyle.bg;
+      el('fallbackActionBadge').style.color = fbStyle.fg;
+
+      // Rules list
+      const listEl = el('routingRulesList');
+      if (active.rules.length === 0) {
+        listEl.innerHTML = `
+          <div class="p-6 text-center rounded-xl border border-dashed text-xs" style="border-color: var(--border-strong); color: var(--ink-muted);">
+            В этом пресете пока нет правил. Нажмите «+ Добавить правило», чтобы указать домены, IP или службы ПК.
+          </div>
+        `;
+        return;
+      }
+
+      listEl.innerHTML = active.rules.map((r, idx) => {
+        const st = actionBadgeStyle(r.action);
+        const domainChips = r.domains.map((d) => `<span class="px-2 py-0.5 rounded border font-mono-num text-xs" style="background: var(--bg-surface); border-color: var(--border-subtle);"><span style="color: var(--ink-muted);">dom:</span> ${esc(d)}</span>`).join('');
+        const ipChips = r.ips.map((ip) => `<span class="px-2 py-0.5 rounded border font-mono-num text-xs" style="background: var(--bg-surface); border-color: var(--border-subtle);"><span style="color: var(--ink-muted);">ip:</span> ${esc(ip)}</span>`).join('');
+        const procChips = r.processes.map((pr) => {
+          const isSvc = pr.startsWith('svc:');
+          return `<span class="px-2 py-0.5 rounded border font-mono-num text-xs" style="background: var(--turq-soft); border-color: var(--turq-border); color: var(--turq);">${isSvc ? 'служба' : 'процесс'}: ${esc(pr.replace(/^svc:/, ''))}</span>`;
+        }).join('');
+
+        return `
+          <div class="p-3 rounded-xl border space-y-2.5" style="background: var(--bg-elevated); border-color: var(--border-subtle); opacity: ${r.enabled ? '1' : '0.55'};">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <button type="button" data-toggle-rule="${esc(r.id)}" role="switch" aria-checked="${r.enabled}" class="switch-track" title="Включить или выключить правило"><span class="switch-thumb"></span></button>
+                <span class="font-medium text-sm truncate">${esc(r.name || 'Правило без названия')}</span>
+                <span class="px-2 py-0.5 rounded text-xs font-medium shrink-0" style="background: ${st.bg}; color: ${st.fg};">${st.label}</span>
+              </div>
+              <div class="flex items-center gap-1 text-xs">
+                <button type="button" data-move-rule="${esc(r.id)}" data-dir="-1" ${idx === 0 ? 'disabled' : ''} class="px-1.5 py-1 rounded border disabled:opacity-30" style="border-color: var(--border-subtle);" title="Выше по приоритету">↑</button>
+                <button type="button" data-move-rule="${esc(r.id)}" data-dir="1" ${idx === active.rules.length - 1 ? 'disabled' : ''} class="px-1.5 py-1 rounded border disabled:opacity-30" style="border-color: var(--border-subtle);" title="Ниже по приоритету">↓</button>
+                <button type="button" data-edit-rule="${esc(r.id)}" class="px-2 py-1 rounded border" style="background: var(--bg-surface); border-color: var(--border-subtle);">Изменить</button>
+                <button type="button" data-delete-rule="${esc(r.id)}" class="px-2 py-1 rounded border" style="border-color: var(--border-subtle); color: var(--danger);" aria-label="Удалить правило">✕</button>
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-1.5">${domainChips}${ipChips}${procChips}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderActiveServer() {
+      const s = state.servers.find((x) => x.id === state.activeServerId) || state.servers[0];
+      el('activeServerName').textContent = s.name;
+      el('activeServerProto').textContent = s.proto;
+      el('activeServerAddr').textContent = `${s.addr} · ${s.meta}`;
+      el('activeServerPing').textContent = `${s.ping} ms`;
+      el('serverCountBadge').textContent = String(state.servers.length);
+    }
+
+    function renderServerTable() {
+      const tbody = el('serverTableBody');
+      tbody.innerHTML = state.servers.map((s) => {
+        const isActive = s.id === state.activeServerId;
+        const pingColor = s.ping < 80 ? 'var(--turq)' : s.ping < 160 ? 'var(--warn)' : 'var(--danger)';
+        return `
+          <tr class="cursor-pointer transition-colors" data-select-server="${s.id}" style="background: ${isActive ? 'var(--turq-soft)' : 'transparent'};">
+            <td class="py-3 px-4">
+              <div class="flex items-center gap-2.5">
+                <span class="w-2 h-2 rounded-full shrink-0" style="background: ${isActive ? 'var(--turq)' : 'var(--border-strong)'};"></span>
+                <span class="font-medium">${esc(s.name)}</span>
+              </div>
+            </td>
+            <td class="py-3 px-3">
+              <span class="text-xs font-mono-num px-2 py-0.5 rounded-md border" style="border-color: var(--border-subtle); background: var(--bg-elevated);">${esc(s.proto)}</span>
+            </td>
+            <td class="py-3 px-3 text-xs font-mono-num" style="color: var(--ink-muted);">${esc(s.addr)}</td>
+            <td class="py-3 px-3 text-right text-xs font-mono-num font-medium" style="color: ${pingColor};">${s.ping} ms</td>
+            <td class="py-3 px-4 text-right">
+              <button type="button" data-select-server="${s.id}" class="text-xs font-medium px-2.5 py-1 rounded-md border" style="border-color: ${isActive ? 'var(--turq-border)' : 'var(--border-subtle)'}; color: ${isActive ? 'var(--turq)' : 'var(--ink-main)'};">
+                ${isActive ? 'Выбран' : 'Выбрать'}
+              </button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function formatTime(sec) {
+      const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+      const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+      const s = String(sec % 60).padStart(2, '0');
+      return `${h}:${m}:${s}`;
+    }
+
+    function renderSparkline() {
+      const pts = state.sparkPoints.map((y, idx) => `${Math.round((idx / 23) * 240)},${y}`).join(' ');
+      el('sparklinePath').setAttribute('points', pts);
+    }
+
+    function updateConnectionUI() {
+      const wrap = el('coreWrapper');
+      const btn = el('connectBtn');
+      const dot = el('statusDot');
+      const headerText = el('headerStatusText');
+      const label = el('connectLabel');
+      const subline = el('connectionSubline');
+      const icon = el('powerIcon');
+
+      wrap.classList.remove('core-connected', 'core-connecting');
+
+      if (state.status === 'disconnected') {
+        btn.setAttribute('aria-pressed', 'false');
+        btn.style.borderColor = 'var(--border-strong)';
+        icon.style.color = 'var(--ink-main)';
+        dot.style.background = 'var(--ink-muted)';
+        headerText.textContent = 'Отключено';
+        label.textContent = 'Подключить';
+        label.style.color = 'var(--ink-muted)';
+        subline.textContent = 'Нажмите на центр, чтобы поднять туннель';
+        el('speedLive').textContent = '0 KB/s';
+      } else if (state.status === 'connecting') {
+        wrap.classList.add('core-connecting');
+        btn.style.borderColor = 'var(--turq-border)';
+        icon.style.color = 'var(--turq)';
+        dot.style.background = 'var(--warn)';
+        headerText.textContent = 'Подключение...';
+        label.textContent = 'Запуск ядра';
+        label.style.color = 'var(--turq)';
+        subline.textContent = `Инициализация ${state.core} (${state.proxyMode.toUpperCase()})`;
+      } else {
+        wrap.classList.add('core-connected');
+        btn.setAttribute('aria-pressed', 'true');
+        btn.style.borderColor = 'var(--turq)';
+        icon.style.color = 'var(--turq)';
+        dot.style.background = 'var(--turq)';
+        headerText.textContent = 'Защищено';
+        label.textContent = 'Подключено';
+        label.style.color = 'var(--turq)';
+        const srv = state.servers.find((x) => x.id === state.activeServerId);
+        subline.textContent = `Туннель активен · ${srv.name} · ${state.proxyMode.toUpperCase()}`;
+      }
+    }
+
+    function toggleConnect() {
+      if (state.status === 'disconnected') {
+        state.status = 'connecting';
+        updateConnectionUI();
+        const srv = state.servers.find((x) => x.id === state.activeServerId);
+        addLog('INFO', `Запуск ${state.core} -> ${srv.addr} (${srv.proto})`);
+        setTimeout(() => {
+          if (state.status !== 'connecting') return;
+          state.status = 'connected';
+          state.seconds = 0;
+          updateConnectionUI();
+          addLog('INFO', `Туннель активен. Входящие: socks5://127.0.0.1:10808, http://127.0.0.1:10809`);
+          timerInterval = setInterval(() => {
+            state.seconds += 1;
+            const speed = (1.2 + Math.random() * 6.4);
+            state.downMb += speed * 0.125;
+            state.upMb += speed * 0.028;
+            el('sessionTimer').textContent = formatTime(state.seconds);
+            el('speedLive').textContent = `${speed.toFixed(1)} MB/s`;
+            el('totalDown').textContent = `↓ ${state.downMb.toFixed(1)} MB`;
+            el('totalUp').textContent = `↑ ${state.upMb.toFixed(1)} MB`;
+            const nextY = Math.max(6, Math.min(35, Math.round(36 - speed * 3.8)));
+            state.sparkPoints.shift();
+            state.sparkPoints.push(nextY);
+            renderSparkline();
+          }, 1000);
+        }, 420);
+      } else {
+        clearInterval(timerInterval);
+        state.status = 'disconnected';
+        state.seconds = 0;
+        state.sparkPoints = new Array(24).fill(36);
+        el('sessionTimer').textContent = '00:00:00';
+        renderSparkline();
+        updateConnectionUI();
+        addLog('INFO', 'Ядро остановлено, системный прокси восстановлен.');
+      }
+    }
+
+    // Parse pasted vless:// / vmess:// / trojan:// / ss:// / JSON
+    function parseConfigInput(raw) {
+      const text = raw.trim();
+      if (!text) return null;
+
+      if (text.startsWith('{')) {
+        try {
+          JSON.parse(text);
+          return { name: 'Custom Xray JSON', proto: 'Raw JSON', addr: '127.0.0.1:custom', meta: 'Custom Outbound', ping: 41 };
+        } catch {
+          return { error: 'Некорректный JSON — проверьте скобки и запятые.' };
+        }
+      }
+
+      const match = text.match(/^(vless|vmess|trojan|ss|hysteria2|hy2):\/\/(.+)$/i);
+      if (!match) {
+        if (/^https?:\/\//i.test(text)) {
+          return { name: 'Подписка · Server #1', proto: 'Subscription', addr: new URL(text).host, meta: 'Auto-update', ping: 52 };
+        }
+        return { error: 'Ожидается ссылка vless://, vmess://, trojan://, ss://, https:// или валидный JSON.' };
+      }
+
+      const scheme = match[1].toUpperCase();
+      let name = `${scheme} Imported`;
+      let addr = 'imported.node:443';
+      let meta = 'TLS';
+      try {
+        const hashIdx = text.indexOf('#');
+        if (hashIdx !== -1) name = decodeURIComponent(text.slice(hashIdx + 1)) || name;
+        const atIdx = text.indexOf('@');
+        if (atIdx !== -1) {
+          const hostPart = text.slice(atIdx + 1).split(/[?#]/)[0];
+          if (hostPart) addr = hostPart;
+        }
+        if (/security=reality/i.test(text)) meta = 'Reality';
+      } catch {}
+
+      return { name, proto: scheme === 'VLESS' && meta === 'Reality' ? 'VLESS Reality' : scheme, addr, meta, ping: 32 + Math.floor(Math.random() * 45) };
+    }
+
+    // Event wiring
+    document.querySelectorAll('.nav-btn').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+    document.querySelectorAll('[data-go-tab]').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.goTab)));
+    document.querySelectorAll('.proxy-mode-btn').forEach((b) => b.addEventListener('click', () => setProxyMode(b.dataset.proxyMode)));
+
+    // Routing preset & rules interactions
+    el('presetList').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-select-preset]');
+      if (!btn) return;
+      state.activePresetId = btn.dataset.selectPreset;
+      renderRouting();
+      addLog('INFO', `Активный пресет маршрутизации: ${getActivePreset().name}`);
+    });
+
+    el('domainStrategySelect').addEventListener('change', (e) => {
+      getActivePreset().domainStrategy = e.target.value;
+      addLog('INFO', `DomainStrategy -> ${e.target.value}`);
+    });
+
+    el('defaultOutboundSelect').addEventListener('change', (e) => {
+      getActivePreset().defaultOutbound = e.target.value;
+      renderRouting();
+    });
+
+    el('duplicatePresetBtn').addEventListener('click', () => {
+      const cur = getActivePreset();
+      const copyId = 'custom-' + Date.now();
+      state.routingPresets.push({
+        id: copyId,
+        name: `${cur.name} (копия)`,
+        desc: cur.desc,
+        builtin: false,
+        domainStrategy: cur.domainStrategy,
+        defaultOutbound: cur.defaultOutbound,
+        rules: cur.rules.map((r, i) => ({ ...r, id: `${copyId}-r${i}`, domains: [...r.domains], ips: [...r.ips], processes: [...r.processes] }))
+      });
+      state.activePresetId = copyId;
+      renderRouting();
+      addLog('INFO', `Создана копия пресета: ${cur.name} (копия)`);
+    });
+
+    el('deletePresetBtn').addEventListener('click', () => {
+      const cur = getActivePreset();
+      if (cur.builtin) return;
+      state.routingPresets = state.routingPresets.filter((p) => p.id !== cur.id);
+      state.activePresetId = state.routingPresets[0].id;
+      renderRouting();
+      addLog('INFO', `Пресет удалён: ${cur.name}`);
+    });
+
+    // Preset modal
+    const presetDialog = el('presetDialog');
+    el('openNewPresetBtn').addEventListener('click', () => {
+      el('presetNameInput').value = '';
+      el('presetDescInput').value = '';
+      el('presetDefaultInput').value = 'proxy';
+      presetDialog.showModal();
+      el('presetNameInput').focus();
+    });
+    el('closePresetBtn').addEventListener('click', () => presetDialog.close());
+    el('cancelPresetBtn').addEventListener('click', () => presetDialog.close());
+    el('presetForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const name = el('presetNameInput').value.trim();
+      if (!name) return;
+      const newId = 'custom-' + Date.now();
+      state.routingPresets.push({
+        id: newId,
+        name,
+        desc: el('presetDescInput').value.trim() || 'Пользовательский пресет',
+        builtin: false,
+        domainStrategy: 'IPIfNonMatch',
+        defaultOutbound: el('presetDefaultInput').value,
+        rules: []
+      });
+      state.activePresetId = newId;
+      renderRouting();
+      addLog('INFO', `Создан кастомный пресет маршрутизации: ${name}`);
+      presetDialog.close();
+    });
+
+    // Rule editor modal state (supports Domains + IPs + Running PC Processes & Services)
+    const ruleDialog = el('ruleDialog');
+    let editingRuleId = null;
+    let draftRuleAction = 'proxy';
+    let draftProcesses = new Set();
+    let procFilter = 'all';
+
+    function renderRuleActionButtons() {
+      document.querySelectorAll('.rule-action-btn').forEach((btn) => {
+        const active = btn.dataset.ruleAction === draftRuleAction;
+        btn.style.background = active ? (draftRuleAction === 'block' ? 'rgba(248,113,113,0.22)' : draftRuleAction === 'proxy' ? 'var(--turq)' : 'var(--bg-surface)') : 'transparent';
+        btn.style.color = active ? (draftRuleAction === 'proxy' ? '#060709' : draftRuleAction === 'block' ? 'var(--danger)' : 'var(--ink-main)') : 'var(--ink-muted)';
+      });
+    }
+
+    function renderProcPicker() {
+      const q = el('procSearchInput').value.trim().toLowerCase();
+      document.querySelectorAll('.proc-filter-btn').forEach((btn) => {
+        const active = btn.dataset.procFilter === procFilter;
+        btn.style.background = active ? 'var(--turq)' : 'transparent';
+        btn.style.color = active ? '#060709' : 'var(--ink-muted)';
+      });
+
+      // Selected chips
+      el('selectedProcChips').innerHTML = Array.from(draftProcesses).map((id) => `
+        <button type="button" data-remove-proc="${esc(id)}" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-xs font-mono-num" style="background: var(--turq-soft); border-color: var(--turq-border); color: var(--turq);">
+          <span>${esc(id)}</span>
+          <span aria-hidden="true">✕</span>
+        </button>
+      `).join('');
+
+      // Running PC list
+      const filtered = state.runningProcesses.filter((p) => {
+        if (procFilter !== 'all' && p.type !== procFilter) return false;
+        if (q && !p.label.toLowerCase().includes(q) && !p.desc.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      el('runningProcList').innerHTML = filtered.map((p) => {
+        const checked = draftProcesses.has(p.id);
+        return `
+          <button type="button" data-toggle-proc="${esc(p.id)}" class="text-left p-2 rounded-lg border flex items-center justify-between gap-2 text-xs transition-colors" style="background: ${checked ? 'var(--turq-soft)' : 'var(--bg-surface)'}; border-color: ${checked ? 'var(--turq-border)' : 'var(--border-subtle)'};">
+            <div class="min-w-0">
+              <div class="font-mono-num font-medium truncate" style="color: ${checked ? 'var(--turq)' : 'var(--ink-main)'};">${esc(p.label)}</div>
+              <div class="truncate" style="color: var(--ink-muted);">${esc(p.desc)} · PID ${p.pid}</div>
+            </div>
+            <span class="shrink-0 px-1.5 py-0.5 rounded text-xs" style="background: var(--bg-elevated); color: ${checked ? 'var(--turq)' : 'var(--ink-muted)'};">${checked ? '✓' : (p.type === 'service' ? 'Служба' : 'ПК')}</span>
+          </button>
+        `;
+      }).join('') || `<div class="col-span-2 text-center py-3 text-xs" style="color: var(--ink-muted);">Ничего не найдено — добавьте имя процесса справа.</div>`;
+    }
+
+    function openRuleModal(rule = null) {
+      editingRuleId = rule ? rule.id : null;
+      el('ruleDialogTitle').textContent = rule ? 'Редактировать правило' : 'Новое правило маршрутизации';
+      el('ruleNameInput').value = rule ? rule.name : '';
+      draftRuleAction = rule ? rule.action : 'proxy';
+      el('ruleDomainsInput').value = rule ? rule.domains.join(', ') : '';
+      el('ruleIpsInput').value = rule ? rule.ips.join(', ') : '';
+      draftProcesses = new Set(rule ? rule.processes : []);
+      el('procSearchInput').value = '';
+      el('customProcInput').value = '';
+      el('ruleFeedback').classList.add('hidden');
+      procFilter = 'all';
+      renderRuleActionButtons();
+      renderProcPicker();
+      ruleDialog.showModal();
+      el('ruleNameInput').focus();
+    }
+
+    el('openAddRuleBtn').addEventListener('click', () => openRuleModal(null));
+    el('closeRuleBtn').addEventListener('click', () => ruleDialog.close());
+    el('cancelRuleBtn').addEventListener('click', () => ruleDialog.close());
+
+    document.querySelectorAll('.rule-action-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        draftRuleAction = btn.dataset.ruleAction;
+        renderRuleActionButtons();
+      });
+    });
+
+    document.querySelectorAll('.proc-filter-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        procFilter = btn.dataset.procFilter;
+        renderProcPicker();
+      });
+    });
+
+    el('procSearchInput').addEventListener('input', renderProcPicker);
+
+    el('runningProcList').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-toggle-proc]');
+      if (!btn) return;
+      const id = btn.dataset.toggleProc;
+      if (draftProcesses.has(id)) draftProcesses.delete(id);
+      else draftProcesses.add(id);
+      renderProcPicker();
+    });
+
+    el('selectedProcChips').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-remove-proc]');
+      if (!btn) return;
+      draftProcesses.delete(btn.dataset.removeProc);
+      renderProcPicker();
+    });
+
+    el('addCustomProcBtn').addEventListener('click', () => {
+      const val = el('customProcInput').value.trim();
+      if (!val) return;
+      draftProcesses.add(val);
+      el('customProcInput').value = '';
+      renderProcPicker();
+    });
+
+    document.querySelectorAll('[data-quick-domain]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cur = el('ruleDomainsInput').value.trim();
+        const tag = btn.dataset.quickDomain;
+        el('ruleDomainsInput').value = cur ? `${cur}, ${tag}` : tag;
+      });
+    });
+
+    document.querySelectorAll('[data-quick-ip]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cur = el('ruleIpsInput').value.trim();
+        const tag = btn.dataset.quickIp;
+        el('ruleIpsInput').value = cur ? `${cur}, ${tag}` : tag;
+      });
+    });
+
+    const splitTokens = (val) => val.split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean);
+
+    el('ruleForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const domains = splitTokens(el('ruleDomainsInput').value);
+      const ips = splitTokens(el('ruleIpsInput').value);
+      const processes = Array.from(draftProcesses);
+      const fb = el('ruleFeedback');
+      if (domains.length === 0 && ips.length === 0 && processes.length === 0) {
+        fb.textContent = 'Укажите хотя бы один домен, IP/CIDR или процесс/службу ПК.';
+        fb.style.color = 'var(--danger)';
+        fb.classList.remove('hidden');
+        return;
+      }
+
+      const preset = getActivePreset();
+      const name = el('ruleNameInput').value.trim() || (processes[0] || domains[0] || ips[0]);
+      if (editingRuleId) {
+        const target = preset.rules.find((r) => r.id === editingRuleId);
+        if (target) {
+          target.name = name;
+          target.action = draftRuleAction;
+          target.domains = domains;
+          target.ips = ips;
+          target.processes = processes;
+        }
+        addLog('INFO', `Обновлено правило «${name}» в пресете «${preset.name}»`);
+      } else {
+        preset.rules.push({
+          id: 'rule-' + Date.now(),
+          name,
+          action: draftRuleAction,
+          enabled: true,
+          domains,
+          ips,
+          processes
+        });
+        addLog('INFO', `Добавлено правило «${name}» (${draftRuleAction.toUpperCase()}) в пресет «${preset.name}»`);
+      }
+      renderRouting();
+      ruleDialog.close();
+    });
+
+    el('routingRulesList').addEventListener('click', (e) => {
+      const preset = getActivePreset();
+      const toggleBtn = e.target.closest('[data-toggle-rule]');
+      if (toggleBtn) {
+        const r = preset.rules.find((x) => x.id === toggleBtn.dataset.toggleRule);
+        if (r) { r.enabled = !r.enabled; renderRouting(); }
+        return;
+      }
+      const moveBtn = e.target.closest('[data-move-rule]');
+      if (moveBtn) {
+        const idx = preset.rules.findIndex((x) => x.id === moveBtn.dataset.moveRule);
+        const dir = Number(moveBtn.dataset.dir);
+        const next = idx + dir;
+        if (idx >= 0 && next >= 0 && next < preset.rules.length) {
+          [preset.rules[idx], preset.rules[next]] = [preset.rules[next], preset.rules[idx]];
+          renderRouting();
+        }
+        return;
+      }
+      const editBtn = e.target.closest('[data-edit-rule]');
+      if (editBtn) {
+        const r = preset.rules.find((x) => x.id === editBtn.dataset.editRule);
+        if (r) openRuleModal(r);
+        return;
+      }
+      const delBtn = e.target.closest('[data-delete-rule]');
+      if (delBtn) {
+        preset.rules = preset.rules.filter((x) => x.id !== delBtn.dataset.deleteRule);
+        renderRouting();
+      }
+    });
+
+    el('connectBtn').addEventListener('click', toggleConnect);
+
+    el('serverTableBody').addEventListener('click', (e) => {
+      const target = e.target.closest('[data-select-server]');
+      if (!target) return;
+      state.activeServerId = Number(target.dataset.selectServer);
+      renderActiveServer();
+      renderServerTable();
+      const s = state.servers.find((x) => x.id === state.activeServerId);
+      addLog('INFO', `Выбран профиль: ${s.name} (${s.proto})`);
+      if (state.status === 'connected') updateConnectionUI();
+    });
+
+    el('pingAllBtn').addEventListener('click', () => {
+      state.servers.forEach((s) => { s.ping = Math.max(18, s.ping + Math.floor(Math.random() * 19 - 9)); });
+      renderServerTable();
+      renderActiveServer();
+      addLog('INFO', 'Проверка Real Delay (HTTP 204) завершена для всех серверов.');
+    });
+
+    el('refreshSubBtn').addEventListener('click', () => {
+      addLog('INFO', 'Подписки синхронизированы — новых серверов не найдено.');
+    });
+
+    el('coreSelect').addEventListener('change', (e) => {
+      state.core = e.target.value;
+      el('headerCoreChip').textContent = state.core;
+      addLog('INFO', `Активное ядро изменено на ${state.core}`);
+    });
+
+    document.querySelectorAll('.switch-track').forEach((sw) => {
+      sw.addEventListener('click', () => {
+        const next = sw.getAttribute('aria-checked') !== 'true';
+        sw.setAttribute('aria-checked', String(next));
+      });
+    });
+
+    el('themeToggle').addEventListener('click', () => {
+      const isLight = document.body.classList.toggle('light-theme');
+      el('themeIconSun').classList.toggle('hidden', !isLight);
+      el('themeIconMoon').classList.toggle('hidden', isLight);
+    });
+
+    el('clearLogsBtn').addEventListener('click', () => {
+      state.logs = [];
+      renderLogs();
+    });
+
+    // Import dialog
+    const dialog = el('importDialog');
+    const openDialog = () => {
+      el('importFeedback').classList.add('hidden');
+      dialog.showModal();
+      el('configInput').focus();
+    };
+    ['openImportSidebar', 'openImportTop', 'openImportCard', 'openImportServers'].forEach((id) => {
+      el(id).addEventListener('click', openDialog);
+    });
+    el('closeImportBtn').addEventListener('click', () => dialog.close());
+    el('cancelImportBtn').addEventListener('click', () => dialog.close());
+    el('fillDemoUri').addEventListener('click', () => {
+      el('configInput').value = 'vless://9f8c2a1b-4d5e-6f7a-8b9c-0d1e2f3a4b5c@de-fra-09.noctis.net:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome#Germany%20·%20Frankfurt%20New';
+    });
+
+    el('importForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const parsed = parseConfigInput(el('configInput').value);
+      const fb = el('importFeedback');
+      if (!parsed || parsed.error) {
+        fb.textContent = parsed ? parsed.error : 'Вставьте ссылку или JSON-конфиг.';
+        fb.style.color = 'var(--danger)';
+        fb.classList.remove('hidden');
+        return;
+      }
+      const nextId = Math.max(...state.servers.map((s) => s.id)) + 1;
+      state.servers.unshift({ id: nextId, ...parsed });
+      state.activeServerId = nextId;
+      renderActiveServer();
+      renderServerTable();
+      addLog('INFO', `Импортирован конфиг: ${parsed.name} (${parsed.proto})`);
+      el('configInput').value = '';
+      dialog.close();
+      setTab('home');
+    });
+
+    // Init
+    setTab('home');
+    setProxyMode('system');
+    renderRouting();
+    renderActiveServer();
+    renderServerTable();
+    renderSparkline();
+    updateConnectionUI();
+    addLog('INFO', 'Noctis готов к работе. Выберите сервер или вставьте конфиг.');
+  </script>
+</body>
+</html>

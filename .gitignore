@@ -1,0 +1,27 @@
+# Dependencies & build output
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Core binary, wintun & geodata (downloaded via setup script, not committed to git)
+src-tauri/binaries/*.exe
+src-tauri/binaries/*.dll
+src-tauri/resources/*.dat
+
+# Local portable test data
+data/
+
+# Secrets & local user profiles
+.env
+.env.*
+!.env.example
+*.local
+*.log
+
+# OS & editor junk
+.vs/
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
