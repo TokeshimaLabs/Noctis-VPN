@@ -1,11 +1,20 @@
 use serde::Serialize;
 use std::{
     collections::HashSet,
-    fs,
+    fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
-use crate::store::RoutingPreset;
+use crate::{store::RoutingPreset, XRAY_PINNED_VERSION};
+
+const BUNDLED_VERSION_MARKER: &str = ".bundled-version";
+
+fn geo_fs_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct GeoIndex {
@@ -21,12 +30,22 @@ pub struct GeoTagIssue {
     pub tag: String,
 }
 
-/// Ensures `<data_dir>/geo/{geoip.dat,geosite.dat}` exist and refreshes them when a newer
-/// bundled copy ships with an app update (without overwriting newer user-updated `.dat` files).
+/// Ensures `<data_dir>/geo/{geoip.dat,geosite.dat}` exist and refreshes them when the
+/// bundled `XRAY_PINNED_VERSION` changes (independent of archive mtimes). Copies atomically
+/// via `.tmp` + `fs::rename` under a process-wide mutex so concurrent callers never read partial `.dat` files.
 /// Returns `(geo_dir, any_file_updated)`.
 pub fn ensure_geo_files(
     data_dir: &Path,
     resource_dir: Option<&Path>,
+) -> Result<(PathBuf, bool), String> {
+    let _guard = geo_fs_lock().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_geo_files_with_version(data_dir, resource_dir, XRAY_PINNED_VERSION)
+}
+
+fn ensure_geo_files_with_version(
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+    bundled_version: &str,
 ) -> Result<(PathBuf, bool), String> {
     let geo_dir = data_dir.join("geo");
     fs::create_dir_all(&geo_dir).map_err(|e| format!("Не удалось создать папку geo: {e}"))?;
@@ -47,34 +66,71 @@ pub fn ensure_geo_files(
         search_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
     }
 
+    let marker_path = geo_dir.join(BUNDLED_VERSION_MARKER);
+    let current_marker = fs::read_to_string(&marker_path)
+        .ok()
+        .map(|s| s.trim().to_string());
+    let version_changed = current_marker.as_deref() != Some(bundled_version);
+
     let mut updated = false;
+    let mut all_present = true;
     for filename in ["geoip.dat", "geosite.dat"] {
         let dst = geo_dir.join(filename);
+        let dst_missing = !dst.exists() || fs::metadata(&dst).is_ok_and(|m| m.len() == 0);
+        if !dst_missing && !version_changed {
+            continue;
+        }
         let Some(src) = search_dirs
             .iter()
             .map(|d| d.join(filename))
             .find(|p| p.exists())
         else {
+            if dst_missing {
+                all_present = false;
+            }
             continue;
         };
 
-        let needs_copy = match (fs::metadata(&src), fs::metadata(&dst)) {
-            (Ok(src_m), Ok(dst_m)) => {
-                dst_m.len() == 0
-                    || (src_m.len() != dst_m.len() && src_m.modified().ok() > dst_m.modified().ok())
+        let tmp = geo_dir.join(format!("{filename}.tmp"));
+        fs::copy(&src, &tmp)
+            .map_err(|e| format!("Не удалось скопировать {filename} в {}: {e}", tmp.display()))?;
+        if let Ok(f) = File::open(&tmp) {
+            let _ = f.sync_all();
+        }
+        fs::rename(&tmp, &dst)
+            .map_err(|e| format!("Не удалось обновить {filename} в {}: {e}", dst.display()))?;
+        updated = true;
+    }
+
+    if all_present && version_changed {
+        let tmp_marker = geo_dir.join(format!("{BUNDLED_VERSION_MARKER}.tmp"));
+        if let Ok(mut f) = File::create(&tmp_marker) {
+            if f.write_all(bundled_version.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = fs::rename(&tmp_marker, &marker_path);
             }
-            (Ok(_), Err(_)) => true,
-            _ => false,
-        };
-        if needs_copy {
-            fs::copy(&src, &dst).map_err(|e| {
-                format!("Не удалось скопировать {filename} в {}: {e}", dst.display())
-            })?;
-            updated = true;
         }
     }
 
     Ok((geo_dir, updated))
+}
+
+/// Ensures bundled geo `.dat` files are up to date and loads/reuses [`GeoIndex`]
+/// under a single lock so concurrent warmup and validation calls never see partial files.
+pub fn get_or_load_geo_index(
+    geo_cache: &Mutex<Option<GeoIndex>>,
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+) -> Result<(PathBuf, GeoIndex), String> {
+    let mut cache_guard = geo_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let (geo_dir, updated) = ensure_geo_files(data_dir, resource_dir)?;
+    if !updated {
+        if let Some(cached) = cache_guard.as_ref() {
+            return Ok((geo_dir, cached.clone()));
+        }
+    }
+    let idx = load_geo_index(&geo_dir);
+    *cache_guard = Some(idx.clone());
+    Ok((geo_dir, idx))
 }
 
 /// Reads all country/site codes from `<geo_dir>/geosite.dat` and `<geo_dir>/geoip.dat`
@@ -301,5 +357,36 @@ mod tests {
         assert_eq!(issues.len(), 2);
         assert_eq!(issues[0].tag, "geosite:definitely-nonexistent-tag");
         assert_eq!(issues[1].tag, "geoip:zz-nope");
+    }
+
+    #[test]
+    fn updates_geo_files_atomically_when_bundled_version_changes() {
+        let root = std::env::temp_dir().join(format!("noctis_geo_ver_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let res = root.join("res");
+        let data = root.join("data");
+        fs::create_dir_all(&res).unwrap();
+        fs::write(res.join("geoip.dat"), b"v1-geoip").unwrap();
+        fs::write(res.join("geosite.dat"), b"v1-geosite").unwrap();
+
+        let (geo_dir, updated1) = ensure_geo_files_with_version(&data, Some(&res), "v1").unwrap();
+        assert!(updated1);
+        assert_eq!(fs::read(geo_dir.join("geoip.dat")).unwrap(), b"v1-geoip");
+        assert!(!geo_dir.join("geoip.dat.tmp").exists());
+
+        // Same version -> no redundant copy.
+        let (_, updated2) = ensure_geo_files_with_version(&data, Some(&res), "v1").unwrap();
+        assert!(!updated2);
+
+        // New bundled version with updated content -> atomically refreshed even without newer mtime.
+        fs::write(res.join("geoip.dat"), b"v2-geoip-updated").unwrap();
+        let (_, updated3) = ensure_geo_files_with_version(&data, Some(&res), "v2").unwrap();
+        assert!(updated3);
+        assert_eq!(
+            fs::read(geo_dir.join("geoip.dat")).unwrap(),
+            b"v2-geoip-updated"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

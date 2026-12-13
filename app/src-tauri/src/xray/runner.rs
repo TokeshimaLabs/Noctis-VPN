@@ -73,6 +73,9 @@ struct ActiveSession {
 }
 
 pub struct XrayManager {
+    /// Serializes `start()` and `stop()` so concurrent async commands or `RunEvent::Exit`
+    /// can never race during the Xray startup wait window.
+    lifecycle: Mutex<()>,
     session: Arc<Mutex<Option<ActiveSession>>>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
     log_seq: Arc<Mutex<u64>>,
@@ -88,6 +91,7 @@ impl Default for XrayManager {
 impl XrayManager {
     pub fn new() -> Self {
         Self {
+            lifecycle: Mutex::new(()),
             session: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             log_seq: Arc::new(Mutex::new(1)),
@@ -150,9 +154,11 @@ impl XrayManager {
         server: &ServerProfile,
         preset: &RoutingPreset,
     ) -> Result<ConnectionStatus, String> {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+
         // Stop any existing session first so mode changes (including unsupported TUN) never leave
         // a stale Xray instance running under outdated settings.
-        let _ = self.stop(Some(app));
+        let _ = self.stop_unlocked(Some(app));
 
         if prefs.proxy_mode == "tun" {
             return Err(
@@ -387,6 +393,11 @@ impl XrayManager {
     }
 
     pub fn stop(&self, app: Option<&AppHandle>) -> Result<ConnectionStatus, String> {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.stop_unlocked(app)
+    }
+
+    fn stop_unlocked(&self, app: Option<&AppHandle>) -> Result<ConnectionStatus, String> {
         let taken = self
             .session
             .lock()

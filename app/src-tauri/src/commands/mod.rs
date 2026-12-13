@@ -1,14 +1,13 @@
 use serde::Serialize;
 use std::{
     collections::HashMap,
-    path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
-    routing::{ensure_geo_files, load_geo_index, validate_preset_geo_tags, GeoIndex, GeoTagIssue},
+    routing::{get_or_load_geo_index, validate_preset_geo_tags, GeoTagIssue},
     store::{Preferences, ServerProfile, ServerView, Subscription, SubscriptionView},
     xray::{
         parser::{fetch_subscription, next_id, parse_import_text},
@@ -98,27 +97,6 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// Returns a cached [`GeoIndex`], copying/reloading `.dat` files only on first access
-/// or when bundled geo databases were updated.
-fn get_or_load_geo_index(
-    geo_cache: &Arc<Mutex<Option<GeoIndex>>>,
-    data_dir: &Path,
-    resource_dir: Option<&Path>,
-) -> Result<GeoIndex, String> {
-    let (geo_dir, updated) = ensure_geo_files(data_dir, resource_dir)?;
-    {
-        let guard = geo_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if !updated {
-            if let Some(cached) = guard.as_ref() {
-                return Ok(cached.clone());
-            }
-        }
-    }
-    let idx = load_geo_index(&geo_dir);
-    *geo_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx.clone());
-    Ok(idx)
 }
 
 /// Preserves existing server IDs for matching `(name, address, port)` entries during
@@ -216,7 +194,7 @@ pub async fn save_preferences(
 
         if should_restart {
             if let (Some(srv), Some(preset)) = (active_server, active_preset) {
-                let geo_idx =
+                let (_, geo_idx) =
                     get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
                 let issues = validate_preset_geo_tags(&preset, &geo_idx);
                 if !issues.is_empty() {
@@ -782,7 +760,8 @@ pub async fn connect(
             (guard.prefs.clone(), srv, preset)
         };
 
-        let geo_idx = get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
+        let (_, geo_idx) =
+            get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
         let issues = validate_preset_geo_tags(&preset, &geo_idx);
         if !issues.is_empty() {
             let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
@@ -889,7 +868,7 @@ pub async fn validate_preset_geo(
                 .cloned()
                 .ok_or_else(|| "Пресет не найден.".to_string())?
         };
-        let idx = get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
+        let (_, idx) = get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
         Ok(validate_preset_geo_tags(&preset, &idx))
     })
     .await

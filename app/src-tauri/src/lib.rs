@@ -60,12 +60,9 @@ pub fn run() {
             let data_dir = state.store.data_dir().to_path_buf();
             let res_dir = app.path().resource_dir().ok();
             let geo_cache = Arc::clone(&state.geo_index);
-            // Warm geo files & index off the main UI thread so window startup never blocks.
+            // Warm geo files & index off the main UI thread under the shared cache lock.
             std::thread::spawn(move || {
-                if let Ok((geo_dir, _)) = routing::ensure_geo_files(&data_dir, res_dir.as_deref()) {
-                    let idx = routing::load_geo_index(&geo_dir);
-                    *geo_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx);
-                }
+                let _ = routing::get_or_load_geo_index(&geo_cache, &data_dir, res_dir.as_deref());
             });
             state.xray.push_log(
                 None,
