@@ -280,14 +280,23 @@ pub async fn save_preferences(
             flush_dns_cache();
         }
 
+        let mut notice: Option<String> = None;
         if sync_auto {
             let needs_task = prefs.proxy_mode == "tun" || prefs.tun_auto_elevate;
-            if let Ok(Some(note)) = sync_autostart(prefs.autostart, needs_task, is_elevated()) {
-                xray.push_log(Some(&app), "WARN", note);
+            match sync_autostart(prefs.autostart, needs_task, is_elevated()) {
+                Ok(Some(note)) => {
+                    xray.push_log(Some(&app), "WARN", note.clone());
+                    notice = Some(note);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    xray.push_log(Some(&app), "WARN", err.clone());
+                    notice = Some(err);
+                }
             }
         }
 
-        if should_restart {
+        let mut status = if should_restart {
             if let (Some(srv), Some(preset)) = (active_server, active_preset) {
                 let (_, geo_idx) =
                     get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
@@ -300,18 +309,25 @@ pub async fn save_preferences(
                         tags.join(", ")
                     ));
                 }
-                return xray.start(
+                xray.start(
                     &app,
                     store.data_dir(),
                     res_dir.as_deref(),
                     &prefs,
                     &srv,
                     &preset,
-                );
+                )?
+            } else {
+                xray.status()
             }
-        }
+        } else {
+            xray.status()
+        };
 
-        Ok(xray.status())
+        if status.error.is_none() {
+            status.error = notice;
+        }
+        Ok(status)
     })
     .await
     .map_err(|e| format!("Ошибка фоновой задачи сохранения: {e}"))?

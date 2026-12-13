@@ -283,7 +283,7 @@ export default function App() {
       dirtyRef.current = false
       void savePreferences(prefs)
         .then((nextConn) => {
-          setBannerError(null)
+          setBannerError(nextConn.error ?? null)
           setConnection(nextConn)
         })
         .catch((err: unknown) => {
@@ -1868,7 +1868,7 @@ export default function App() {
                       </SelectTrigger>
                       <SelectContent>
                         <SelectGroup>
-                          <SelectItem value="v2fly">v2fly (стандартная)</SelectItem>
+                          <SelectItem value="v2fly">v2fly / Loyalsoldier (стандартная)</SelectItem>
                           <SelectItem value="ru-blocked">
                             Расширенная (geosite:ru-blocked)
                           </SelectItem>
@@ -2133,7 +2133,7 @@ export default function App() {
                   title="Запускать вместе с Windows"
                   desc={
                     prefs.proxyMode === 'tun' || prefs.tunAutoElevate
-                      ? 'Задача Планировщика Windows с наивысшими правами'
+                      ? 'Задача Планировщика (Program Files) или HKCU\\Run с запросом UAC'
                       : 'Обычный запуск через HKCU\\Run без окна UAC'
                   }
                   checked={prefs.autostart}
@@ -2255,7 +2255,9 @@ export default function App() {
             <DialogDescription>
               Для создания сетевого адаптера Wintun, системных маршрутов и WFP-фильтров защиты от
               утечек Noctis перезапустится с запросом UAC. Если отменить окно UAC, приложение
-              продолжит работу в режиме System Proxy.
+              продолжит работу в режиме System Proxy. Если подтвердить UAC учётной записью другого
+              администратора, будут использованы его профили %APPDATA% и HKCU — для обычных
+              учётных записей рекомендуется Portable-версия.
             </DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-2">

@@ -51,6 +51,8 @@ pub fn run() {
             system::show_handoff_timeout_error();
             return;
         }
+        // Brief pause so trailing WebView2 child processes of the previous instance release the user-data lock.
+        std::thread::sleep(std::time::Duration::from_millis(150));
     }
 
     let elevated = system::is_elevated();

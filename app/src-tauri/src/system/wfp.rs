@@ -23,13 +23,13 @@ mod win {
                     FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmSubLayerAdd0,
                     FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
                     FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                    FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0, FWPM_SESSION0,
-                    FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT,
-                    FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
+                    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
+                    FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK,
+                    FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
                     FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET,
-                    FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
-                    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+                    FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
+                    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
                 },
             },
         },
@@ -124,7 +124,30 @@ mod win {
                 )?;
             }
 
-            // 3. Permit private LAN, link-local, and broadcast IPv4 ranges.
+            // 3. Block outbound DNS (53) and DoT (853) outside Xray/Wintun/loopback.
+            // Weight 13 sits below xray.exe (15) and Wintun/loopback (14), and above LAN permits (12),
+            // preventing DNS leaks to the LAN router (e.g. 192.168.1.1:53) when xray.exe crashes.
+            for layer in [
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+            ] {
+                for port in [53u16, 853u16] {
+                    let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                    cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                    cond.matchType = FWP_MATCH_EQUAL;
+                    cond.conditionValue.r#type = FWP_UINT16;
+                    cond.conditionValue.Anonymous.uint16 = port;
+                    self.add_filter(
+                        layer,
+                        "Noctis Block DNS Leak",
+                        FWP_ACTION_BLOCK,
+                        13,
+                        &[cond],
+                    )?;
+                }
+            }
+
+            // 4. Permit private LAN, link-local, and broadcast IPv4 ranges (below DNS block).
             for (ip, mask) in [
                 (Ipv4Addr::new(127, 0, 0, 0), Ipv4Addr::new(255, 0, 0, 0)),
                 (Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(255, 0, 0, 0)),
@@ -150,12 +173,12 @@ mod win {
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     "Noctis Permit LAN v4",
                     FWP_ACTION_PERMIT,
-                    13,
+                    12,
                     &[cond],
                 )?;
             }
 
-            // 4. Permit loopback, ULA, link-local, and multicast IPv6 ranges.
+            // 5. Permit loopback, ULA, link-local, and multicast IPv6 ranges (below DNS block).
             for (ip6, prefix) in [
                 (Ipv6Addr::LOCALHOST, 128u8),
                 (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
@@ -175,12 +198,12 @@ mod win {
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                     "Noctis Permit LAN v6",
                     FWP_ACTION_PERMIT,
-                    13,
+                    12,
                     &[cond],
                 )?;
             }
 
-            // 5. Block all remaining outbound IPv4 & IPv6 traffic outside Xray and Wintun.
+            // 6. Block all remaining outbound IPv4 & IPv6 traffic outside Xray and Wintun.
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
