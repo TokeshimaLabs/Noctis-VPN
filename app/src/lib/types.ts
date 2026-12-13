@@ -98,6 +98,7 @@ export interface ConnectionStatus {
   proxyMode: string
   startedAt: number | null
   killSwitchActive: boolean
+  needsElevatedTaskRemoval?: boolean
   error: string | null
 }
 

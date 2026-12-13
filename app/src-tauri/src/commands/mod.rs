@@ -10,7 +10,7 @@ use crate::{
     routing::{get_or_load_geo_index, update_geo_databases, validate_preset_geo_tags, GeoTagIssue},
     store::{Preferences, ServerProfile, ServerView, Subscription, SubscriptionView},
     system::{
-        autostart::sync_autostart,
+        autostart::{remove_elevated_task_with_uac, sync_autostart},
         flush_dns_cache, is_elevated,
         processes::{scan_processes_and_services, ProcessCandidate},
         request_uac_relaunch,
@@ -281,14 +281,18 @@ pub async fn save_preferences(
         }
 
         let mut notice: Option<String> = None;
+        let mut needs_elevated_task_removal = false;
         if sync_auto {
             let needs_task = prefs.proxy_mode == "tun" || prefs.tun_auto_elevate;
-            match sync_autostart(prefs.autostart, needs_task, is_elevated()) {
-                Ok(Some(note)) => {
-                    xray.push_log(Some(&app), "WARN", note.clone());
-                    notice = Some(note);
+            // Never pop a surprise UAC dialog on background settings save; ask the UI to confirm first.
+            match sync_autostart(prefs.autostart, needs_task, is_elevated(), false) {
+                Ok(outcome) => {
+                    needs_elevated_task_removal = outcome.needs_elevated_task_removal;
+                    if let Some(note) = outcome.notice {
+                        xray.push_log(Some(&app), "WARN", note.clone());
+                        notice = Some(note);
+                    }
                 }
-                Ok(None) => {}
                 Err(err) => {
                     xray.push_log(Some(&app), "WARN", err.clone());
                     notice = Some(err);
@@ -324,6 +328,7 @@ pub async fn save_preferences(
             xray.status()
         };
 
+        status.needs_elevated_task_removal = needs_elevated_task_removal;
         if status.error.is_none() {
             status.error = notice;
         }
@@ -973,6 +978,29 @@ pub async fn relaunch_as_admin(
     })
     .await
     .map_err(|e| format!("Ошибка UAC-перезапуска: {e}"))?
+}
+
+#[tauri::command]
+pub async fn remove_elevated_autostart_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let xray = Arc::clone(&state.xray);
+    tauri::async_runtime::spawn_blocking(move || {
+        let removed = remove_elevated_task_with_uac(is_elevated());
+        xray.push_log(
+            Some(&app),
+            if removed { "INFO" } else { "WARN" },
+            if removed {
+                "Задача Планировщика «NoctisVPN» удалена.".to_string()
+            } else {
+                "Задача Планировщика «NoctisVPN» не удалена (UAC отменён).".to_string()
+            },
+        );
+        removed
+    })
+    .await
+    .map_err(|e| format!("Ошибка удаления задачи Планировщика: {e}"))
 }
 
 #[tauri::command]

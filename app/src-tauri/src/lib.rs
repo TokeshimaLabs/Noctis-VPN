@@ -169,6 +169,7 @@ pub fn run() {
             commands::test_all_delays,
             commands::validate_preset_geo,
             commands::relaunch_as_admin,
+            commands::remove_elevated_autostart_task,
             commands::list_processes,
             commands::update_geo_files,
             commands::clear_logs,

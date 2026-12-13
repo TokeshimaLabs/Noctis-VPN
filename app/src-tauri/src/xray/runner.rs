@@ -61,6 +61,7 @@ pub struct ConnectionStatus {
     pub proxy_mode: String,
     pub started_at: Option<u64>,
     pub kill_switch_active: bool,
+    pub needs_elevated_task_removal: bool,
     pub error: Option<String>,
 }
 
@@ -121,6 +122,7 @@ impl XrayManager {
                 proxy_mode: s.proxy_mode.clone(),
                 started_at: Some(s.started_at),
                 kill_switch_active: ks_active,
+                needs_elevated_task_removal: false,
                 error: None,
             },
             None => ConnectionStatus {
@@ -130,6 +132,7 @@ impl XrayManager {
                 proxy_mode: String::new(),
                 started_at: None,
                 kill_switch_active: ks_active,
+                needs_elevated_task_removal: false,
                 error: None,
             },
         }
@@ -352,6 +355,7 @@ impl XrayManager {
             proxy_mode: prefs.proxy_mode.clone(),
             started_at: Some(started_at),
             kill_switch_active: want_kill_switch,
+            needs_elevated_task_removal: false,
             error: None,
         };
 

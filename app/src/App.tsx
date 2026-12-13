@@ -68,6 +68,7 @@ import {
   listProcesses,
   refreshSubscription,
   relaunchAsAdmin,
+  removeElevatedAutostartTask,
   savePreferences,
   selectServer,
   setSubscriptionViaTunnel,
@@ -187,6 +188,8 @@ export default function App() {
   const [uacOpen, setUacOpen] = useState(false)
   const [uacActivateTun, setUacActivateTun] = useState(true)
   const [uacPending, setUacPending] = useState(false)
+  const [taskDeleteOpen, setTaskDeleteOpen] = useState(false)
+  const [taskDeletePending, setTaskDeletePending] = useState(false)
 
   const [ruleModalOpen, setRuleModalOpen] = useState(false)
   const [draftRuleName, setDraftRuleName] = useState('')
@@ -285,6 +288,9 @@ export default function App() {
         .then((nextConn) => {
           setBannerError(nextConn.error ?? null)
           setConnection(nextConn)
+          if (nextConn.needsElevatedTaskRemoval) {
+            setTaskDeleteOpen(true)
+          }
         })
         .catch((err: unknown) => {
           setBannerError(extractErr(err))
@@ -334,7 +340,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'v') return
-      if (importOpen || subOpen || ruleModalOpen || uacOpen) return
+      if (importOpen || subOpen || ruleModalOpen || uacOpen || taskDeleteOpen) return
       const el = document.activeElement
       if (
         el &&
@@ -355,7 +361,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [importOpen, subOpen, ruleModalOpen, uacOpen])
+  }, [importOpen, subOpen, ruleModalOpen, uacOpen, taskDeleteOpen])
 
   // Auto-scroll logs when viewing Logs tab
   useEffect(() => {
@@ -561,6 +567,28 @@ export default function App() {
       setBannerError(extractErr(err))
     } finally {
       setUacPending(false)
+    }
+  }
+
+  async function handleConfirmRemoveTask() {
+    if (taskDeletePending) return
+    setTaskDeletePending(true)
+    try {
+      const removed = await removeElevatedAutostartTask()
+      setTaskDeleteOpen(false)
+      if (removed) {
+        setBannerError(null)
+        setStatusMessage('Задача Планировщика «NoctisVPN» удалена.')
+      } else {
+        setBannerError(
+          'Задача Планировщика «NoctisVPN» не удалена (UAC отменён) — автозапуск от администратора остаётся активным.',
+        )
+      }
+    } catch (err) {
+      setTaskDeleteOpen(false)
+      setBannerError(extractErr(err))
+    } finally {
+      setTaskDeletePending(false)
     }
   }
 
@@ -2266,6 +2294,27 @@ export default function App() {
             </Button>
             <Button disabled={uacPending} onClick={() => void handleConfirmUac()}>
               {uacPending ? 'Ожидание UAC...' : 'Перезапустить от администратора'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Elevated Scheduled Task Removal Confirmation Dialog */}
+      <Dialog open={taskDeleteOpen} onOpenChange={setTaskDeleteOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Нужно удалить задачу автозапуска администратора</DialogTitle>
+            <DialogDescription>
+              В Планировщике Windows осталась задача «NoctisVPN» с повышенными правами. Чтобы
+              удалить её из обычной сессии, Windows запросит подтверждение UAC.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setTaskDeleteOpen(false)}>
+              Оставить
+            </Button>
+            <Button disabled={taskDeletePending} onClick={() => void handleConfirmRemoveTask()}>
+              {taskDeletePending ? 'Ожидание UAC...' : 'Удалить задачу (UAC)'}
             </Button>
           </div>
         </DialogContent>

@@ -242,6 +242,11 @@ export async function relaunchAsAdmin(activateTun: boolean): Promise<boolean> {
   return call<boolean>('relaunch_as_admin', { activateTun })
 }
 
+export async function removeElevatedAutostartTask(): Promise<boolean> {
+  if (!isTauriRuntime()) return true
+  return call<boolean>('remove_elevated_autostart_task')
+}
+
 export async function listProcesses(): Promise<ProcessCandidate[]> {
   if (!isTauriRuntime()) return []
   return call<ProcessCandidate[]>('list_processes')
