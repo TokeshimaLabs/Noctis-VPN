@@ -80,8 +80,26 @@ jobs:
           NOCTIS_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
         run: |
           if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-            Write-Host "Signing key detected: enabling Tauri updater artifacts (.sig)."
-            npx tauri build --bundles nsis --config src-tauri/tauri.updater.conf.json
+            if (-not $env:NOCTIS_UPDATER_PUBKEY) {
+              throw "TAURI_SIGNING_PRIVATE_KEY is set, but Repository Variable TAURI_UPDATER_PUBKEY is missing."
+            }
+            Write-Host "Signing key + pubkey detected: enabling Tauri updater artifacts (.sig)."
+            $updaterCfgPath = "src-tauri/tauri.updater.generated.json"
+            $updaterCfg = [ordered]@{
+              bundle  = [ordered]@{ createUpdaterArtifacts = $true }
+              plugins = [ordered]@{
+                updater = [ordered]@{
+                  pubkey    = $env:NOCTIS_UPDATER_PUBKEY.Trim()
+                  endpoints = @("https://github.com/${{ github.repository }}/releases/latest/download/latest.json")
+                }
+              }
+            }
+            $updaterCfg | ConvertTo-Json -Depth 5 | Set-Content -Path $updaterCfgPath -Encoding UTF8
+            try {
+              npx tauri build --bundles nsis --config $updaterCfgPath
+            } finally {
+              Remove-Item -Path $updaterCfgPath -Force -ErrorAction SilentlyContinue
+            }
           } else {
             Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret: building unsigned NSIS installer."
             npx tauri build --bundles nsis
