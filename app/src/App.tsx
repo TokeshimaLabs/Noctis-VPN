@@ -5,7 +5,9 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
+  Check,
   ClipboardPaste,
+  Folder,
   GitFork,
   Link2,
   Loader2,
@@ -16,6 +18,8 @@ import {
   RefreshCw,
   Server,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   Sun,
   Terminal,
   Trash2,
@@ -61,12 +65,15 @@ import {
   disconnectCore,
   getBootstrapState,
   importConfigs,
+  listProcesses,
   refreshSubscription,
+  relaunchAsAdmin,
   savePreferences,
   selectServer,
   setSubscriptionViaTunnel,
   subscribeCoreEvents,
   testAllDelays,
+  updateGeoFiles,
   validatePresetGeo,
 } from '@/lib/ipc'
 import type {
@@ -77,6 +84,7 @@ import type {
   GeoTagIssue,
   LogEntry,
   Preferences,
+  ProcessCandidate,
   ProxyMode,
   RuleAction,
   ServerView,
@@ -88,6 +96,7 @@ import { cn } from '@/lib/utils'
 
 type TabId = 'connect' | 'servers' | 'routing' | 'settings' | 'logs'
 type LogLevelFilter = 'ALL' | 'INFO' | 'WARN' | 'ERROR' | 'DEBUG'
+type ProcKindFilter = 'all' | 'app' | 'service'
 
 const NAV_ITEMS: { id: TabId; label: string; icon: typeof Activity }[] = [
   { id: 'connect', label: 'Подключение', icon: Activity },
@@ -103,6 +112,12 @@ function extractErr(err: unknown): string {
   if (typeof err === 'string') return err
   if (err instanceof Error) return err.message
   return String(err)
+}
+
+function modeLabel(mode: string): string {
+  if (mode === 'tun') return 'TUN'
+  if (mode === 'manual') return 'Manual'
+  return 'System Proxy'
 }
 
 export default function App() {
@@ -121,9 +136,10 @@ export default function App() {
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: '0.1.1',
+    version: '0.2.1',
     xrayVersion: 'v26.11.9',
     isPortable: false,
+    isElevated: false,
     dataDir: '%APPDATA%\\Noctis',
     startupWarning: null,
     readOnly: false,
@@ -135,6 +151,7 @@ export default function App() {
   )
   const [connecting, setConnecting] = useState(false)
   const [testingDelays, setTestingDelays] = useState(false)
+  const [updatingGeo, setUpdatingGeo] = useState(false)
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null)
   const [serverFilter, setServerFilter] = useState<string>('all')
   const [geoIssues, setGeoIssues] = useState<GeoTagIssue[]>([])
@@ -150,6 +167,8 @@ export default function App() {
   const [tunNameDraft, setTunNameDraft] = useState(DEFAULT_PREFS.tunName)
   const [remoteDnsDraft, setRemoteDnsDraft] = useState(DEFAULT_PREFS.dns.remoteDns)
   const [directDnsDraft, setDirectDnsDraft] = useState(DEFAULT_PREFS.dns.directDns)
+  const [lanUserDraft, setLanUserDraft] = useState(DEFAULT_PREFS.lanUser)
+  const [lanPassDraft, setLanPassDraft] = useState(DEFAULT_PREFS.lanPass)
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
 
   // Dialog states
@@ -165,6 +184,10 @@ export default function App() {
   const [subSubmitting, setSubSubmitting] = useState(false)
   const [subFeedback, setSubFeedback] = useState<string | null>(null)
 
+  const [uacOpen, setUacOpen] = useState(false)
+  const [uacActivateTun, setUacActivateTun] = useState(true)
+  const [uacPending, setUacPending] = useState(false)
+
   const [ruleModalOpen, setRuleModalOpen] = useState(false)
   const [draftRuleName, setDraftRuleName] = useState('')
   const [draftRuleAction, setDraftRuleAction] = useState<RuleAction>('proxy')
@@ -172,6 +195,10 @@ export default function App() {
   const [draftIps, setDraftIps] = useState('')
   const [draftProcesses, setDraftProcesses] = useState<string[]>([])
   const [draftProcInput, setDraftProcInput] = useState('')
+  const [procCandidates, setProcCandidates] = useState<ProcessCandidate[]>([])
+  const [procLoading, setProcLoading] = useState(false)
+  const [procSearch, setProcSearch] = useState('')
+  const [procKindFilter, setProcKindFilter] = useState<ProcKindFilter>('all')
 
   useEffect(() => {
     let unlisten: (() => void) | null = null
@@ -193,10 +220,12 @@ export default function App() {
       setTunNameDraft(boot.prefs.tunName)
       setRemoteDnsDraft(boot.prefs.dns.remoteDns)
       setDirectDnsDraft(boot.prefs.dns.directDns)
+      setLanUserDraft(boot.prefs.lanUser)
+      setLanPassDraft(boot.prefs.lanPass)
       if (boot.servers.length > 0) {
         setStatusMessage(
           boot.connection.connected
-            ? `Подключено (${boot.connection.proxyMode === 'system' ? 'System Proxy' : 'Manual'}).`
+            ? `Подключено (${modeLabel(boot.connection.proxyMode)}).`
             : 'Готов к подключению.',
         )
       }
@@ -212,7 +241,7 @@ export default function App() {
         } else if (status.connected) {
           setBannerError(null)
           setStatusMessage(
-            `Подключено: ${status.serverName ?? ''} (${status.proxyMode === 'system' ? 'System Proxy' : 'Manual'}).`,
+            `Подключено: ${status.serverName ?? ''} (${modeLabel(status.proxyMode)}).`,
           )
         } else {
           setStatusMessage('Отключено.')
@@ -220,10 +249,7 @@ export default function App() {
       },
       onTraffic: (sample) => {
         setTraffic(sample)
-        setSpeedHistory((prev) => [
-          ...prev.slice(1),
-          sample.downBps + sample.upBps,
-        ])
+        setSpeedHistory((prev) => [...prev.slice(1), sample.downBps + sample.upBps])
       },
       onLog: (entry) => {
         setLogs((prev) => {
@@ -308,7 +334,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'v') return
-      if (importOpen || subOpen || ruleModalOpen) return
+      if (importOpen || subOpen || ruleModalOpen || uacOpen) return
       const el = document.activeElement
       if (
         el &&
@@ -329,7 +355,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [importOpen, subOpen, ruleModalOpen])
+  }, [importOpen, subOpen, ruleModalOpen, uacOpen])
 
   // Auto-scroll logs when viewing Logs tab
   useEffect(() => {
@@ -382,6 +408,19 @@ export default function App() {
     if (logFilter === 'ALL') return logs
     return logs.filter((l) => l.level === logFilter)
   }, [logs, logFilter])
+
+  const filteredProcCandidates = useMemo(() => {
+    const q = procSearch.trim().toLowerCase()
+    return procCandidates.filter((c) => {
+      if (procKindFilter !== 'all' && c.kind !== procKindFilter) return false
+      if (!q) return true
+      return (
+        c.displayName.toLowerCase().includes(q) ||
+        c.exeName.toLowerCase().includes(q) ||
+        c.fullPath.toLowerCase().includes(q)
+      )
+    })
+  }, [procCandidates, procKindFilter, procSearch])
 
   function updatePrefs(updater: (prev: Preferences) => Preferences) {
     dirtyRef.current = true
@@ -468,6 +507,27 @@ export default function App() {
     }
   }
 
+  function commitLanAuth(userRaw: string, passRaw: string) {
+    const user = userRaw.trim()
+    const hasUser = user.length > 0
+    const hasPass = passRaw.length > 0
+    if (hasUser !== hasPass) {
+      setFieldErrors((prev) => ({
+        ...prev,
+        lanAuth: 'Заполните и логин, и пароль LAN, либо оставьте оба поля пустыми.',
+      }))
+      return
+    }
+    setFieldErrors((prev) => {
+      const next = { ...prev }
+      delete next.lanAuth
+      return next
+    })
+    if (prefs.lanUser !== user || prefs.lanPass !== passRaw) {
+      updatePrefs((prev) => ({ ...prev, lanUser: user, lanPass: passRaw }))
+    }
+  }
+
   function cycleTheme() {
     const order: ThemeMode[] = ['dark', 'light', 'system']
     const next = order[(order.indexOf(prefs.theme) + 1) % order.length]
@@ -475,19 +535,45 @@ export default function App() {
   }
 
   function setProxyMode(mode: ProxyMode) {
-    if (mode === 'tun') {
-      setStatusMessage('Режим TUN будет подключён на Этапе 3 (потребуются права администратора).')
+    if (mode === 'tun' && !appInfo.isElevated) {
+      setUacActivateTun(true)
+      setUacOpen(true)
       return
     }
     updatePrefs((prev) => ({ ...prev, proxyMode: mode }))
   }
 
+  async function handleConfirmUac() {
+    if (uacPending) return
+    setUacPending(true)
+    try {
+      if (dirtyRef.current) {
+        dirtyRef.current = false
+        await savePreferences(prefs)
+      }
+      const approved = await relaunchAsAdmin(uacActivateTun)
+      if (!approved) {
+        setUacOpen(false)
+        setStatusMessage('Окно UAC отменено — приложение продолжает работу без повышения прав.')
+      }
+    } catch (err) {
+      setUacOpen(false)
+      setBannerError(extractErr(err))
+    } finally {
+      setUacPending(false)
+    }
+  }
+
   async function handleToggleConnection() {
     if (connecting) return
+    if (!connection.connected && prefs.proxyMode === 'tun' && !appInfo.isElevated) {
+      setUacActivateTun(true)
+      setUacOpen(true)
+      return
+    }
     setConnecting(true)
     setBannerError(null)
     try {
-      // Flush any unsaved preferences before connecting so Xray uses latest ports/rules/DNS.
       if (dirtyRef.current) {
         dirtyRef.current = false
         await savePreferences(prefs)
@@ -497,12 +583,15 @@ export default function App() {
         setConnection(next)
         setStatusMessage('Отключено.')
       } else {
-        setStatusMessage('Запуск Xray-core...')
+        setStatusMessage(
+          prefs.proxyMode === 'tun'
+            ? 'Запуск Xray-core и поднятие интерфейса Wintun...'
+            : 'Запуск Xray-core...',
+        )
         const next = await connectCore()
         setConnection(next)
-        setStatusMessage(
-          `Подключено: ${next.serverName ?? ''} (${next.proxyMode === 'system' ? 'System Proxy' : 'Manual'}).`,
-        )
+        setNowSec(Math.floor(Date.now() / 1000))
+        setStatusMessage(`Подключено: ${next.serverName ?? ''} (${modeLabel(next.proxyMode)}).`)
       }
     } catch (err) {
       const msg = extractErr(err)
@@ -510,6 +599,17 @@ export default function App() {
       setStatusMessage(msg)
     } finally {
       setConnecting(false)
+    }
+  }
+
+  async function handleReleaseKillSwitch() {
+    try {
+      const next = await disconnectCore()
+      setConnection(next)
+      setBannerError(null)
+      setStatusMessage('Блокировка Kill Switch снята.')
+    } catch (err) {
+      setBannerError(extractErr(err))
     }
   }
 
@@ -641,6 +741,65 @@ export default function App() {
     } finally {
       setTestingDelays(false)
     }
+  }
+
+  async function handleUpdateGeo() {
+    if (updatingGeo) return
+    setUpdatingGeo(true)
+    setBannerError(null)
+    try {
+      if (dirtyRef.current) {
+        dirtyRef.current = false
+        await savePreferences(prefs)
+      }
+      const report = await updateGeoFiles()
+      if (activePreset) {
+        const activeIssues = await validatePresetGeo(activePreset.id)
+        setGeoIssues(activeIssues)
+      }
+      if (report.presetReports.length > 0) {
+        const details = report.presetReports
+          .map((r) => `«${r.presetName}» (${r.issues.map((i) => i.tag).join(', ')})`)
+          .join('; ')
+        setBannerError(
+          `Geo-базы обновлены (${report.source}), но найдены неизвестные теги в пресетах: ${details}.`,
+        )
+      } else {
+        setStatusMessage(
+          `Geo-базы обновлены (${report.source}: geosite ${report.geositeCount}, geoip ${report.geoipCount}).`,
+        )
+      }
+    } catch (err) {
+      setBannerError(extractErr(err))
+    } finally {
+      setUpdatingGeo(false)
+    }
+  }
+
+  async function refreshProcessList() {
+    if (procLoading) return
+    setProcLoading(true)
+    try {
+      const items = await listProcesses()
+      setProcCandidates(items)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    } finally {
+      setProcLoading(false)
+    }
+  }
+
+  function openRuleModal() {
+    setProcSearch('')
+    setProcKindFilter('all')
+    setRuleModalOpen(true)
+    void refreshProcessList()
+  }
+
+  function toggleProcessToken(token: string) {
+    setDraftProcesses((prev) =>
+      prev.includes(token) ? prev.filter((x) => x !== token) : [...prev, token],
+    )
   }
 
   function addPreset() {
@@ -825,7 +984,7 @@ export default function App() {
             Вставить конфиг
           </Button>
           <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
-            <span>SOCKS / HTTP</span>
+            <span>{prefs.proxyMode === 'tun' ? `TUN (${prefs.tunName})` : 'SOCKS / HTTP'}</span>
             <span className="font-mono-num">
               {prefs.socksPort} / {prefs.httpPort}
             </span>
@@ -837,22 +996,38 @@ export default function App() {
       <main className="flex min-w-0 flex-1 flex-col">
         {/* Top bar — exact h-14 height aligned with sidebar header */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-5">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <span
               className={cn(
                 'size-2.5 shrink-0 rounded-full transition-colors',
-                connection.connected ? 'bg-primary' : 'bg-muted-foreground',
+                connection.connected
+                  ? 'bg-primary'
+                  : connection.killSwitchActive
+                    ? 'bg-destructive'
+                    : 'bg-muted-foreground',
               )}
             />
             <span className="truncate text-sm font-medium">
               {connection.connected
                 ? `Подключено · ${connection.serverName ?? ''}`
-                : 'Отключено'}
+                : connection.killSwitchActive
+                  ? 'Kill Switch активен'
+                  : 'Отключено'}
             </span>
             <Badge variant="muted" className="hidden sm:inline-flex">
               v{appInfo.version}
               {appInfo.isPortable ? ' · Portable' : ''}
             </Badge>
+            {appInfo.isElevated ? (
+              <Badge variant="default" className="hidden md:inline-flex">
+                Admin
+              </Badge>
+            ) : null}
+            {connection.killSwitchActive ? (
+              <Badge variant="destructive" className="hidden md:inline-flex">
+                Kill Switch
+              </Badge>
+            ) : null}
           </div>
 
           <div
@@ -980,13 +1155,23 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="flex flex-col items-center gap-1 text-center">
+              <div className="flex flex-col items-center gap-2 text-center">
                 <div className="font-mono-num text-2xl font-semibold tracking-tight">
                   {connection.connected
                     ? formatDuration(connection.startedAt, nowSec)
                     : '00:00:00'}
                 </div>
                 <div className="max-w-md text-xs text-muted-foreground">{statusMessage}</div>
+                {!connection.connected && connection.killSwitchActive ? (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    onClick={() => void handleReleaseKillSwitch()}
+                  >
+                    <ShieldAlert />
+                    Снять Kill Switch
+                  </Button>
+                ) : null}
               </div>
 
               <div className="flex w-full max-w-md items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5">
@@ -1384,7 +1569,7 @@ export default function App() {
                         Удалить
                       </Button>
                     ) : null}
-                    <Button size="sm" onClick={() => setRuleModalOpen(true)}>
+                    <Button size="sm" onClick={openRuleModal}>
                       <Plus />
                       Правило
                     </Button>
@@ -1402,7 +1587,7 @@ export default function App() {
                       <span className="font-mono-num">
                         {geoIssues.map((i) => i.tag).join(', ')}
                       </span>
-                      . Удалите их или выберите расширенную базу.
+                      . Удалите их или обновите geo-базу в Настройках.
                     </span>
                   </div>
                 ) : null}
@@ -1690,9 +1875,14 @@ export default function App() {
                         </SelectGroup>
                       </SelectContent>
                     </Select>
-                    <Button variant="outline" size="sm" disabled>
-                      <RefreshCw />
-                      Обновить
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={updatingGeo}
+                      onClick={() => void handleUpdateGeo()}
+                    >
+                      <RefreshCw className={cn(updatingGeo && 'animate-spin')} />
+                      {updatingGeo ? 'Загрузка...' : 'Обновить'}
                     </Button>
                   </div>
                 </div>
@@ -1762,6 +1952,69 @@ export default function App() {
                   checked={prefs.allowLan}
                   onChange={(v) => updatePrefs((prev) => ({ ...prev, allowLan: v }))}
                 />
+                {prefs.allowLan ? (
+                  <div className="flex flex-col gap-2 rounded-lg border border-border bg-elevated p-3">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="flex flex-col gap-1">
+                        <label htmlFor="lan-user" className="text-xs text-muted-foreground">
+                          Логин LAN (опционально)
+                        </label>
+                        <Input
+                          id="lan-user"
+                          aria-invalid={Boolean(fieldErrors.lanAuth)}
+                          value={lanUserDraft}
+                          onChange={(e) => setLanUserDraft(e.target.value)}
+                          onBlur={() => commitLanAuth(lanUserDraft, lanPassDraft)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitLanAuth(lanUserDraft, lanPassDraft)
+                            if (e.key === 'Escape') {
+                              setLanUserDraft(prefs.lanUser)
+                              setLanPassDraft(prefs.lanPass)
+                              setFieldErrors((prev) => {
+                                const next = { ...prev }
+                                delete next.lanAuth
+                                return next
+                              })
+                            }
+                          }}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label htmlFor="lan-pass" className="text-xs text-muted-foreground">
+                          Пароль LAN (опционально)
+                        </label>
+                        <Input
+                          id="lan-pass"
+                          type="password"
+                          aria-invalid={Boolean(fieldErrors.lanAuth)}
+                          value={lanPassDraft}
+                          onChange={(e) => setLanPassDraft(e.target.value)}
+                          onBlur={() => commitLanAuth(lanUserDraft, lanPassDraft)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitLanAuth(lanUserDraft, lanPassDraft)
+                            if (e.key === 'Escape') {
+                              setLanUserDraft(prefs.lanUser)
+                              setLanPassDraft(prefs.lanPass)
+                              setFieldErrors((prev) => {
+                                const next = { ...prev }
+                                delete next.lanAuth
+                                return next
+                              })
+                            }
+                          }}
+                        />
+                      </div>
+                    </div>
+                    {fieldErrors.lanAuth ? (
+                      <span className="text-xs text-destructive">{fieldErrors.lanAuth}</span>
+                    ) : !prefs.lanUser ? (
+                      <span className="text-xs text-warn">
+                        Без логина и пароля прокси доступен любому устройству в вашей LAN.
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 <SettingRow
                   title="Mux (мультиплексирование)"
                   desc="Отключается автоматически для XTLS Vision"
@@ -1778,7 +2031,26 @@ export default function App() {
 
               {/* TUN, System & Updates */}
               <div className="flex flex-col gap-4 rounded-xl border border-border bg-card p-4">
-                <span className="text-sm font-medium">TUN, система и обновления</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-medium">TUN, система и обновления</span>
+                  {appInfo.isElevated ? (
+                    <Badge variant="default">
+                      <ShieldCheck className="mr-1 size-3" />
+                      Права админа активны
+                    </Badge>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setUacActivateTun(false)
+                        setUacOpen(true)
+                      }}
+                    >
+                      Запустить от админа
+                    </Button>
+                  )}
+                </div>
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="flex flex-col gap-1.5">
@@ -1856,6 +2128,16 @@ export default function App() {
                   checked={prefs.killSwitch}
                   disabled={prefs.proxyMode !== 'tun'}
                   onChange={(v) => updatePrefs((prev) => ({ ...prev, killSwitch: v }))}
+                />
+                <SettingRow
+                  title="Запускать вместе с Windows"
+                  desc={
+                    prefs.proxyMode === 'tun' || prefs.tunAutoElevate
+                      ? 'Задача Планировщика Windows с наивысшими правами'
+                      : 'Обычный запуск через HKCU\\Run без окна UAC'
+                  }
+                  checked={prefs.autostart}
+                  onChange={(v) => updatePrefs((prev) => ({ ...prev, autostart: v }))}
                 />
                 <SettingRow
                   title="Сворачивать в трей при закрытии"
@@ -1965,6 +2247,28 @@ export default function App() {
         ) : null}
       </main>
 
+      {/* UAC Elevation Confirmation Dialog */}
+      <Dialog open={uacOpen} onOpenChange={setUacOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Требуются права администратора</DialogTitle>
+            <DialogDescription>
+              Для создания сетевого адаптера Wintun, системных маршрутов и WFP-фильтров защиты от
+              утечек Noctis перезапустится с запросом UAC. Если отменить окно UAC, приложение
+              продолжит работу в режиме System Proxy.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setUacOpen(false)}>
+              Остаться в System Proxy
+            </Button>
+            <Button disabled={uacPending} onClick={() => void handleConfirmUac()}>
+              {uacPending ? 'Ожидание UAC...' : 'Перезапустить от администратора'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
       {/* Import Config Dialog */}
       <Dialog open={importOpen} onOpenChange={setImportOpen}>
         <DialogContent>
@@ -1973,6 +2277,9 @@ export default function App() {
             <DialogDescription>
               Поддерживаются ссылки vless://, vmess://, trojan://, ss:// (по одной на строку или
               base64) и сырой Xray JSON.
+              {appInfo.isElevated
+                ? ' При запуске от администратора перетаскивание файлов из Проводника блокируется Windows (UIPI) — используйте Ctrl+V.'
+                : ''}
             </DialogDescription>
           </DialogHeader>
           <Textarea
@@ -2066,16 +2373,26 @@ export default function App() {
         </DialogContent>
       </Dialog>
 
-      {/* Add Routing Rule Dialog */}
+      {/* Add Routing Rule Dialog (with live process & dedicated Windows service picker) */}
       <Dialog open={ruleModalOpen} onOpenChange={setRuleModalOpen}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>Новое правило маршрутизации</DialogTitle>
             <DialogDescription>
-              Комбинируйте домены, IP/CIDR и имена/папки процессов (.exe). Сравнение процессов в
-              Xray регистрозависимо.
+              Комбинируйте домены, IP/CIDR и процессы ПК (по имени без .exe или по папке с / на
+              конце для автообновляемых приложений).
             </DialogDescription>
           </DialogHeader>
+
+          {prefs.proxyMode !== 'tun' ? (
+            <div className="flex items-start gap-2 rounded-lg border border-border-strong bg-elevated p-2.5 text-xs text-muted-foreground">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+              <span>
+                В режиме System Proxy правила по процессам работают только для программ, которые
+                используют системный прокси Windows. Игры, голос Discord и UDP требуют режима TUN.
+              </span>
+            </div>
+          ) : null}
 
           <div className="grid grid-cols-12 gap-3">
             <div className="col-span-7 flex flex-col gap-1.5">
@@ -2084,7 +2401,7 @@ export default function App() {
               </label>
               <Input
                 id="rule-name"
-                placeholder="Например: Discord и рабочие домены"
+                placeholder="Например: Игры и Discord напрямую"
                 value={draftRuleName}
                 onChange={(e) => setDraftRuleName(e.target.value)}
               />
@@ -2116,7 +2433,7 @@ export default function App() {
               </label>
               <Textarea
                 id="rule-domains"
-                rows={3}
+                rows={2}
                 className="font-mono-num"
                 placeholder="discord.com, geosite:openai"
                 value={draftDomains}
@@ -2129,7 +2446,7 @@ export default function App() {
               </label>
               <Textarea
                 id="rule-ips"
-                rows={3}
+                rows={2}
                 className="font-mono-num"
                 placeholder="geoip:private, 192.168.0.0/16"
                 value={draftIps}
@@ -2139,45 +2456,169 @@ export default function App() {
           </div>
 
           <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-background p-3.5">
-            <span className="text-xs font-medium">
-              Процессы (.exe или папка с / на конце)
-            </span>
-            <div className="flex gap-2">
-              <Input
-                className="font-mono-num"
-                placeholder="discord или C:/Users/.../Discord/"
-                value={draftProcInput}
-                onChange={(e) => setDraftProcInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && draftProcInput.trim()) {
-                    e.preventDefault()
-                    const next = draftProcInput.trim()
-                    if (!draftProcesses.includes(next)) {
-                      setDraftProcesses((prev) => [...prev, next])
-                    }
-                    setDraftProcInput('')
-                  }
-                }}
-              />
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => {
-                  const next = draftProcInput.trim()
-                  if (!next || draftProcesses.includes(next)) return
-                  setDraftProcesses((prev) => [...prev, next])
-                  setDraftProcInput('')
-                }}
-              >
-                <Plus />
-              </Button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium">
+                Запущенные процессы и службы с выделенным .exe
+              </span>
+              <div className="flex items-center gap-1.5">
+                <div className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs">
+                  {(
+                    [
+                      ['all', 'Все'],
+                      ['app', 'Приложения'],
+                      ['service', 'Службы ПК'],
+                    ] as const
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => setProcKindFilter(k)}
+                      className={cn(
+                        'h-6 rounded-md px-2 font-medium cursor-pointer transition-colors',
+                        procKindFilter === k
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground',
+                      )}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="icon"
+                  disabled={procLoading}
+                  aria-label="Обновить список процессов"
+                  onClick={() => void refreshProcessList()}
+                >
+                  <RefreshCw className={cn(procLoading && 'animate-spin')} />
+                </Button>
+              </div>
             </div>
+
+            <div className="grid grid-cols-12 gap-2">
+              <div className="col-span-6">
+                <Input
+                  placeholder="Поиск процесса или службы..."
+                  value={procSearch}
+                  onChange={(e) => setProcSearch(e.target.value)}
+                />
+              </div>
+              <div className="col-span-6 flex gap-1.5">
+                <Input
+                  className="font-mono-num"
+                  placeholder="Вручную: Discord или C:/.../Discord/"
+                  value={draftProcInput}
+                  onChange={(e) => setDraftProcInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && draftProcInput.trim()) {
+                      e.preventDefault()
+                      const next = draftProcInput.trim()
+                      if (!draftProcesses.includes(next)) {
+                        setDraftProcesses((prev) => [...prev, next])
+                      }
+                      setDraftProcInput('')
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    const next = draftProcInput.trim()
+                    if (!next || draftProcesses.includes(next)) return
+                    setDraftProcesses((prev) => [...prev, next])
+                    setDraftProcInput('')
+                  }}
+                >
+                  <Plus />
+                </Button>
+              </div>
+            </div>
+
             <ProcessChipList
               items={draftProcesses}
               onRemove={(item) =>
                 setDraftProcesses((prev) => prev.filter((x) => x !== item))
               }
             />
+
+            <div className="grid max-h-44 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
+              {filteredProcCandidates.length === 0 ? (
+                <div className="col-span-2 py-4 text-center text-xs text-muted-foreground">
+                  {procLoading ? 'Сканирование процессов и служб...' : 'Ничего не найдено.'}
+                </div>
+              ) : (
+                filteredProcCandidates.map((cand) => {
+                  const nameSelected = draftProcesses.includes(cand.matchName)
+                  const folderSelected = cand.matchFolder
+                    ? draftProcesses.includes(cand.matchFolder)
+                    : false
+                  const selected = nameSelected || folderSelected
+                  return (
+                    <div
+                      key={`${cand.kind}-${cand.displayName}-${cand.exeName}`}
+                      className={cn(
+                        'flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs',
+                        cand.unsupportedSvchost
+                          ? 'border-border bg-card opacity-50'
+                          : selected
+                            ? 'border-turq-border bg-turq-soft'
+                            : 'border-border bg-card hover:border-border-strong',
+                      )}
+                    >
+                      <button
+                        type="button"
+                        disabled={cand.unsupportedSvchost}
+                        onClick={() => toggleProcessToken(cand.matchName)}
+                        className="flex min-w-0 flex-1 flex-col text-left cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        <span className="truncate font-medium">{cand.displayName}</span>
+                        <span className="truncate font-mono-num text-[11px] text-muted-foreground">
+                          {cand.unsupportedSvchost
+                            ? 'svchost.exe · общая служба (не поддерживается)'
+                            : cand.fullPath || cand.exeName}
+                        </span>
+                      </button>
+                      {!cand.unsupportedSvchost ? (
+                        <div className="flex shrink-0 items-center gap-1">
+                          {cand.matchFolder ? (
+                            <button
+                              type="button"
+                              title={`Сопоставлять всю папку: ${cand.matchFolder}`}
+                              onClick={() => toggleProcessToken(cand.matchFolder!)}
+                              className={cn(
+                                'flex h-6 items-center gap-1 rounded-md border px-1.5 font-mono-num text-[11px] cursor-pointer',
+                                folderSelected
+                                  ? 'border-turq-border bg-primary text-primary-foreground'
+                                  : 'border-border bg-elevated text-muted-foreground hover:text-foreground',
+                              )}
+                            >
+                              <Folder className="size-3" />
+                              Папка
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            aria-label={`Выбрать ${cand.matchName}`}
+                            onClick={() => toggleProcessToken(cand.matchName)}
+                            className={cn(
+                              'flex size-6 items-center justify-center rounded-md border cursor-pointer',
+                              nameSelected
+                                ? 'border-turq-border bg-primary text-primary-foreground'
+                                : 'border-border bg-elevated text-muted-foreground',
+                            )}
+                          >
+                            {nameSelected ? <Check className="size-3.5" /> : null}
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  )
+                })
+              )}
+            </div>
           </div>
 
           <div className="flex justify-end gap-2">

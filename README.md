@@ -8,19 +8,19 @@
   Minimalist Windows desktop VPN client built with <strong>Rust (Tauri v2)</strong>, <strong>React</strong>, and <strong>Xray-core</strong>.
 </p>
 
-> **Status:** Stage 2 (`v0.1.1` MVP) is implemented — URI/subscription/JSON import, Xray-core `v26.11.9` runner, Windows System Proxy, live speed & Real Delay, Domain/IP routing + DNS, live logs, and NSIS Installer workflow. See [docs/PLAN.md](./docs/PLAN.md).
+> **Status:** Stage 3 (`v0.2.1`) is implemented — native Xray TUN (`wintun.dll`), FakeIP DNS cache flush, process & dedicated Windows service routing, dynamic WFP Kill Switch, safe UAC elevation handoff, `HKCU\Run` + Task Scheduler autostart, 4-variant system tray, LAN auth, and SHA-256-verified geo-database updates. See [docs/PLAN.md](./docs/PLAN.md).
 
-## Implemented (`v0.1.1`)
+## Implemented (`v0.2.1`)
 
 - **Core & Protocols:** `vless://` (Reality, TLS, XHTTP, gRPC, HTTPUpgrade, Vision), `vmess://`, `trojan://`, `ss://` (SIP002 / SS2022 / legacy), subscriptions (`subscription-userinfo`, optional update via tunnel), and raw Xray JSON.
-- **Xray Runner & Windows System Proxy:** `xray run -c stdin:` inside a Windows Job Object (`KILL_ON_JOB_CLOSE`), original user proxy backup/restore with full `172.16–172.31` bypass + `InternetSetOptionW` refresh, crash recovery, and NSIS uninstaller cleanup (`--uninstall-cleanup`).
-- **Routing, DNS & Telemetry:** Custom presets (`Proxy` / `Direct` / `Block`), live `geosite:` / `geoip:` tag validation against bundled `.dat` files, Remote/Direct DNS rules bound to `dns-in`, live traffic speed (`/debug/vars`), isolated `Real Delay` (`burstObservatory`), and streaming logs.
-- **Security & Storage:** Atomic `settings.json` (`schemaVersion: 2`) with secret-free WebView projections, pinned **Xray-core (`v26.11.9`)** SHA-256 download script, and `windows-latest` CI + NSIS release workflow.
+- **Native Xray TUN & System Proxy:** `xray run -c stdin:` inside a Windows Job Object (`KILL_ON_JOB_CLOSE`), dual-stack Wintun (`172.19.0.1/30` + `fd00:6e6f:6374::1/64`), toggleable WFP leak protection (`dns`, `misconfigtun`), FakeIP DNS with `DnsFlushResolverCache` cleanup, and System Proxy with original-proxy restore (`172.16–172.31` bypass + `InternetSetOptionW`).
+- **Kill Switch & Network Recovery:** Dynamic WFP Kill Switch (`FWPM_SESSION_FLAG_DYNAMIC`) blocking leaks if `xray.exe` crashes while automatically clearing if Noctis exits; manual network recovery via `Noctis.exe --reset-network`.
+- **Process Routing, Geo Updater & Telemetry:** Process/folder routing (`Discord`, `C:/.../Discord/`, dedicated Windows services with `svchost.exe` guard, `self/`/`xray/` loop guard), SHA-256-verified geo updater (`v2fly` / `ru-blocked`) with preset re-validation, live speed (`/debug/vars`), and isolated `Real Delay` (`burstObservatory`).
+- **Windows Integration:** Safe UAC handoff (`--elevated-handoff`), `HKCU\Run` + Task Scheduler (`ONLOGON /RL HIGHEST`) autostart, 4-variant taskbar-theme-aware system tray (`SystemUsesLightTheme`), and optional `Allow LAN` credentials.
 
 ## Planned Roadmap
 
-- **Stage 3 (`v0.2.1`):** Native Xray TUN (`wintun.dll`), process/folder routing, FakeIP DNS cache flush, dynamic WFP Kill Switch, UAC elevation handoff, and 4-variant system tray.
-- **Stage 4 (`v0.3.1`):** Portable `.zip` release, `tauri-plugin-updater` (Ed25519), Debug diagnostic `.zip` bundle, and full accessibility/motion audit.
+- **Stage 4 (`v0.3.1`):** Portable `.zip` release, `tauri-plugin-updater` (Ed25519), Debug diagnostic `.zip` bundle (with preview & redaction), and full UI/accessibility/security audit.
 
 ## Development Setup (Windows)
 
@@ -38,6 +38,11 @@ npm install
 # 3. Run in development mode
 npm run tauri dev
 ```
+
+## Network Recovery & Notes
+
+- **Manual network reset:** run `Noctis.exe --reset-network` to restore original Windows System Proxy settings and flush the Windows DNS cache without altering autostart settings.
+- **Unsigned builds & WebView2:** unsigned test installers trigger a standard Windows SmartScreen prompt; Portable builds on older Windows 10 systems require Microsoft Edge WebView2 Runtime.
 
 ## License
 

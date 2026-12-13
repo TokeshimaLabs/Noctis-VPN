@@ -19,7 +19,8 @@ use crate::{
     routing::ensure_geo_files,
     store::{Preferences, RoutingPreset, ServerProfile},
     system::{
-        check_port_available, enable_system_proxy, pick_free_local_port, restore_system_proxy,
+        check_port_available, enable_system_proxy, flush_dns_cache, is_elevated,
+        pick_free_local_port, restore_system_proxy, tray::refresh_tray_status, wfp::WfpKillSwitch,
         JobGuard,
     },
     xray::config::{build_delay_probe_config, build_xray_config},
@@ -28,6 +29,7 @@ use crate::{
 const MAX_LOG_LINES: usize = 500;
 const METRICS_POLL_MS: u64 = 1000;
 const STARTUP_WAIT_MS: u64 = 3000;
+const STARTUP_WAIT_TUN_MS: u64 = 6500;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -58,6 +60,7 @@ pub struct ConnectionStatus {
     pub server_name: Option<String>,
     pub proxy_mode: String,
     pub started_at: Option<u64>,
+    pub kill_switch_active: bool,
     pub error: Option<String>,
 }
 
@@ -68,6 +71,7 @@ struct ActiveSession {
     server_id: String,
     server_name: String,
     proxy_mode: String,
+    fake_ip_used: bool,
     started_at: u64,
     data_dir: PathBuf,
 }
@@ -77,6 +81,8 @@ pub struct XrayManager {
     /// can never race during the Xray startup wait window.
     lifecycle: Mutex<()>,
     session: Arc<Mutex<Option<ActiveSession>>>,
+    /// Dynamic WFP Kill Switch kept outside `ActiveSession` so it stays active if `xray.exe` crashes.
+    kill_switch: Arc<Mutex<Option<WfpKillSwitch>>>,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
     log_seq: Arc<Mutex<u64>>,
     traffic: Arc<Mutex<TrafficStats>>,
@@ -93,6 +99,7 @@ impl XrayManager {
         Self {
             lifecycle: Mutex::new(()),
             session: Arc::new(Mutex::new(None)),
+            kill_switch: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             log_seq: Arc::new(Mutex::new(1)),
             traffic: Arc::new(Mutex::new(TrafficStats::default())),
@@ -100,6 +107,11 @@ impl XrayManager {
     }
 
     pub fn status(&self) -> ConnectionStatus {
+        let ks_active = self
+            .kill_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(s) => ConnectionStatus {
@@ -108,6 +120,7 @@ impl XrayManager {
                 server_name: Some(s.server_name.clone()),
                 proxy_mode: s.proxy_mode.clone(),
                 started_at: Some(s.started_at),
+                kill_switch_active: ks_active,
                 error: None,
             },
             None => ConnectionStatus {
@@ -116,6 +129,7 @@ impl XrayManager {
                 server_name: None,
                 proxy_mode: String::new(),
                 started_at: None,
+                kill_switch_active: ks_active,
                 error: None,
             },
         }
@@ -156,13 +170,21 @@ impl XrayManager {
     ) -> Result<ConnectionStatus, String> {
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Stop any existing session first so mode changes (including unsupported TUN) never leave
-        // a stale Xray instance running under outdated settings.
-        let _ = self.stop_unlocked(Some(app));
+        let is_tun = prefs.proxy_mode == "tun";
+        let want_kill_switch = is_tun && prefs.kill_switch;
 
-        if prefs.proxy_mode == "tun" {
+        // Keep existing WFP Kill Switch locked during in-place TUN restarts so no packets leak
+        // between stopping old xray.exe and starting the new one; drop it if leaving TUN / disabling KS.
+        let _ = self.stop_session_internal(Some(app), !want_kill_switch);
+
+        if is_tun && !is_elevated() {
+            let _ = self
+                .kill_switch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             return Err(
-                "Режим TUN будет добавлен на Этапе 3. Выберите System Proxy или Manual."
+                "Для режима TUN требуются права администратора. Подтвердите перезапуск через UAC."
                     .to_string(),
             );
         }
@@ -178,6 +200,21 @@ impl XrayManager {
 
         let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
         let xray_bin = resolve_xray_binary()?;
+        if is_tun {
+            let wintun = xray_bin
+                .parent()
+                .map(|d| d.join("wintun.dll"))
+                .filter(|p| p.exists());
+            if wintun.is_none() {
+                return Err(
+                    "Рядом с xray.exe не найден wintun.dll. Запустите app/scripts/fetch-xray.ps1."
+                        .to_string(),
+                );
+            }
+            // Ensure System Proxy is not left enabled when switching into TUN mode.
+            let _ = restore_system_proxy(data_dir);
+        }
+
         let config = build_xray_config(prefs, server, preset, metrics_port)?;
         let config_json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
 
@@ -233,8 +270,13 @@ impl XrayManager {
             });
         }
 
-        // Wait up to 3s for Xray readiness ("started" banner or live /debug/vars) or early exit.
-        let deadline = Instant::now() + Duration::from_millis(STARTUP_WAIT_MS);
+        // Wait for Xray readiness ("started" banner or live /debug/vars) or early exit.
+        let wait_ms = if is_tun {
+            STARTUP_WAIT_TUN_MS
+        } else {
+            STARTUP_WAIT_MS
+        };
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
         let mut ready = false;
         while Instant::now() < deadline {
             if let Ok(Some(exit_status)) = child.try_wait() {
@@ -276,6 +318,31 @@ impl XrayManager {
             }
         }
 
+        if want_kill_switch {
+            let mut ks_guard = self.kill_switch.lock().unwrap_or_else(|e| e.into_inner());
+            let ks_res = match ks_guard.as_mut() {
+                Some(existing) => existing.refresh_tun_interface(prefs.tun_name.trim()),
+                None => match WfpKillSwitch::activate(&xray_bin, prefs.tun_name.trim()) {
+                    Ok(created) => {
+                        *ks_guard = Some(created);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                },
+            };
+            if let Err(err) = ks_res {
+                *ks_guard = None;
+                drop(ks_guard);
+                drop(job);
+                let _ = child.kill();
+                let _ = child.wait();
+                if is_tun && prefs.dns.fake_ip {
+                    flush_dns_cache();
+                }
+                return Err(err);
+            }
+        }
+
         let started_at = now_unix_secs();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let status = ConnectionStatus {
@@ -284,6 +351,7 @@ impl XrayManager {
             server_name: Some(server.name.clone()),
             proxy_mode: prefs.proxy_mode.clone(),
             started_at: Some(started_at),
+            kill_switch_active: want_kill_switch,
             error: None,
         };
 
@@ -300,6 +368,7 @@ impl XrayManager {
                 server_id: server.id.clone(),
                 server_name: server.name.clone(),
                 proxy_mode: prefs.proxy_mode.clone(),
+                fake_ip_used: is_tun && prefs.dns.fake_ip,
                 started_at,
                 data_dir: data_dir.to_path_buf(),
             });
@@ -307,6 +376,7 @@ impl XrayManager {
 
         // Poll /debug/vars for live traffic & detect unexpected process exit.
         let session_arc = Arc::clone(&self.session);
+        let ks_arc = Arc::clone(&self.kill_switch);
         let traffic_arc = Arc::clone(&self.traffic);
         let logs_arc = Arc::clone(&self.logs);
         let seq_arc = Arc::clone(&self.log_seq);
@@ -334,8 +404,9 @@ impl XrayManager {
                         }
                         match active.child.try_wait() {
                             Ok(Some(st)) => {
+                                let had_fake_ip = active.fake_ip_used;
                                 guard.take();
-                                Some(format!("Xray-core неожиданно завершился ({st})."))
+                                Some((st, had_fake_ip))
                             }
                             _ => None,
                         }
@@ -344,8 +415,19 @@ impl XrayManager {
                     }
                 };
 
-                if let Some(reason) = exited {
+                if let Some((st, had_fake_ip)) = exited {
                     let _ = restore_system_proxy(&data_dir_watch);
+                    if had_fake_ip {
+                        flush_dns_cache();
+                    }
+                    let ks_still_on = ks_arc.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                    let reason = if ks_still_on {
+                        format!(
+                            "Xray-core неожиданно завершился ({st}). Kill Switch блокирует трафик — переподключитесь или нажмите «Снять Kill Switch»."
+                        )
+                    } else {
+                        format!("Xray-core неожиданно завершился ({st}).")
+                    };
                     push_log_shared(
                         &logs_arc,
                         &seq_arc,
@@ -355,11 +437,13 @@ impl XrayManager {
                     );
                     let reset = TrafficStats::default();
                     *traffic_arc.lock().unwrap_or_else(|e| e.into_inner()) = reset.clone();
+                    refresh_tray_status(&app_watch, false, None);
                     let _ = app_watch.emit("xray-traffic", &reset);
                     let _ = app_watch.emit(
                         "connection-state",
                         ConnectionStatus {
                             connected: false,
+                            kill_switch_active: ks_still_on,
                             error: Some(reason),
                             ..Default::default()
                         },
@@ -388,16 +472,21 @@ impl XrayManager {
             }
         });
 
+        refresh_tray_status(app, true, Some(&server.name));
         let _ = app.emit("connection-state", &status);
         Ok(status)
     }
 
     pub fn stop(&self, app: Option<&AppHandle>) -> Result<ConnectionStatus, String> {
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        self.stop_unlocked(app)
+        self.stop_session_internal(app, true)
     }
 
-    fn stop_unlocked(&self, app: Option<&AppHandle>) -> Result<ConnectionStatus, String> {
+    fn stop_session_internal(
+        &self,
+        app: Option<&AppHandle>,
+        drop_kill_switch: bool,
+    ) -> Result<ConnectionStatus, String> {
         let taken = self
             .session
             .lock()
@@ -412,18 +501,38 @@ impl XrayManager {
             let _ = active.child.kill();
             let _ = active.child.wait();
             drop(active._job);
-            self.push_log(
-                app,
-                "INFO",
-                "Подключение остановлено, системный прокси восстановлен.",
-            );
+            if active.fake_ip_used {
+                flush_dns_cache();
+            }
+            self.push_log(app, "INFO", "Подключение остановлено.");
+        }
+
+        if drop_kill_switch {
+            let had_ks = self
+                .kill_switch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .is_some();
+            if had_ks {
+                self.push_log(app, "INFO", "Динамические WFP-фильтры Kill Switch сняты.");
+            }
         }
 
         let reset_traffic = TrafficStats::default();
         *self.traffic.lock().unwrap_or_else(|e| e.into_inner()) = reset_traffic.clone();
 
-        let status = ConnectionStatus::default();
+        let ks_active = self
+            .kill_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let status = ConnectionStatus {
+            kill_switch_active: ks_active,
+            ..Default::default()
+        };
         if let Some(app_handle) = app {
+            refresh_tray_status(app_handle, false, None);
             let _ = app_handle.emit("xray-traffic", &reset_traffic);
             let _ = app_handle.emit("connection-state", &status);
         }

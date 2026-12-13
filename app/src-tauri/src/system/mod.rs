@@ -1,3 +1,8 @@
+pub mod autostart;
+pub mod processes;
+pub mod tray;
+pub mod wfp;
+
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -52,24 +57,50 @@ fn write_backup_atomic(data_dir: &Path, backup: &ProxyBackup) -> Result<(), Stri
 }
 
 #[cfg(windows)]
+pub(crate) fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
 mod win {
     use super::*;
-    use std::{ffi::c_void, mem::size_of, os::windows::io::AsRawHandle, ptr::null_mut};
+    use std::{
+        ffi::c_void,
+        mem::size_of,
+        os::windows::{io::AsRawHandle, process::CommandExt},
+        process::Command,
+        ptr::{null, null_mut},
+    };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE},
+        Foundation::{
+            CloseHandle, FreeLibrary, GetLastError, ERROR_CANCELLED, HANDLE, WAIT_OBJECT_0,
+        },
         Networking::WinInet::{
             InternetSetOptionW, INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED,
         },
-        System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+            LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
+            Threading::{
+                GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+                PROCESS_SYNCHRONIZE,
+            },
+        },
+        UI::{
+            Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+            WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, SW_SHOWNORMAL},
         },
     };
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
     const INTERNET_SETTINGS_PATH: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     /// Windows Job Object with `KILL_ON_JOB_CLOSE`: dropping this guard (or crashing Noctis)
     /// terminates every assigned child process (`xray.exe`) immediately.
@@ -134,6 +165,142 @@ mod win {
         }
     }
 
+    /// Checks whether the current Noctis process holds an elevated Administrator token.
+    pub fn is_elevated() -> bool {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: pseudo-handle from GetCurrentProcess() is valid for OpenProcessToken.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if opened == 0 || token.is_null() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len = 0u32;
+        // SAFETY: `elevation` buffer matches `TokenElevation` size.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                (&raw mut elevation).cast::<c_void>(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        };
+        unsafe { CloseHandle(token) };
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+
+    /// Flushes the Windows DNS resolver cache so FakeIP entries (`198.18.x.x` / `fc00::x`)
+    /// never linger after TUN stops. Uses `DnsFlushResolverCache` from `System32\dnsapi.dll`
+    /// with fallback to `ipconfig.exe /flushdns`.
+    pub fn flush_dns_cache() {
+        let dll = to_wide("dnsapi.dll");
+        // SAFETY: LOAD_LIBRARY_SEARCH_SYSTEM32 restricts lookup to `%SystemRoot%\System32`.
+        let module =
+            unsafe { LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if !module.is_null() {
+            let proc_addr =
+                unsafe { GetProcAddress(module, c"DnsFlushResolverCache".as_ptr().cast::<u8>()) };
+            if let Some(func) = proc_addr {
+                // SAFETY: `DnsFlushResolverCache` takes no arguments and returns BOOL (i32).
+                let flush_fn: unsafe extern "system" fn() -> i32 =
+                    unsafe { std::mem::transmute(func) };
+                let ok = unsafe { flush_fn() };
+                unsafe { FreeLibrary(module) };
+                if ok != 0 {
+                    return;
+                }
+            } else {
+                unsafe { FreeLibrary(module) };
+            }
+        }
+
+        // Fallback: invoke `%SystemRoot%\System32\ipconfig.exe /flushdns` directly without shell.
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let ipconfig = sys_root.join("System32").join("ipconfig.exe");
+        let _ = Command::new(ipconfig)
+            .arg("/flushdns")
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+
+    /// Requests UAC elevation for a new copy of Noctis passing `--elevated-handoff=<pid>` and `extra_args`.
+    /// Returns `Ok(true)` if the user approved UAC and the new copy started, `Ok(false)` if UAC was cancelled.
+    pub fn request_uac_relaunch(extra_args: &[&str]) -> Result<bool, String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к Noctis.exe: {e}"))?;
+        let exe_str = exe.to_string_lossy().into_owned();
+        let mut params = format!("--elevated-handoff={}", std::process::id());
+        for arg in extra_args {
+            params.push(' ');
+            params.push_str(arg);
+        }
+
+        let verb_w = to_wide("runas");
+        let file_w = to_wide(&exe_str);
+        let params_w = to_wide(&params);
+        let dir_w = exe
+            .parent()
+            .map(|p| to_wide(&p.to_string_lossy()))
+            .unwrap_or_else(|| to_wide("."));
+
+        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb_w.as_ptr();
+        sei.lpFile = file_w.as_ptr();
+        sei.lpParameters = params_w.as_ptr();
+        sei.lpDirectory = dir_w.as_ptr();
+        sei.nShow = SW_SHOWNORMAL;
+
+        // SAFETY: pointers in `sei` outlive the synchronous `ShellExecuteExW` call.
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_CANCELLED {
+                return Ok(false);
+            }
+            return Err(format!(
+                "Не удалось перезапустить Noctis с правами администратора (код {code})."
+            ));
+        }
+        if !sei.hProcess.is_null() {
+            unsafe { CloseHandle(sei.hProcess) };
+        }
+        Ok(true)
+    }
+
+    /// Waits up to `timeout_ms` for the non-elevated instance (`old_pid`) to release `single-instance` and exit.
+    pub fn wait_for_handoff_pid(old_pid: u32, timeout_ms: u32) -> bool {
+        // SAFETY: requesting only SYNCHRONIZE right to wait on process termination.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, old_pid) };
+        if handle.is_null() {
+            // Process has already exited.
+            return true;
+        }
+        let res = unsafe { WaitForSingleObject(handle, timeout_ms) };
+        unsafe { CloseHandle(handle) };
+        res == WAIT_OBJECT_0
+    }
+
+    pub fn show_handoff_timeout_error() {
+        let title = to_wide("Noctis");
+        let body = to_wide(
+            "Предыдущая копия Noctis не завершилась за 3 секунды. Закройте приложение и повторите запуск.",
+        );
+        // SAFETY: null owner window + static wide buffers.
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                body.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        let _ = null::<c_void>();
+    }
+
     fn notify_wininet_proxy_changed() {
         // SAFETY: NULL handle notifies WinINet globally across the user session.
         unsafe {
@@ -156,7 +323,6 @@ mod win {
     }
 
     pub fn enable_system_proxy(data_dir: &Path, http_port: u16) -> Result<(), String> {
-        // Preserve original user proxy only if no backup is already active (avoid clobbering on crash/reconnect).
         if !backup_path(data_dir).exists() {
             let current = read_current_proxy()?;
             write_backup_atomic(data_dir, &current)?;
@@ -249,6 +415,22 @@ mod win {
         }
     }
 
+    pub fn is_elevated() -> bool {
+        false
+    }
+
+    pub fn flush_dns_cache() {}
+
+    pub fn request_uac_relaunch(_extra_args: &[&str]) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    pub fn wait_for_handoff_pid(_old_pid: u32, _timeout_ms: u32) -> bool {
+        true
+    }
+
+    pub fn show_handoff_timeout_error() {}
+
     pub fn enable_system_proxy(_data_dir: &Path, _http_port: u16) -> Result<(), String> {
         Ok(())
     }
@@ -258,7 +440,10 @@ mod win {
     }
 }
 
-pub use win::{enable_system_proxy, restore_system_proxy, JobGuard};
+pub use win::{
+    enable_system_proxy, flush_dns_cache, is_elevated, request_uac_relaunch, restore_system_proxy,
+    show_handoff_timeout_error, wait_for_handoff_pid, JobGuard,
+};
 
 /// On startup, checks whether a `proxy-backup.json` was left behind by a previous crash
 /// and restores the user's original Windows proxy settings immediately.

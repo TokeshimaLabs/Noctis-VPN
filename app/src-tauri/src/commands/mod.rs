@@ -2,13 +2,19 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
-    routing::{get_or_load_geo_index, validate_preset_geo_tags, GeoTagIssue},
+    routing::{get_or_load_geo_index, update_geo_databases, validate_preset_geo_tags, GeoTagIssue},
     store::{Preferences, ServerProfile, ServerView, Subscription, SubscriptionView},
+    system::{
+        autostart::sync_autostart,
+        flush_dns_cache, is_elevated,
+        processes::{scan_processes_and_services, ProcessCandidate},
+        request_uac_relaunch,
+    },
     xray::{
         parser::{fetch_subscription, next_id, parse_import_text},
         runner::{probe_real_delays, ConnectionStatus, LogEntry, TrafficStats},
@@ -22,6 +28,7 @@ pub struct AppInfo {
     pub version: String,
     pub xray_version: String,
     pub is_portable: bool,
+    pub is_elevated: bool,
     pub data_dir: String,
     pub startup_warning: Option<String>,
     pub read_only: bool,
@@ -69,6 +76,23 @@ pub struct SubscriptionMutationResponse {
     pub connection: Option<ConnectionStatus>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetGeoReport {
+    pub preset_id: String,
+    pub preset_name: String,
+    pub issues: Vec<GeoTagIssue>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoUpdateResponse {
+    pub source: String,
+    pub geosite_count: usize,
+    pub geoip_count: usize,
+    pub preset_reports: Vec<PresetGeoReport>,
+}
+
 fn ensure_writable(read_only: bool) -> Result<(), String> {
     if read_only {
         return Err(
@@ -84,8 +108,14 @@ fn core_prefs_changed(old: &Preferences, new: &Preferences) -> bool {
         || old.socks_port != new.socks_port
         || old.http_port != new.http_port
         || old.allow_lan != new.allow_lan
+        || old.lan_user != new.lan_user
+        || old.lan_pass != new.lan_pass
         || old.mux_enabled != new.mux_enabled
         || old.tls_fragment != new.tls_fragment
+        || old.tun_mtu != new.tun_mtu
+        || old.tun_name != new.tun_name
+        || old.tun_wfp_block_leak != new.tun_wfp_block_leak
+        || old.kill_switch != new.kill_switch
         || old.debug_mode != new.debug_mode
         || old.active_preset_id != new.active_preset_id
         || old.dns != new.dns
@@ -122,6 +152,54 @@ fn preserve_subscription_server_ids(
     }
 }
 
+pub(crate) fn connect_blocking(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<ConnectionStatus, String> {
+    let (prefs, server, preset) = {
+        let guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let srv = guard
+            .active_server_id
+            .as_deref()
+            .and_then(|id| guard.servers.iter().find(|s| s.id == id))
+            .or_else(|| guard.servers.first())
+            .cloned()
+            .ok_or_else(|| {
+                "Сначала добавьте профиль сервера через «Вставить конфиг».".to_string()
+            })?;
+        let preset = guard
+            .prefs
+            .active_preset()
+            .cloned()
+            .ok_or_else(|| "Не найден активный пресет маршрутизации.".to_string())?;
+        (guard.prefs.clone(), srv, preset)
+    };
+
+    let res_dir = app.path().resource_dir().ok();
+    let (_, geo_idx) =
+        get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())?;
+    let issues = validate_preset_geo_tags(&preset, &geo_idx);
+    if !issues.is_empty() {
+        let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
+        return Err(format!(
+            "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
+            tags.join(", ")
+        ));
+    }
+
+    state.xray.start(
+        app,
+        state.store.data_dir(),
+        res_dir.as_deref(),
+        &prefs,
+        &server,
+        &preset,
+    )
+}
+
 #[tauri::command]
 pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, String> {
     let guard = state
@@ -133,6 +211,7 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
             version: env!("CARGO_PKG_VERSION").to_string(),
             xray_version: XRAY_PINNED_VERSION.to_string(),
             is_portable: state.store.is_portable(),
+            is_elevated: is_elevated(),
             data_dir: state.store.data_dir().to_string_lossy().into_owned(),
             startup_warning: state.startup_warning.clone(),
             read_only: state.read_only,
@@ -167,11 +246,16 @@ pub async fn save_preferences(
     let res_dir = app.path().resource_dir().ok();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let (should_restart, active_server, active_preset) = {
+        let (should_restart, sync_auto, flush_fakeip, active_server, active_preset) = {
             let mut guard = settings_arc
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
             let changed = core_prefs_changed(&guard.prefs, &prefs);
+            let auto_changed = guard.prefs.autostart != prefs.autostart
+                || guard.prefs.proxy_mode != prefs.proxy_mode
+                || guard.prefs.tun_auto_elevate != prefs.tun_auto_elevate;
+            let fakeip_disabled = guard.prefs.dns.fake_ip && !prefs.dns.fake_ip;
+
             let mut updated = guard.clone();
             updated.prefs = prefs.clone();
             store.save(&updated)?;
@@ -186,11 +270,22 @@ pub async fn save_preferences(
                     .or_else(|| guard.servers.first())
                     .cloned();
                 let preset = guard.prefs.active_preset().cloned();
-                (true, srv, preset)
+                (true, auto_changed, fakeip_disabled, srv, preset)
             } else {
-                (false, None, None)
+                (false, auto_changed, fakeip_disabled, None, None)
             }
         };
+
+        if flush_fakeip {
+            flush_dns_cache();
+        }
+
+        if sync_auto {
+            let needs_task = prefs.proxy_mode == "tun" || prefs.tun_auto_elevate;
+            if let Ok(Some(note)) = sync_autostart(prefs.autostart, needs_task, is_elevated()) {
+                xray.push_log(Some(&app), "WARN", note);
+            }
+        }
 
         if should_restart {
             if let (Some(srv), Some(preset)) = (active_server, active_preset) {
@@ -689,7 +784,6 @@ pub async fn delete_subscription(
             store.save(&updated)?;
             *guard = updated;
 
-            // Stop active session whenever its server_id no longer exists in the remaining server list.
             let orphaned = status.connected
                 && status
                     .server_id
@@ -728,57 +822,10 @@ pub async fn delete_subscription(
 }
 
 #[tauri::command]
-pub async fn connect(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<ConnectionStatus, String> {
-    let store = Arc::clone(&state.store);
-    let settings_arc = Arc::clone(&state.settings);
-    let xray = Arc::clone(&state.xray);
-    let geo_cache = Arc::clone(&state.geo_index);
-    let res_dir = app.path().resource_dir().ok();
-
+pub async fn connect(app: AppHandle) -> Result<ConnectionStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (prefs, server, preset) = {
-            let guard = settings_arc
-                .lock()
-                .map_err(|_| "settings lock poisoned".to_string())?;
-            let srv = guard
-                .active_server_id
-                .as_deref()
-                .and_then(|id| guard.servers.iter().find(|s| s.id == id))
-                .or_else(|| guard.servers.first())
-                .cloned()
-                .ok_or_else(|| {
-                    "Сначала добавьте профиль сервера через «Вставить конфиг».".to_string()
-                })?;
-            let preset = guard
-                .prefs
-                .active_preset()
-                .cloned()
-                .ok_or_else(|| "Не найден активный пресет маршрутизации.".to_string())?;
-            (guard.prefs.clone(), srv, preset)
-        };
-
-        let (_, geo_idx) =
-            get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
-        let issues = validate_preset_geo_tags(&preset, &geo_idx);
-        if !issues.is_empty() {
-            let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
-            return Err(format!(
-                "Неизвестные geo-теги в активном пресете ({}): исправьте правила или выберите другую geo-базу.",
-                tags.join(", ")
-            ));
-        }
-
-        xray.start(
-            &app,
-            store.data_dir(),
-            res_dir.as_deref(),
-            &prefs,
-            &server,
-            &preset,
-        )
+        let state = app.state::<AppState>();
+        connect_blocking(&app, &state)
     })
     .await
     .map_err(|e| format!("Ошибка запуска подключения: {e}"))?
@@ -873,6 +920,115 @@ pub async fn validate_preset_geo(
     })
     .await
     .map_err(|e| format!("Ошибка проверки geo-тегов: {e}"))?
+}
+
+/// Safely relaunches Noctis with Administrator rights via UAC (`ShellExecuteExW` `"runas"`):
+/// - If the user cancels UAC, returns `Ok(false)` without closing the current instance!
+/// - If approved, stops Xray, restores System Proxy (clearing dirty flag), and exits so the
+///   elevated instance waiting on `--elevated-handoff=<pid>` acquires `single-instance`.
+#[tauri::command]
+pub async fn relaunch_as_admin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    activate_tun: bool,
+) -> Result<bool, String> {
+    if is_elevated() {
+        return Ok(true);
+    }
+    let xray = Arc::clone(&state.xray);
+    tauri::async_runtime::spawn_blocking(move || {
+        let extra: &[&str] = if activate_tun {
+            &["--activate-tun"]
+        } else {
+            &[]
+        };
+        let approved = request_uac_relaunch(extra)?;
+        if !approved {
+            return Ok(false);
+        }
+        // Stop core and clean up System Proxy BEFORE exiting so the new elevated copy sees a clean state.
+        let _ = xray.stop(None);
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            handle.exit(0);
+        });
+        Ok(true)
+    })
+    .await
+    .map_err(|e| format!("Ошибка UAC-перезапуска: {e}"))?
+}
+
+#[tauri::command]
+pub async fn list_processes() -> Result<Vec<ProcessCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(scan_processes_and_services)
+        .await
+        .map_err(|e| format!("Ошибка сканирования процессов: {e}"))?
+}
+
+#[tauri::command]
+pub async fn update_geo_files(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<GeoUpdateResponse, String> {
+    let (geo_source, socks_port, presets) = {
+        let guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let socks = state
+            .xray
+            .status()
+            .connected
+            .then_some(guard.prefs.socks_port);
+        (
+            guard.prefs.geo_source.clone(),
+            socks,
+            guard.prefs.presets.clone(),
+        )
+    };
+
+    let store = Arc::clone(&state.store);
+    let geo_cache = Arc::clone(&state.geo_index);
+    let xray = Arc::clone(&state.xray);
+
+    state.xray.push_log(
+        Some(&app),
+        "INFO",
+        format!("Обновление geo-баз (источник: {geo_source})..."),
+    );
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let idx = update_geo_databases(&geo_cache, store.data_dir(), &geo_source, socks_port)?;
+        let mut preset_reports = Vec::new();
+        for preset in &presets {
+            let issues = validate_preset_geo_tags(preset, &idx);
+            if !issues.is_empty() {
+                preset_reports.push(PresetGeoReport {
+                    preset_id: preset.id.clone(),
+                    preset_name: preset.name.clone(),
+                    issues,
+                });
+            }
+        }
+        xray.push_log(
+            Some(&app),
+            "INFO",
+            format!(
+                "Geo-базы обновлены ({geo_source}): geosite={}, geoip={}.",
+                idx.geosite.len(),
+                idx.geoip.len()
+            ),
+        );
+        Ok(GeoUpdateResponse {
+            source: geo_source,
+            geosite_count: idx.geosite.len(),
+            geoip_count: idx.geoip.len(),
+            preset_reports,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка обновления geo-баз: {e}"))?
 }
 
 #[tauri::command]

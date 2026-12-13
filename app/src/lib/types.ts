@@ -62,6 +62,8 @@ export interface Preferences {
   socksPort: number
   httpPort: number
   allowLan: boolean
+  lanUser: string
+  lanPass: string
   muxEnabled: boolean
   tlsFragment: boolean
   tunMtu: number
@@ -83,6 +85,7 @@ export interface AppInfo {
   version: string
   xrayVersion: string
   isPortable: boolean
+  isElevated: boolean
   dataDir: string
   startupWarning: string | null
   readOnly: boolean
@@ -94,6 +97,7 @@ export interface ConnectionStatus {
   serverName: string | null
   proxyMode: string
   startedAt: number | null
+  killSwitchActive: boolean
   error: string | null
 }
 
@@ -115,6 +119,30 @@ export interface GeoTagIssue {
   ruleId: string
   ruleName: string
   tag: string
+}
+
+export interface ProcessCandidate {
+  kind: 'app' | 'service'
+  displayName: string
+  exeName: string
+  fullPath: string
+  matchName: string
+  matchFolder: string | null
+  pid: number | null
+  unsupportedSvchost: boolean
+}
+
+export interface PresetGeoReport {
+  presetId: string
+  presetName: string
+  issues: GeoTagIssue[]
+}
+
+export interface GeoUpdateResponse {
+  source: string
+  geositeCount: number
+  geoipCount: number
+  presetReports: PresetGeoReport[]
 }
 
 export interface BootstrapState {

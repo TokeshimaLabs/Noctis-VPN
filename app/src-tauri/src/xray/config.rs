@@ -163,17 +163,45 @@ pub fn build_xray_config(
     } else {
         "127.0.0.1"
     };
+    let is_tun = prefs.proxy_mode == "tun";
+    let use_fake_ip = is_tun && prefs.dns.fake_ip;
+    let has_lan_auth =
+        prefs.allow_lan && !prefs.lan_user.trim().is_empty() && !prefs.lan_pass.is_empty();
 
-    let inbounds = vec![
+    let mut socks_settings = Map::new();
+    socks_settings.insert("udp".to_string(), Value::Bool(true));
+    if has_lan_auth {
+        socks_settings.insert("auth".to_string(), Value::String("password".to_string()));
+        socks_settings.insert(
+            "accounts".to_string(),
+            json!([{ "user": prefs.lan_user.trim(), "pass": prefs.lan_pass }]),
+        );
+    }
+
+    let mut http_settings = Map::new();
+    if has_lan_auth {
+        http_settings.insert(
+            "accounts".to_string(),
+            json!([{ "user": prefs.lan_user.trim(), "pass": prefs.lan_pass }]),
+        );
+    }
+
+    let sniff_override = if use_fake_ip {
+        json!(["http", "tls", "quic", "fakedns"])
+    } else {
+        json!(["http", "tls", "quic"])
+    };
+
+    let mut inbounds = vec![
         json!({
             "tag": "socks-in",
             "listen": listen_addr,
             "port": prefs.socks_port,
             "protocol": "socks",
-            "settings": { "udp": true },
+            "settings": Value::Object(socks_settings),
             "sniffing": {
                 "enabled": true,
-                "destOverride": ["http", "tls", "quic"]
+                "destOverride": sniff_override
             }
         }),
         json!({
@@ -181,12 +209,37 @@ pub fn build_xray_config(
             "listen": listen_addr,
             "port": prefs.http_port,
             "protocol": "http",
+            "settings": Value::Object(http_settings),
             "sniffing": {
                 "enabled": true,
-                "destOverride": ["http", "tls", "quic"]
+                "destOverride": sniff_override
             }
         }),
     ];
+
+    if is_tun {
+        // Use fd00:6e6f:6374::/64 ULA for TUN gateway so it never overlaps Xray's fc00::/18 FakeIPv6 pool.
+        let mut tun_settings = json!({
+            "name": prefs.tun_name.trim(),
+            "mtu": prefs.tun_mtu,
+            "gateway": ["172.19.0.1/30", "fd00:6e6f:6374::1/64"],
+            "dns": ["172.19.0.2", "fd00:6e6f:6374::2"],
+            "autoSystemRoutingTable": ["0.0.0.0/0", "::/0"],
+            "autoOutboundsInterface": "auto"
+        });
+        if prefs.tun_wfp_block_leak {
+            tun_settings["autoSystemWfpBlockLeak"] = json!(["dns", "misconfigtun"]);
+        }
+        inbounds.push(json!({
+            "tag": "tun-in",
+            "protocol": "tun",
+            "settings": tun_settings,
+            "sniffing": {
+                "enabled": true,
+                "destOverride": sniff_override
+            }
+        }));
+    }
 
     // Collect direct domains from enabled preset rules for Direct DNS with skipFallback: true.
     let mut direct_domains: Vec<String> = Vec::new();
@@ -212,6 +265,9 @@ pub fn build_xray_config(
             "skipFallback": true
         }));
     }
+    if use_fake_ip {
+        dns_servers.push(Value::String("fakedns".to_string()));
+    }
     dns_servers.push(Value::String(remote_dns.to_string()));
 
     let dns_block = json!({
@@ -219,8 +275,23 @@ pub fn build_xray_config(
         "servers": dns_servers
     });
 
-    // Priority DNS routing rules bound strictly to inboundTag: ["dns-in"].
     let mut rules: Vec<Value> = Vec::new();
+    if is_tun {
+        // Loop guard for Xray itself and isolated Real Delay probe processes (`self/`, `xray/`),
+        // plus strict TUN DNS port-53 hijack scoped to `tun-in` so Direct DNS 77.88.8.8:53 never loops.
+        rules.push(json!({
+            "inboundTag": ["tun-in"],
+            "process": ["self/", "xray/"],
+            "outboundTag": "direct"
+        }));
+        rules.push(json!({
+            "inboundTag": ["tun-in"],
+            "port": 53,
+            "outboundTag": "dns-out"
+        }));
+    }
+
+    // Priority DNS routing rules bound strictly to inboundTag: ["dns-in"].
     if let Some(rule) = build_dns_routing_rule(remote_dns, "proxy") {
         rules.push(rule);
     }
@@ -510,11 +581,52 @@ mod tests {
             frag_mux_cfg.pointer("/outbounds/0/mux/enabled"),
             Some(&json!(true))
         );
+        let prefs_tun = Preferences {
+            proxy_mode: "tun".to_string(),
+            allow_lan: true,
+            lan_user: "noctis".to_string(),
+            lan_pass: "secret123".to_string(),
+            ..Default::default()
+        };
+        let mut preset_with_proc = preset.clone();
+        preset_with_proc.rules.push(crate::store::RoutingRule {
+            id: "r-proc".to_string(),
+            name: "Discord Direct".to_string(),
+            action: "direct".to_string(),
+            enabled: true,
+            domains: vec![],
+            ips: vec![],
+            processes: vec!["Discord.exe".to_string(), "C:\\Games\\Steam\\".to_string()],
+        });
+        let tun_cfg = build_xray_config(&prefs_tun, &srv_vision, &preset_with_proc, 19004).unwrap();
+        assert_eq!(tun_cfg.pointer("/inbounds/2/protocol"), Some(&json!("tun")));
+        assert_eq!(
+            tun_cfg.pointer("/inbounds/2/settings/autoSystemWfpBlockLeak"),
+            Some(&json!(["dns", "misconfigtun"]))
+        );
+        assert_eq!(
+            tun_cfg.pointer("/routing/rules/0"),
+            Some(&json!({
+                "inboundTag": ["tun-in"],
+                "process": ["self/", "xray/"],
+                "outboundTag": "direct"
+            }))
+        );
+        assert_eq!(
+            tun_cfg.pointer("/routing/rules/1"),
+            Some(&json!({
+                "inboundTag": ["tun-in"],
+                "port": 53,
+                "outboundTag": "dns-out"
+            }))
+        );
+
         let (probe_cfg, _) = build_delay_probe_config(&[srv_vision, srv_xhttp], 19002);
 
         for (name, cfg) in [
             ("main", main_cfg),
             ("fragment+mux", frag_mux_cfg),
+            ("tun+fakedns+proc+lan-auth", tun_cfg),
             ("probe", probe_cfg),
         ] {
             let mut child = Command::new(&xray)

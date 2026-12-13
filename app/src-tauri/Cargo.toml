@@ -1,6 +1,6 @@
 [package]
 name = "noctis"
-version = "0.1.1"
+version = "0.2.1"
 description = "Noctis — Windows desktop VPN client powered by Xray-core"
 authors = ["Tokeshima"]
 license = "MIT"
@@ -15,20 +15,31 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 base64 = "0.23"
 percent-encoding = "2"
+sha2 = "0.11"
 ureq = { version = "3", features = ["socks-proxy"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_System_JobObjects",
-    "Win32_System_Threading",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinInet",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Rpc",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }

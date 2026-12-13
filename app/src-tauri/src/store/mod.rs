@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Stored server. `outbound` holds the ready Xray outbound JSON (with secrets) and never
 /// leaves the Rust side; the WebView only receives [`ServerView`].
@@ -160,6 +160,8 @@ pub struct Preferences {
     pub socks_port: u16,
     pub http_port: u16,
     pub allow_lan: bool,
+    pub lan_user: String,
+    pub lan_pass: String,
     pub mux_enabled: bool,
     pub tls_fragment: bool,
     pub tun_mtu: u32,
@@ -208,6 +210,8 @@ impl Default for Preferences {
             socks_port: 10808,
             http_port: 10809,
             allow_lan: false,
+            lan_user: String::new(),
+            lan_pass: String::new(),
             mux_enabled: false,
             tls_fragment: false,
             tun_mtu: 1500,
@@ -265,6 +269,14 @@ impl Preferences {
         }
         if !matches!(self.proxy_mode.as_str(), "system" | "tun" | "manual") {
             return Err("Некорректный режим прокси.".to_string());
+        }
+        let has_user = !self.lan_user.trim().is_empty();
+        let has_pass = !self.lan_pass.is_empty();
+        if has_user != has_pass {
+            return Err(
+                "Для авторизации LAN заполните оба поля (логин и пароль) либо оставьте оба пустыми."
+                    .to_string(),
+            );
         }
         for (label, value) in [
             ("Remote DNS", &self.dns.remote_dns),
@@ -511,6 +523,7 @@ impl Store {
         let mut normalized = settings.clone();
         normalized.schema_version = CURRENT_SCHEMA_VERSION;
         normalized.prefs.tun_name = normalized.prefs.tun_name.trim().to_string();
+        normalized.prefs.lan_user = normalized.prefs.lan_user.trim().to_string();
 
         let payload = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
         let target = self.settings_path();
@@ -660,7 +673,7 @@ mod tests {
         .unwrap();
         let out = store.load_with_recovery();
         assert!(out.warning.is_none());
-        assert_eq!(out.settings.schema_version, 2);
+        assert_eq!(out.settings.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(out.settings.prefs.socks_port, 11000);
         assert!(out.settings.servers.is_empty());
         assert!(out.settings.active_server_id.is_none());

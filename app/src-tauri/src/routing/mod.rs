@@ -1,15 +1,30 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{store::RoutingPreset, XRAY_PINNED_VERSION};
 
 const BUNDLED_VERSION_MARKER: &str = ".bundled-version";
+const GEO_META_FILE: &str = ".geo-meta.json";
+const MAX_GEO_FILE_BYTES: usize = 45 * 1024 * 1024;
+const GEO_DOWNLOAD_TIMEOUT_SECS: u64 = 45;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeoMeta {
+    /// `"bundled"` for copies extracted from the installer, `"custom"` for user-downloaded updates.
+    pub origin: String,
+    pub source: String,
+    pub bundled_version: String,
+    pub updated_at: u64,
+}
 
 fn geo_fs_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -66,11 +81,23 @@ fn ensure_geo_files_with_version(
         search_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
     }
 
+    let meta_path = geo_dir.join(GEO_META_FILE);
     let marker_path = geo_dir.join(BUNDLED_VERSION_MARKER);
-    let current_marker = fs::read_to_string(&marker_path)
+
+    let existing_meta: Option<GeoMeta> = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let is_custom_download = existing_meta.as_ref().is_some_and(|m| m.origin == "custom");
+    let legacy_marker = fs::read_to_string(&marker_path)
         .ok()
         .map(|s| s.trim().to_string());
-    let version_changed = current_marker.as_deref() != Some(bundled_version);
+    let effective_version = existing_meta
+        .as_ref()
+        .map(|m| m.bundled_version.as_str())
+        .or(legacy_marker.as_deref());
+
+    // Never overwrite user-downloaded custom geo databases on app update unless files are missing.
+    let version_changed = !is_custom_download && effective_version != Some(bundled_version);
 
     let mut updated = false;
     let mut all_present = true;
@@ -103,15 +130,163 @@ fn ensure_geo_files_with_version(
     }
 
     if all_present && version_changed {
-        let tmp_marker = geo_dir.join(format!("{BUNDLED_VERSION_MARKER}.tmp"));
-        if let Ok(mut f) = File::create(&tmp_marker) {
-            if f.write_all(bundled_version.as_bytes()).is_ok() && f.sync_all().is_ok() {
-                let _ = fs::rename(&tmp_marker, &marker_path);
-            }
-        }
+        write_geo_meta_atomic(
+            &geo_dir,
+            &GeoMeta {
+                origin: "bundled".to_string(),
+                source: "v2fly".to_string(),
+                bundled_version: bundled_version.to_string(),
+                updated_at: now_unix_secs(),
+            },
+        );
     }
 
     Ok((geo_dir, updated))
+}
+
+fn write_geo_meta_atomic(geo_dir: &Path, meta: &GeoMeta) {
+    let Ok(payload) = serde_json::to_string_pretty(meta) else {
+        return;
+    };
+    let tmp = geo_dir.join(format!("{GEO_META_FILE}.tmp"));
+    let target = geo_dir.join(GEO_META_FILE);
+    if let Ok(mut f) = File::create(&tmp) {
+        if f.write_all(payload.as_bytes()).is_ok() && f.sync_all().is_ok() {
+            let _ = fs::rename(&tmp, &target);
+        }
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Downloads fresh `geoip.dat` and `geosite.dat` for `geo_source` (`"v2fly"` or `"ru-blocked"`),
+/// verifies SHA-256 against upstream `.sha256sum`, writes atomically under the geo lock, marks
+/// `.geo-meta.json` as `"custom"`, and refreshes [`GeoIndex`].
+pub fn update_geo_databases(
+    geo_cache: &Mutex<Option<GeoIndex>>,
+    data_dir: &Path,
+    geo_source: &str,
+    socks_proxy_port: Option<u16>,
+) -> Result<GeoIndex, String> {
+    let (geoip_url, geoip_sum_url, geosite_url, geosite_sum_url) = match geo_source {
+        "ru-blocked" => (
+            "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat",
+            "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat.sha256sum",
+            "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat",
+            "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum",
+        ),
+        _ => (
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat.sha256sum",
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+            "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat.sha256sum",
+        ),
+    };
+
+    let mut cfg = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(GEO_DOWNLOAD_TIMEOUT_SECS)));
+    if let Some(port) = socks_proxy_port {
+        let proxy = ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))
+            .map_err(|e| format!("Не удалось настроить SOCKS5 для загрузки geo-баз: {e}"))?;
+        cfg = cfg.proxy(Some(proxy));
+    }
+    let agent: ureq::Agent = cfg.build().into();
+
+    let geoip_bytes = download_verified_dat(&agent, "geoip.dat", geoip_url, geoip_sum_url)?;
+    let geosite_bytes = download_verified_dat(&agent, "geosite.dat", geosite_url, geosite_sum_url)?;
+
+    let mut cache_guard = geo_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let _fs_guard = geo_fs_lock().lock().unwrap_or_else(|e| e.into_inner());
+
+    let geo_dir = data_dir.join("geo");
+    fs::create_dir_all(&geo_dir).map_err(|e| format!("Не удалось создать папку geo: {e}"))?;
+
+    for (filename, bytes) in [("geoip.dat", &geoip_bytes), ("geosite.dat", &geosite_bytes)] {
+        let tmp = geo_dir.join(format!("{filename}.tmp"));
+        let dst = geo_dir.join(filename);
+        {
+            let mut f = File::create(&tmp)
+                .map_err(|e| format!("Не удалось создать {}: {e}", tmp.display()))?;
+            f.write_all(bytes)
+                .map_err(|e| format!("Ошибка записи {filename}: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("Ошибка синхронизации {filename}: {e}"))?;
+        }
+        fs::rename(&tmp, &dst).map_err(|e| format!("Не удалось заменить {filename}: {e}"))?;
+    }
+
+    write_geo_meta_atomic(
+        &geo_dir,
+        &GeoMeta {
+            origin: "custom".to_string(),
+            source: geo_source.to_string(),
+            bundled_version: XRAY_PINNED_VERSION.to_string(),
+            updated_at: now_unix_secs(),
+        },
+    );
+
+    let idx = GeoIndex {
+        geosite: parse_geo_dat_codes(&geosite_bytes),
+        geoip: parse_geo_dat_codes(&geoip_bytes),
+    };
+    *cache_guard = Some(idx.clone());
+    Ok(idx)
+}
+
+fn download_verified_dat(
+    agent: &ureq::Agent,
+    label: &str,
+    dat_url: &str,
+    sum_url: &str,
+) -> Result<Vec<u8>, String> {
+    let mut sum_resp = agent
+        .get(sum_url)
+        .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(|e| format!("Не удалось скачать контрольную сумму {label}: {e}"))?;
+    let mut sum_buf = Vec::new();
+    sum_resp
+        .body_mut()
+        .as_reader()
+        .take(4096)
+        .read_to_end(&mut sum_buf)
+        .map_err(|e| format!("Ошибка чтения SHA-256 для {label}: {e}"))?;
+    let sum_text = String::from_utf8_lossy(&sum_buf);
+    let expected_hex = sum_text
+        .split_whitespace()
+        .next()
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("Некорректный формат .sha256sum для {label}."))?
+        .to_ascii_lowercase();
+
+    let mut resp = agent
+        .get(dat_url)
+        .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(|e| format!("Не удалось скачать {label}: {e}"))?;
+    let mut bytes = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take((MAX_GEO_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Ошибка чтения {label}: {e}"))?;
+    if bytes.len() > MAX_GEO_FILE_BYTES {
+        return Err(format!("Размер {label} превышает лимит 45 МБ."));
+    }
+
+    let digest = Sha256::digest(&bytes);
+    let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if actual_hex != expected_hex {
+        return Err(format!(
+            "Не совпал SHA-256 для {label} (ожидался {expected_hex}, получен {actual_hex})."
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Ensures bundled geo `.dat` files are up to date and loads/reuses [`GeoIndex`]
@@ -385,6 +560,25 @@ mod tests {
         assert_eq!(
             fs::read(geo_dir.join("geoip.dat")).unwrap(),
             b"v2-geoip-updated"
+        );
+
+        // User-downloaded custom geo databases must NOT be overwritten when bundled version advances.
+        write_geo_meta_atomic(
+            &geo_dir,
+            &GeoMeta {
+                origin: "custom".to_string(),
+                source: "ru-blocked".to_string(),
+                bundled_version: "v2".to_string(),
+                updated_at: 100,
+            },
+        );
+        fs::write(geo_dir.join("geoip.dat"), b"custom-user-geoip").unwrap();
+        fs::write(res.join("geoip.dat"), b"v3-bundled").unwrap();
+        let (_, updated4) = ensure_geo_files_with_version(&data, Some(&res), "v3").unwrap();
+        assert!(!updated4);
+        assert_eq!(
+            fs::read(geo_dir.join("geoip.dat")).unwrap(),
+            b"custom-user-geoip"
         );
 
         let _ = fs::remove_dir_all(&root);

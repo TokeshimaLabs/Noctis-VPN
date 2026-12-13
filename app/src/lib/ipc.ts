@@ -3,9 +3,11 @@ import type {
   ConnectionStatus,
   DeleteServerResponse,
   GeoTagIssue,
+  GeoUpdateResponse,
   ImportResponse,
   LogEntry,
   Preferences,
+  ProcessCandidate,
   ServerView,
   SubscriptionMutationResponse,
   SubscriptionView,
@@ -18,6 +20,8 @@ export const DEFAULT_PREFS: Preferences = {
   socksPort: 10808,
   httpPort: 10809,
   allowLan: false,
+  lanUser: '',
+  lanPass: '',
   muxEnabled: false,
   tlsFragment: false,
   tunMtu: 1500,
@@ -102,6 +106,7 @@ export const EMPTY_CONNECTION: ConnectionStatus = {
   serverName: null,
   proxyMode: 'system',
   startedAt: null,
+  killSwitchActive: false,
   error: null,
 }
 
@@ -125,9 +130,10 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.1.1',
+        version: '0.2.1',
         xrayVersion: 'v26.11.9',
         isPortable: false,
+        isElevated: false,
         dataDir: '%APPDATA%\\Noctis',
         startupWarning: null,
         readOnly: false,
@@ -229,6 +235,23 @@ export async function testAllDelays(): Promise<ServerView[]> {
 export async function validatePresetGeo(presetId: string): Promise<GeoTagIssue[]> {
   if (!isTauriRuntime()) return []
   return call<GeoTagIssue[]>('validate_preset_geo', { presetId })
+}
+
+export async function relaunchAsAdmin(activateTun: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) return false
+  return call<boolean>('relaunch_as_admin', { activateTun })
+}
+
+export async function listProcesses(): Promise<ProcessCandidate[]> {
+  if (!isTauriRuntime()) return []
+  return call<ProcessCandidate[]>('list_processes')
+}
+
+export async function updateGeoFiles(): Promise<GeoUpdateResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error('Обновление geo-баз доступно только в десктопном приложении Noctis.')
+  }
+  return call<GeoUpdateResponse>('update_geo_files')
 }
 
 export async function clearCoreLogs(): Promise<void> {

@@ -2,6 +2,17 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.2.1] - 2026-12-13
+
+### Added
+- Native **Xray-core `v26.11.9` TUN** (`wintun.dll`, `MTU 1500`, dual-stack `gateway` `172.19.0.1/30` + `fd00:6e6f:6374::1/64`, `autoSystemRoutingTable`, `autoOutboundsInterface: "auto"`, toggleable `autoSystemWfpBlockLeak: ["dns", "misconfigtun"]`) and **FakeIP DNS** (`fakedns` + `DnsFlushResolverCache` / `ipconfig /flushdns` cleanup).
+- **Dynamic WFP Kill Switch** (`FWPM_SESSION_FLAG_DYNAMIC`) permitting `xray.exe`, live Wintun LUID, loopback, and LAN while blocking leaks across `xray.exe` crashes and auto-releasing on Noctis exit.
+- **Process & Windows Service picker** in the routing editor: exact WinAPI case `.exe` names, stable folder matching (`.../Discord/`) for auto-updating apps, dedicated service binaries, explicit `svchost.exe` unsupported badges, and `self/` + `xray/` loop guards.
+- **Safe UAC elevation handoff** (`ShellExecuteExW("runas")`, `--elevated-handoff=<pid>`, clean rollback before old instance exit, and graceful fallback to `System Proxy` on UAC cancel).
+- **Windows autostart** (`HKCU\Run` for standard mode, Task Scheduler `ONLOGON /RL HIGHEST` for TUN, and automatic Portable path sync on folder move) plus separate `--reset-network` and `--uninstall-cleanup` CLI flags.
+- **4-variant simplified system tray** adapting to Windows taskbar `SystemUsesLightTheme` × connected/disconnected state, with minimize-to-tray on window close.
+- **Allow LAN authentication** (optional username/password on SOCKS5 & HTTP inbounds) and **Geo-database updater** (`v2fly` / `ru-blocked`) with `.sha256sum` verification, `.geo-meta.json` custom origin tracking, and full preset re-validation.
+
 ## [0.1.1] - 2026-12-12
 
 ### Added
