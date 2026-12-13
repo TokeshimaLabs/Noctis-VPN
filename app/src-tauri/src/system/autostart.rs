@@ -19,28 +19,54 @@ fn normalize_win_path(p: &Path) -> String {
 /// Fast path filter: verifies `exe` sits inside authoritative Windows Program Files roots
 /// (queried via `SHGetKnownFolderPath`, never trusting spoofable `HKCU\Environment` vars).
 pub fn is_exe_path_under_program_files(exe: &Path) -> bool {
-    // Reject relative paths or traversal segments (`..`).
-    if !exe.is_absolute() || exe.components().any(|c| matches!(c, Component::ParentDir)) {
-        return false;
-    }
-    let normalized = normalize_win_path(exe);
-    let roots = win::protected_program_files_roots();
-    roots
-        .iter()
-        .any(|root| normalized.starts_with(&format!("{root}\\")))
+    matching_program_files_root(exe).is_some()
 }
 
 /// Returns `true` only when `exe` is inside Program Files AND the actual Windows owner + DACL
-/// on both `exe` and its parent directory block write/modify/delete for non-admin principals
-/// (protecting against relaxed subfolder ACLs like `Program Files (x86)\Steam`).
+/// on `exe`, every ancestor directory up to the Program Files root, and colocated `xray.exe` /
+/// `wintun.dll` (when present) block write/modify/delete for non-admin principals.
 pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
-    if !is_exe_path_under_program_files(exe) {
-        return false;
-    }
-    let Some(dir) = exe.parent() else {
+    let Some(matched_root) = matching_program_files_root(exe) else {
         return false;
     };
-    win::is_path_dacl_protected(dir) && win::is_path_dacl_protected(exe)
+    if !win::is_path_dacl_protected(exe) {
+        return false;
+    }
+
+    // Verify every ancestor directory up to and including the matched Program Files root so a
+    // relaxed intermediate parent cannot allow renaming the install directory out of the way.
+    let Some(install_dir) = exe.parent() else {
+        return false;
+    };
+    let mut cur = Some(install_dir);
+    while let Some(dir) = cur {
+        if !win::is_path_dacl_protected(dir) {
+            return false;
+        }
+        if normalize_win_path(dir) == matched_root {
+            break;
+        }
+        cur = dir.parent();
+    }
+
+    // Also verify elevated sidecar binaries in the install directory if present.
+    for sidecar in ["xray.exe", "wintun.dll"] {
+        let p = install_dir.join(sidecar);
+        if p.exists() && !win::is_path_dacl_protected(&p) {
+            return false;
+        }
+    }
+    true
+}
+
+fn matching_program_files_root(exe: &Path) -> Option<String> {
+    if !exe.is_absolute() || exe.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let normalized = normalize_win_path(exe);
+    win::protected_program_files_roots()
+        .into_iter()
+        .find(|root| normalized.starts_with(&format!("{root}\\")))
 }
 
 fn xml_escape(input: &str) -> String {
@@ -155,6 +181,7 @@ mod win {
     const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_DENIED_ACE_TYPE: u8 = 1;
     const INHERIT_ONLY_ACE: u8 = 0x08;
     // Any right allowing file/dir creation, overwrite, attribute/ACL change, rename, or deletion.
     const DANGEROUS_WRITE_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
@@ -247,8 +274,12 @@ mod win {
                     return false;
                 }
                 let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
-                if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                if header.AceType == ACCESS_DENIED_ACE_TYPE {
                     continue;
+                }
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                    // Fail closed on callback/object/unknown ACE types that could grant write access.
+                    return false;
                 }
                 let ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
                 if (ace.Mask & DANGEROUS_WRITE_MASK) == 0 {
