@@ -99,6 +99,9 @@ pub fn run() {
         loaded.settings.prefs.autostart,
         elevated,
     );
+    if elevated {
+        system::autostart::cleanup_stale_task_xml_files();
+    }
 
     let startup_warning = (!extra_notices.is_empty()).then(|| extra_notices.join(" "));
 

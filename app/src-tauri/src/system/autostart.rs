@@ -16,9 +16,9 @@ fn normalize_win_path(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// Checks `exe` against known non-user-writable Program Files roots (queried via
-/// `SHGetKnownFolderPath` on Windows, never trusting spoofable `HKCU\Environment` vars).
-pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
+/// Fast path filter: verifies `exe` sits inside authoritative Windows Program Files roots
+/// (queried via `SHGetKnownFolderPath`, never trusting spoofable `HKCU\Environment` vars).
+pub fn is_exe_path_under_program_files(exe: &Path) -> bool {
     // Reject relative paths or traversal segments (`..`).
     if !exe.is_absolute() || exe.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
@@ -28,6 +28,19 @@ pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
     roots
         .iter()
         .any(|root| normalized.starts_with(&format!("{root}\\")))
+}
+
+/// Returns `true` only when `exe` is inside Program Files AND the actual Windows owner + DACL
+/// on both `exe` and its parent directory block write/modify/delete for non-admin principals
+/// (protecting against relaxed subfolder ACLs like `Program Files (x86)\Steam`).
+pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
+    if !is_exe_path_under_program_files(exe) {
+        return false;
+    }
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    win::is_path_dacl_protected(dir) && win::is_path_dacl_protected(exe)
 }
 
 fn xml_escape(input: &str) -> String {
@@ -118,8 +131,11 @@ mod win {
         Win32::{
             Foundation::{CloseHandle, LocalFree, HANDLE},
             Security::{
-                Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
-                TOKEN_USER,
+                AclSizeInformation,
+                Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
+                GetAce, GetAclInformation, GetTokenInformation, TokenUser, ACCESS_ALLOWED_ACE,
+                ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+                OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
             },
             System::{
                 Com::CoTaskMemFree,
@@ -138,6 +154,126 @@ mod win {
 
     const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const INHERIT_ONLY_ACE: u8 = 0x08;
+    // Any right allowing file/dir creation, overwrite, attribute/ACL change, rename, or deletion.
+    const DANGEROUS_WRITE_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
+        | 0x1000_0000 // GENERIC_ALL
+        | 0x0001_0000 // DELETE
+        | 0x0004_0000 // WRITE_DAC
+        | 0x0008_0000 // WRITE_OWNER
+        | 0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+        | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+        | 0x0000_0010 // FILE_WRITE_EA
+        | 0x0000_0040 // FILE_DELETE_CHILD
+        | 0x0000_0100; // FILE_WRITE_ATTRIBUTES
+    const SID_SYSTEM: &str = "S-1-5-18";
+    const SID_ADMINS: &str = "S-1-5-32-544";
+    const SID_TRUSTED_INSTALLER: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    const SID_CREATOR_OWNER: &str = "S-1-3-0";
+
+    unsafe fn sid_to_string(sid: *mut c_void) -> Option<String> {
+        if sid.is_null() {
+            return None;
+        }
+        let mut sid_ptr: PWSTR = null_mut();
+        if ConvertSidToStringSidW(sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return None;
+        }
+        let s = pwstr_to_string(sid_ptr);
+        LocalFree(sid_ptr.cast::<c_void>());
+        (!s.is_empty()).then_some(s)
+    }
+
+    fn is_privileged_sid(sid: &str) -> bool {
+        matches!(sid, SID_SYSTEM | SID_ADMINS | SID_TRUSTED_INSTALLER)
+    }
+
+    /// Verifies the live Windows owner & DACL on `path` using a strict allowlist:
+    /// only SYSTEM, Administrators, and TrustedInstaller (plus InheritOnly CREATOR OWNER
+    /// inherited from Program Files) may own or hold write/modify/delete rights.
+    pub(super) fn is_path_dacl_protected(path: &Path) -> bool {
+        let path_w = to_wide(&path.to_string_lossy());
+        let mut owner_sid: *mut c_void = null_mut();
+        let mut dacl: *mut ACL = null_mut();
+        let mut sd: *mut c_void = null_mut();
+
+        // SAFETY: `path_w` is NUL-terminated; returned security descriptor is freed with LocalFree.
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner_sid,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if status != 0 || sd.is_null() {
+            return false;
+        }
+
+        let protected = (|| -> bool {
+            // A NULL DACL grants Everyone Full Control — always reject.
+            if owner_sid.is_null() || dacl.is_null() {
+                return false;
+            }
+            let Some(owner) = (unsafe { sid_to_string(owner_sid) }) else {
+                return false;
+            };
+            if !is_privileged_sid(&owner) {
+                return false;
+            }
+
+            let mut info: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                GetAclInformation(
+                    dacl,
+                    (&raw mut info).cast::<c_void>(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            };
+            if ok == 0 {
+                return false;
+            }
+
+            for idx in 0..info.AceCount {
+                let mut ace_ptr: *mut c_void = null_mut();
+                if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+                    return false;
+                }
+                let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
+                if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
+                    continue;
+                }
+                let ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
+                if (ace.Mask & DANGEROUS_WRITE_MASK) == 0 {
+                    continue;
+                }
+                let sid_ptr = (&raw const ace.SidStart).cast::<c_void>().cast_mut();
+                let Some(sid_str) = (unsafe { sid_to_string(sid_ptr) }) else {
+                    return false;
+                };
+                if is_privileged_sid(&sid_str) {
+                    continue;
+                }
+                // Standard Program Files template ACE (`CREATOR OWNER:(OI)(CI)(IO)(F)`):
+                // safe because only privileged SIDs can create objects in this directory.
+                if sid_str == SID_CREATOR_OWNER && (header.AceFlags & INHERIT_ONLY_ACE) != 0 {
+                    continue;
+                }
+                return false;
+            }
+            true
+        })();
+
+        unsafe { LocalFree(sd) };
+        protected
+    }
 
     unsafe fn pwstr_to_string(ptr: PWSTR) -> String {
         let mut len = 0usize;
@@ -463,22 +599,48 @@ mod win {
         }
     }
 
+    /// Removes any leftover `noctis-task-*.xml` files next to `Noctis.exe` (e.g. after a crash).
+    pub fn cleanup_stale_task_xml_files() {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(dir) = exe.parent() else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("noctis-task-") && s.ends_with(".xml") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Invoked by `Noctis.exe --uninstall-cleanup` from NSIS pre-uninstall hook.
     pub fn cleanup_all_autostart_for_uninstall(is_elevated: bool) {
         let _ = set_hkcu_run(None);
         let _ = delete_scheduled_task(is_elevated, true);
+        cleanup_stale_task_xml_files();
     }
 }
 
 #[cfg(not(windows))]
 mod win {
     use super::AutostartSyncOutcome;
+    use std::path::Path;
 
     pub(super) fn protected_program_files_roots() -> Vec<String> {
         vec![
             r"c:\program files".to_string(),
             r"c:\program files (x86)".to_string(),
         ]
+    }
+
+    pub(super) fn is_path_dacl_protected(_path: &Path) -> bool {
+        true
     }
 
     pub fn sync_autostart(
@@ -501,12 +663,14 @@ mod win {
     ) {
     }
 
+    pub fn cleanup_stale_task_xml_files() {}
+
     pub fn cleanup_all_autostart_for_uninstall(_is_elevated: bool) {}
 }
 
 pub use win::{
-    cleanup_all_autostart_for_uninstall, remove_elevated_task_with_uac, sync_autostart,
-    sync_portable_autostart_on_startup,
+    cleanup_all_autostart_for_uninstall, cleanup_stale_task_xml_files,
+    remove_elevated_task_with_uac, sync_autostart, sync_portable_autostart_on_startup,
 };
 
 #[cfg(test)]
@@ -515,16 +679,16 @@ mod tests {
 
     #[test]
     fn allows_elevated_task_only_for_program_files_installs() {
-        assert!(is_exe_in_protected_install_dir(Path::new(
+        assert!(is_exe_path_under_program_files(Path::new(
             r"C:\Program Files\Noctis\noctis.exe"
         )));
-        assert!(!is_exe_in_protected_install_dir(Path::new(
+        assert!(!is_exe_path_under_program_files(Path::new(
             r"C:\Users\Tokeshima\AppData\Local\Noctis\noctis.exe"
         )));
-        assert!(!is_exe_in_protected_install_dir(Path::new(
+        assert!(!is_exe_path_under_program_files(Path::new(
             r"D:\Portable\Noctis\noctis.exe"
         )));
-        assert!(!is_exe_in_protected_install_dir(Path::new(
+        assert!(!is_exe_path_under_program_files(Path::new(
             r"C:\Program Files\..\Users\Tokeshima\noctis.exe"
         )));
     }
@@ -553,5 +717,25 @@ mod tests {
         let roots = win::protected_program_files_roots();
         assert!(!roots.is_empty());
         assert!(roots.iter().any(|r| r.contains("program files")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verifies_real_windows_dacl_protection_and_rejects_user_writable_dirs() {
+        assert!(win::is_path_dacl_protected(Path::new(r"C:\Program Files")));
+        assert!(win::is_path_dacl_protected(Path::new(
+            r"C:\Windows\System32\cmd.exe"
+        )));
+        // User-writable %TEMP% must never pass the ACL check.
+        assert!(!win::is_path_dacl_protected(&std::env::temp_dir()));
+        // Non-existent path inside Program Files must fail closed.
+        assert!(!is_exe_in_protected_install_dir(Path::new(
+            r"C:\Program Files\Noctis-NonExistent-Test\noctis.exe"
+        )));
+        // Relaxed Program Files subfolder (e.g. Steam with Users:FullControl) must be rejected if present.
+        let steam_dir = Path::new(r"C:\Program Files (x86)\Steam");
+        if steam_dir.exists() {
+            assert!(!win::is_path_dacl_protected(steam_dir));
+        }
     }
 }
