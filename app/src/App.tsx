@@ -1052,6 +1052,9 @@ export default function App() {
 
   const ThemeIcon =
     prefs.theme === 'dark' ? Moon : prefs.theme === 'light' ? Sun : Monitor
+  const formatVer = (v: string) => (v.startsWith('0.') ? `v${v} Beta` : `v${v}`)
+  const isBeta = appInfo.version.startsWith('0.')
+  const displayVersion = formatVer(appInfo.version)
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -1061,8 +1064,15 @@ export default function App() {
           <div className="flex items-center gap-2.5 min-w-0">
             <NoctisLogo className="size-8" />
             <div className="min-w-0">
-              <div className="truncate text-sm font-semibold leading-tight tracking-tight">
-                Noctis
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-sm font-semibold leading-tight tracking-tight">
+                  Noctis
+                </span>
+                {isBeta ? (
+                  <span className="rounded border border-turq-border bg-turq-soft px-1 py-px font-mono-num text-[10px] font-semibold uppercase tracking-wider text-turq-text">
+                    Beta
+                  </span>
+                ) : null}
               </div>
               <div className="truncate font-mono-num text-xs text-muted-foreground">
                 Xray {appInfo.xrayVersion}
@@ -1151,7 +1161,7 @@ export default function App() {
                   : 'Отключено'}
             </span>
             <Badge variant="muted" className="hidden sm:inline-flex">
-              v{appInfo.version}
+              {displayVersion}
               {appInfo.isPortable ? ' · Portable' : ''}
             </Badge>
             {appInfo.isElevated ? (
@@ -2285,8 +2295,8 @@ export default function App() {
                   title="Автоматически проверять обновления"
                   desc={
                     updateResult?.updateAvailable && updateResult.latestVersion
-                      ? `Текущая: v${appInfo.version} · Доступна v${updateResult.latestVersion}`
-                      : `Текущая версия: v${appInfo.version} (${appInfo.isPortable ? 'Portable' : 'Installer'})`
+                      ? `Текущая: ${displayVersion} · Доступна ${formatVer(updateResult.latestVersion)}`
+                      : `Текущая версия: ${displayVersion} (${appInfo.isPortable ? 'Portable' : 'Installer'})`
                   }
                   checked={prefs.autoCheckUpdates}
                   onChange={(v) => updatePrefs((prev) => ({ ...prev, autoCheckUpdates: v }))}
@@ -2551,11 +2561,11 @@ export default function App() {
           <DialogHeader>
             <DialogTitle>
               {updateResult?.updateAvailable
-                ? `Доступна версия v${updateResult.latestVersion ?? ''}`
+                ? `Доступна версия ${formatVer(updateResult.latestVersion ?? '')}`
                 : 'Проверка обновлений'}
             </DialogTitle>
             <DialogDescription>
-              Текущая версия: v{updateResult?.currentVersion ?? appInfo.version} (
+              Текущая версия: {formatVer(updateResult?.currentVersion ?? appInfo.version)} (
               {appInfo.isPortable ? 'Portable' : 'Installer'}).
             </DialogDescription>
           </DialogHeader>
