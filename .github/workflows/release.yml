@@ -81,7 +81,7 @@ jobs:
         run: |
           if ($env:TAURI_SIGNING_PRIVATE_KEY) {
             Write-Host "Signing key detected: enabling Tauri updater artifacts (.sig)."
-            npx tauri build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":true}}'
+            npx tauri build --bundles nsis --config src-tauri/tauri.updater.conf.json
           } else {
             Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret: building unsigned NSIS installer."
             npx tauri build --bundles nsis

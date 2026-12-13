@@ -108,7 +108,10 @@ fn check_github_releases(
             release_url: RELEASES_PAGE_URL.to_string(),
             download_url: None,
             release_notes: None,
-            message: Some("Опубликованные релизы на GitHub пока не найдены.".to_string()),
+            message: Some(
+                "Релизы на GitHub не найдены (релиз ещё не опубликован или репозиторий приватный)."
+                    .to_string(),
+            ),
         });
     }
     if !(200..300).contains(&status) {
@@ -374,5 +377,17 @@ mod tests {
         assert!(!is_allowed_release_url(
             "file:///C:/Windows/System32/cmd.exe"
         ));
+    }
+
+    #[test]
+    fn tauri_conf_declares_updater_plugin_object_so_startup_never_panics() {
+        let raw = include_str!("../../tauri.conf.json");
+        let cfg: Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
+        let updater = cfg
+            .pointer("/plugins/updater")
+            .and_then(Value::as_object)
+            .expect("plugins.updater must be an object for tauri-plugin-updater startup");
+        assert!(updater.get("pubkey").and_then(Value::as_str).is_some());
+        assert!(updater.get("endpoints").and_then(Value::as_array).is_some());
     }
 }

@@ -290,7 +290,7 @@ export async function previewDiagnosticsArchive(): Promise<DiagnosticsPreview> {
       totalSizeBytes: 3584,
       debugEnabled: false,
       warning:
-        'Секреты (UUID, пароли, pbk, sid, SNI, адреса серверов, URL подписок, локальные IP и MAC) маскируются автоматически. Внимание: при включённом режиме Debug файл noctis.log может содержать посещённые домены.',
+        'Секреты (UUID, пароли, pbk, sid, SNI, адреса серверов, URL подписок, локальные IP, MAC и путь профиля Windows) маскируются автоматически. Внимание: при включённом режиме Debug файл noctis.log может содержать посещённые домены и разрешённые IP серверов, а в именах профилей подписок иногда встречаются логин или остаток трафика — проверьте архив перед отправкой.',
       suggestedPath: 'Desktop\\noctis-diagnostics-preview.zip',
     }
   }

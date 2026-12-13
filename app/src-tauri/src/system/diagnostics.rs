@@ -339,8 +339,72 @@ fn redact_kv_markers(input: &str) -> String {
     out
 }
 
-pub fn redact_text(input: &str, known_secrets: &[String]) -> String {
+fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return input.to_string();
+    }
+    let hay_lower = input.to_ascii_lowercase();
+    let needle_lower = needle.to_ascii_lowercase();
+    if hay_lower.len() != input.len() {
+        // Fallback for non-ASCII case folding length changes: exact replace.
+        return input.replace(needle, replacement);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = hay_lower[cursor..].find(&needle_lower) {
+        let start = cursor + rel;
+        let end = start + needle_lower.len();
+        if input.is_char_boundary(start) && input.is_char_boundary(end) {
+            out.push_str(&input[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        } else {
+            out.push_str(&input[cursor..]);
+            return out;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn collect_path_replacements(data_dir: &Path) -> Vec<(String, &'static str)> {
+    let mut pairs: Vec<(String, &'static str)> = Vec::new();
+    let mut push_path = |p: &Path, placeholder: &'static str| {
+        let raw = p.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['\\', '/']);
+        if trimmed.len() < 3 {
+            return;
+        }
+        let back = trimmed.replace('/', "\\");
+        let fwd = trimmed.replace('\\', "/");
+        pairs.push((back, placeholder));
+        if fwd != trimmed.replace('/', "\\") {
+            pairs.push((fwd, placeholder));
+        }
+    };
+
+    push_path(data_dir, "%NOCTIS_DATA%");
+    if let Some(desktop) = known_desktop_dir() {
+        push_path(&desktop, "%DESKTOP%");
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        push_path(Path::new(&profile), "%USERPROFILE%");
+    }
+    // Longest paths first so nested Desktop/data_dir match before %USERPROFILE%.
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    pairs.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    pairs
+}
+
+pub fn redact_text_with_paths(
+    input: &str,
+    known_secrets: &[String],
+    path_replacements: &[(String, &'static str)],
+) -> String {
     let mut out = input.to_string();
+    for (prefix, placeholder) in path_replacements {
+        out = replace_ascii_case_insensitive(&out, prefix, placeholder);
+    }
     for secret in known_secrets {
         if out.contains(secret.as_str()) {
             out = out.replace(secret.as_str(), "[REDACTED]");
@@ -354,7 +418,12 @@ pub fn redact_text(input: &str, known_secrets: &[String]) -> String {
     out
 }
 
-fn redact_json_value(val: &mut Value, known_secrets: &[String], inside_users: bool) {
+fn redact_json_value(
+    val: &mut Value,
+    known_secrets: &[String],
+    path_replacements: &[(String, &'static str)],
+    inside_users: bool,
+) {
     match val {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
@@ -380,17 +449,17 @@ fn redact_json_value(val: &mut Value, known_secrets: &[String], inside_users: bo
                         _ => {}
                     }
                 } else {
-                    redact_json_value(v, known_secrets, k == "users");
+                    redact_json_value(v, known_secrets, path_replacements, k == "users");
                 }
             }
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                redact_json_value(item, known_secrets, inside_users);
+                redact_json_value(item, known_secrets, path_replacements, inside_users);
             }
         }
         Value::String(s) => {
-            *s = redact_text(s, known_secrets);
+            *s = redact_text_with_paths(s, known_secrets, path_replacements);
         }
         _ => {}
     }
@@ -456,6 +525,7 @@ fn collect_hardware_info() -> Value {
 
 fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     let secrets = collect_known_secrets(ctx.settings);
+    let path_replacements = collect_path_replacements(ctx.data_dir);
     let mut parts = Vec::new();
 
     // 1. system-info.json (strictly excludes username, hostname, local IPs, MACs)
@@ -497,7 +567,7 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
             }
         }
     }
-    redact_json_value(&mut settings_val, &secrets, false);
+    redact_json_value(&mut settings_val, &secrets, &path_replacements, false);
     parts.push(ArchivePart {
         name: "settings-redacted.json".to_string(),
         description: "Настройки, DNS и пресеты маршрутизации (ключи, адреса, SNI и URL скрыты)"
@@ -516,7 +586,7 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
         .or_else(|| ctx.settings.servers.first());
     if let (Some(srv), Some(preset)) = (active_srv, ctx.settings.prefs.active_preset()) {
         if let Ok(mut cfg) = build_xray_config(&ctx.settings.prefs, srv, preset, 10888) {
-            redact_json_value(&mut cfg, &secrets, false);
+            redact_json_value(&mut cfg, &secrets, &path_replacements, false);
             parts.push(ArchivePart {
                 name: "xray-config-redacted.json".to_string(),
                 description:
@@ -532,7 +602,7 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     // 4. noctis.log
     let mut log_buf = String::new();
     for entry in ctx.logs {
-        let clean_msg = redact_text(&entry.message, &secrets);
+        let clean_msg = redact_text_with_paths(&entry.message, &secrets, &path_replacements);
         log_buf.push_str(&format!("{} [{}] {}\n", entry.ts, entry.level, clean_msg));
     }
     if log_buf.is_empty() {
@@ -548,13 +618,42 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     parts
 }
 
-pub fn default_export_dir(data_dir: &Path) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let desktop = PathBuf::from(profile).join("Desktop");
-        if desktop.is_dir() {
-            return desktop;
+#[cfg(windows)]
+fn known_desktop_dir() -> Option<PathBuf> {
+    use std::{ffi::c_void, ptr::null_mut};
+    use windows_sys::{
+        core::PWSTR,
+        Win32::{
+            System::Com::CoTaskMemFree,
+            UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath},
+        },
+    };
+    let mut ptr: PWSTR = null_mut();
+    // SAFETY: SHGetKnownFolderPath handles OneDrive-redirected Desktops; memory freed below.
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, 0, null_mut(), &mut ptr) };
+    if hr != 0 || ptr.is_null() {
+        return None;
+    }
+    let s = unsafe {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
         }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    };
+    unsafe { CoTaskMemFree(ptr.cast::<c_void>()) };
+    let p = PathBuf::from(s);
+    p.is_dir().then_some(p)
+}
+
+#[cfg(not(windows))]
+fn known_desktop_dir() -> Option<PathBuf> {
+    None
+}
+
+pub fn default_export_dir(data_dir: &Path) -> PathBuf {
+    if let Some(desktop) = known_desktop_dir() {
+        return desktop;
     }
     data_dir.join("diagnostics")
 }
@@ -586,7 +685,7 @@ pub fn preview_diagnostics(ctx: &DiagnosticsContext<'_>) -> DiagnosticsPreview {
         files,
         total_size_bytes,
         debug_enabled: ctx.settings.prefs.debug_mode,
-        warning: "Секреты (UUID, пароли, pbk, sid, SNI, адреса серверов, URL подписок, локальные IP и MAC) маскируются автоматически. Внимание: при включённом режиме Debug файл noctis.log может содержать посещённые домены — проверьте архив перед отправкой.".to_string(),
+        warning: "Секреты (UUID, пароли, pbk, sid, SNI, адреса серверов, URL подписок, локальные IP, MAC и путь профиля Windows) маскируются автоматически. Внимание: при включённом режиме Debug файл noctis.log может содержать посещённые домены и разрешённые IP серверов, а в именах профилей подписок иногда встречаются логин или остаток трафика — проверьте архив перед отправкой.".to_string(),
         suggested_path,
     }
 }
@@ -790,12 +889,26 @@ mod tests {
             ..Default::default()
         });
 
-        let logs = vec![LogEntry {
-            id: 1,
-            ts: 1700000000,
-            level: "DEBUG".to_string(),
-            message: "dial secret-node.example.net sni=hidden-sni.example.org from 192.168.1.45 fe80::1a2b:3c4d:5e6f:7788 mac aa:bb:cc:dd:ee:ff uuid 11111111-2222-3333-4444-555555555555".to_string(),
-        }];
+        let fake_data_dir = PathBuf::from(r"C:\Users\SecretWinUser\AppData\Roaming\Noctis");
+        let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+        let logs = vec![
+            LogEntry {
+                id: 1,
+                ts: 1700000000,
+                level: "DEBUG".to_string(),
+                message: "dial secret-node.example.net sni=hidden-sni.example.org from 192.168.1.45 fe80::1a2b:3c4d:5e6f:7788 mac aa:bb:cc:dd:ee:ff uuid 11111111-2222-3333-4444-555555555555".to_string(),
+            },
+            LogEntry {
+                id: 2,
+                ts: 1700000001,
+                level: "INFO".to_string(),
+                message: format!(
+                    "Noctis · хранилище {} · архив {}\\Desktop\\noctis-diagnostics-1.zip",
+                    fake_data_dir.display(),
+                    user_profile
+                ),
+            },
+        ];
 
         let tmp = std::env::temp_dir().join(format!(
             "noctis-diag-test-{}.zip",
@@ -811,7 +924,7 @@ mod tests {
             logs: &logs,
             is_portable: true,
             is_elevated: false,
-            data_dir: &std::env::temp_dir(),
+            data_dir: &fake_data_dir,
         };
 
         let res = export_diagnostics_zip(&ctx, Some(&tmp)).unwrap();
@@ -837,15 +950,30 @@ mod tests {
             "192.168.1.45",
             "fe80::1a2b:3c4d:5e6f:7788",
             "aa:bb:cc:dd:ee:ff",
+            "SecretWinUser",
         ] {
             assert!(
                 !text.contains(forbidden),
                 "leaked sensitive token `{forbidden}` in diagnostics archive"
             );
         }
+        if !user_profile.is_empty() {
+            assert!(
+                !text.contains(&user_profile),
+                "leaked USERPROFILE path in diagnostics archive"
+            );
+        }
+        assert!(text.contains("%NOCTIS_DATA%"));
         assert!(text.contains("system-info.json"));
         assert!(text.contains("settings-redacted.json"));
         assert!(text.contains("xray-config-redacted.json"));
         assert!(text.contains("noctis.log"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolves_known_desktop_folder_via_shell_api() {
+        let dir = known_desktop_dir().expect("Windows Shell must resolve FOLDERID_Desktop");
+        assert!(dir.is_dir());
     }
 }
