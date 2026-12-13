@@ -944,6 +944,8 @@ export default function App() {
 
   const ThemeIcon =
     prefs.theme === 'dark' ? Moon : prefs.theme === 'light' ? Sun : Monitor
+  const isBeta = appInfo.version.startsWith('0.')
+  const displayVersion = isBeta ? `v${appInfo.version} Beta` : `v${appInfo.version}`
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
@@ -953,8 +955,15 @@ export default function App() {
           <div className="flex items-center gap-2.5 min-w-0">
             <NoctisLogo className="size-8" />
             <div className="min-w-0">
-              <div className="truncate text-sm font-semibold leading-tight tracking-tight">
-                Noctis
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-sm font-semibold leading-tight tracking-tight">
+                  Noctis
+                </span>
+                {isBeta ? (
+                  <span className="rounded border border-turq-border bg-turq-soft px-1 py-px font-mono-num text-[10px] font-semibold uppercase tracking-wider text-turq-text">
+                    Beta
+                  </span>
+                ) : null}
               </div>
               <div className="truncate font-mono-num text-xs text-muted-foreground">
                 Xray {appInfo.xrayVersion}
@@ -1043,7 +1052,7 @@ export default function App() {
                   : 'Отключено'}
             </span>
             <Badge variant="muted" className="hidden sm:inline-flex">
-              v{appInfo.version}
+              {displayVersion}
               {appInfo.isPortable ? ' · Portable' : ''}
             </Badge>
             {appInfo.isElevated ? (
@@ -2175,7 +2184,7 @@ export default function App() {
                 />
                 <SettingRow
                   title="Автоматически проверять обновления"
-                  desc={`Текущая версия: v${appInfo.version}`}
+                  desc={`Текущая версия: ${displayVersion}`}
                   checked={prefs.autoCheckUpdates}
                   onChange={(v) => updatePrefs((prev) => ({ ...prev, autoCheckUpdates: v }))}
                 />
