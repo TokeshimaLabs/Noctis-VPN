@@ -109,7 +109,7 @@ mod win {
         hash::{BuildHasher, Hasher},
         io::Write,
         mem::size_of,
-        os::windows::{fs::OpenOptionsExt, process::CommandExt},
+        os::windows::process::CommandExt,
         process::Command,
         ptr::null_mut,
     };
@@ -118,13 +118,9 @@ mod win {
         Win32::{
             Foundation::{CloseHandle, LocalFree, HANDLE},
             Security::{
-                Authorization::{
-                    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                    SDDL_REVISION_1,
-                },
-                GetTokenInformation, TokenUser, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+                Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY,
+                TOKEN_USER,
             },
-            Storage::FileSystem::{CreateDirectoryW, FILE_SHARE_READ},
             System::{
                 Com::CoTaskMemFree,
                 Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE},
@@ -142,8 +138,6 @@ mod win {
 
     const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // Protected DACL: blocks inheritance from %TEMP%, grants full control only to SYSTEM and Administrators.
-    const ADMIN_ONLY_SDDL: &str = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)";
 
     unsafe fn pwstr_to_string(ptr: PWSTR) -> String {
         let mut len = 0usize;
@@ -234,48 +228,6 @@ mod win {
         format!("{a:016x}{b:016x}")
     }
 
-    fn create_admin_only_temp_dir() -> Result<PathBuf, String> {
-        let sddl_w = to_wide(ADMIN_ONLY_SDDL);
-        let mut sd: *mut c_void = null_mut();
-        // SAFETY: SDDL literal is NUL-terminated; resulting descriptor is freed with LocalFree.
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_w.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                null_mut(),
-            )
-        };
-        if ok == 0 || sd.is_null() {
-            return Err(
-                "Не удалось создать защищённый ACL для временной папки задачи.".to_string(),
-            );
-        }
-
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
-
-        let dir = std::env::temp_dir().join(format!(
-            "noctis-task-{}-{}",
-            std::process::id(),
-            random_hex_128()
-        ));
-        let dir_w = to_wide(&dir.to_string_lossy());
-        // CreateDirectoryW fails if the directory already exists, blocking pre-creation attacks.
-        let created = unsafe { CreateDirectoryW(dir_w.as_ptr(), &sa) };
-        unsafe { LocalFree(sd) };
-
-        if created == 0 {
-            return Err(
-                "Не удалось создать защищённую временную папку для XML задачи.".to_string(),
-            );
-        }
-        Ok(dir)
-    }
-
     fn schtasks_path() -> PathBuf {
         let sys_root = std::env::var_os("SystemRoot")
             .map(PathBuf::from)
@@ -298,6 +250,16 @@ mod win {
     }
 
     fn create_scheduled_task_from_xml(exe: &Path) -> Result<(), String> {
+        if !is_exe_in_protected_install_dir(exe) {
+            return Err(
+                "Создание задачи Планировщика разрешено только из защищённой папки Program Files."
+                    .to_string(),
+            );
+        }
+        let install_dir = exe
+            .parent()
+            .ok_or_else(|| "Не удалось определить папку установки Noctis.exe.".to_string())?;
+
         let user_sid = current_user_sid();
         let xml = build_scheduled_task_xml(exe, user_sid.as_deref());
         // Encode as UTF-16LE with BOM to match `encoding="UTF-16"` expected by schtasks /XML.
@@ -307,16 +269,19 @@ mod win {
             utf16_bytes.extend_from_slice(&u.to_le_bytes());
         }
 
-        let tmp_dir = create_admin_only_temp_dir()?;
-        let tmp_xml = tmp_dir.join("task.xml");
+        // Write next to Noctis.exe inside Program Files (non-user-writable, non-renamable):
+        // closes all TOCTOU windows without %TEMP% ACL tricks or file-handle sharing conflicts.
+        let tmp_xml = install_dir.join(format!(
+            "noctis-task-{}-{}.xml",
+            std::process::id(),
+            random_hex_128()
+        ));
 
         let run_result = (|| -> Result<(), String> {
             {
-                // Exclusive create_new inside our Admin+SYSTEM-only directory.
                 let mut f = OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .share_mode(0)
                     .open(&tmp_xml)
                     .map_err(|e| format!("Не удалось создать временный XML задачи: {e}"))?;
                 f.write_all(&utf16_bytes)
@@ -324,15 +289,6 @@ mod win {
                 f.sync_all()
                     .map_err(|e| format!("Не удалось сбросить XML задачи на диск: {e}"))?;
             }
-
-            // Hold a read-only handle with FILE_SHARE_READ while schtasks.exe reads the file:
-            // blocks any write/rename/delete on both task.xml and its parent directory without
-            // causing ERROR_SHARING_VIOLATION for schtasks.exe's read-only open.
-            let _read_lock = OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(&tmp_xml)
-                .map_err(|e| format!("Не удалось заблокировать XML задачи на чтение: {e}"))?;
 
             let out = Command::new(schtasks_path())
                 .args(["/Create", "/TN", SCHEDULED_TASK_NAME, "/XML"])
@@ -351,7 +307,6 @@ mod win {
         })();
 
         let _ = fs::remove_file(&tmp_xml);
-        let _ = fs::remove_dir(&tmp_dir);
         run_result
     }
 
