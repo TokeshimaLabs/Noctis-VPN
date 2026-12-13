@@ -1142,7 +1142,7 @@ export default function App() {
       <main className="flex min-w-0 flex-1 flex-col">
         {/* Top bar — exact h-14 height aligned with sidebar header */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-5">
-          <div className="flex items-center gap-2 min-w-0">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <span
               className={cn(
                 'size-2.5 shrink-0 rounded-full transition-colors',
@@ -1153,7 +1153,7 @@ export default function App() {
                     : 'bg-muted-foreground',
               )}
             />
-            <span className="truncate text-sm font-medium" aria-live="polite">
+            <span className="min-w-0 truncate text-sm font-medium" aria-live="polite">
               {connection.connected
                 ? `Подключено · ${connection.serverName ?? ''}`
                 : connection.killSwitchActive
@@ -1177,7 +1177,7 @@ export default function App() {
           </div>
 
           <div
-            className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs"
+            className="inline-flex shrink-0 rounded-lg border border-border bg-card p-0.5 text-xs"
             role="group"
             aria-label="Режим перехвата трафика"
           >
@@ -1195,7 +1195,7 @@ export default function App() {
                   type="button"
                   onClick={() => setProxyMode(mode)}
                   className={cn(
-                    'h-7 rounded-md px-2.5 font-medium transition-colors cursor-pointer',
+                    'h-7 whitespace-nowrap rounded-md px-2.5 font-medium transition-colors cursor-pointer',
                     active
                       ? 'bg-primary text-primary-foreground'
                       : 'text-muted-foreground hover:text-foreground',
@@ -1992,24 +1992,26 @@ export default function App() {
               </p>
             </div>
 
-            <div className="grid grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               {/* Core & Ports */}
-              <div className="flex flex-col gap-4 rounded-xl border border-border bg-card p-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-medium">Ядро и локальные порты</span>
+              <div className="flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="min-w-0 truncate text-sm font-medium">
+                    Ядро и локальные порты
+                  </span>
                   <Badge variant="default">Xray-core {appInfo.xrayVersion}</Badge>
                 </div>
 
                 <div className="flex flex-col gap-1.5">
                   <span className="text-xs text-muted-foreground">Источник geo-баз</span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
                     <Select
                       value={prefs.geoSource}
                       onValueChange={(v) =>
                         updatePrefs((prev) => ({ ...prev, geoSource: v as GeoSource }))
                       }
                     >
-                      <SelectTrigger>
+                      <SelectTrigger className="min-w-0 flex-1">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
@@ -2024,11 +2026,12 @@ export default function App() {
                     <Button
                       variant="outline"
                       size="sm"
+                      className="shrink-0 whitespace-nowrap"
                       disabled={updatingGeo}
                       onClick={() => void handleUpdateGeo()}
                     >
                       <RefreshCw className={cn(updatingGeo && 'animate-spin')} />
-                      {updatingGeo ? 'Загрузка...' : 'Обновить'}
+                      {updatingGeo ? 'Загрузка…' : 'Обновить'}
                     </Button>
                   </div>
                 </div>
@@ -2176,18 +2179,21 @@ export default function App() {
               </div>
 
               {/* TUN, System & Updates */}
-              <div className="flex flex-col gap-4 rounded-xl border border-border bg-card p-4">
+              <div className="flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-medium">TUN, система и обновления</span>
+                  <span className="min-w-0 truncate text-sm font-medium">
+                    TUN, система и обновления
+                  </span>
                   {appInfo.isElevated ? (
                     <Badge variant="default">
-                      <ShieldCheck className="mr-1 size-3" />
+                      <ShieldCheck className="mr-1 size-3 shrink-0" />
                       Права админа активны
                     </Badge>
                   ) : (
                     <Button
                       variant="outline"
                       size="sm"
+                      className="shrink-0 whitespace-nowrap"
                       onClick={() => {
                         setUacActivateTun(false)
                         setUacOpen(true)
@@ -2198,9 +2204,12 @@ export default function App() {
                   )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="flex flex-col gap-1.5">
-                    <label htmlFor="tun-name" className="text-xs text-muted-foreground">
+                <div className="grid grid-cols-2 items-end gap-3">
+                  <div className="flex min-w-0 flex-col gap-1.5">
+                    <label
+                      htmlFor="tun-name"
+                      className="truncate whitespace-nowrap text-xs text-muted-foreground"
+                    >
                       Интерфейс Wintun
                     </label>
                     <Input
@@ -2226,9 +2235,12 @@ export default function App() {
                       <span className="text-xs text-destructive">{fieldErrors.tunName}</span>
                     ) : null}
                   </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label htmlFor="tun-mtu" className="text-xs text-muted-foreground">
-                      MTU (дефолт Xray: 1500)
+                  <div className="flex min-w-0 flex-col gap-1.5">
+                    <label
+                      htmlFor="tun-mtu"
+                      className="truncate whitespace-nowrap text-xs text-muted-foreground"
+                    >
+                      MTU (дефолт: 1500)
                     </label>
                     <Input
                       id="tun-mtu"
@@ -2399,7 +2411,7 @@ export default function App() {
                       <span className="shrink-0 text-muted-foreground">
                         {formatLogTime(entry.ts)}
                       </span>
-                      <span className={cn('w-12 shrink-0 font-semibold', lvlColor)}>
+                      <span className={cn('w-16 shrink-0 whitespace-nowrap font-semibold', lvlColor)}>
                         [{entry.level}]
                       </span>
                       <span className="text-foreground">{entry.message}</span>

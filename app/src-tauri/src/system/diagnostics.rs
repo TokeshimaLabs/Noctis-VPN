@@ -74,6 +74,9 @@ const SENSITIVE_JSON_KEYS: &[&str] = &[
     "url",
     "address",
     "host",
+    "authority",
+    "serviceName",
+    "path",
     "spiderX",
     "token",
 ];

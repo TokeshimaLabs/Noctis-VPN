@@ -13,8 +13,8 @@ use crate::{store::RoutingPreset, XRAY_PINNED_VERSION};
 
 const BUNDLED_VERSION_MARKER: &str = ".bundled-version";
 const GEO_META_FILE: &str = ".geo-meta.json";
-const MAX_GEO_FILE_BYTES: usize = 45 * 1024 * 1024;
-const GEO_DOWNLOAD_TIMEOUT_SECS: u64 = 45;
+const MAX_GEO_FILE_BYTES: usize = 150 * 1024 * 1024;
+const GEO_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -276,7 +276,7 @@ fn download_verified_dat(
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Ошибка чтения {label}: {e}"))?;
     if bytes.len() > MAX_GEO_FILE_BYTES {
-        return Err(format!("Размер {label} превышает лимит 45 МБ."));
+        return Err(format!("Размер {label} превышает лимит 150 МБ."));
     }
 
     let digest = Sha256::digest(&bytes);

@@ -2,6 +2,15 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.3.2] - 2026-12-14
+
+### Fixed
+- **Extended geo-database update (`runetfreedom`):** raised per-file download limit from 45 MB to 150 MB and timeout to 120 s so ~89 MB `geosite.dat` downloads cleanly with SHA-256 verification.
+- **Accurate `Real Delay` measurement:** replaced cold single-shot HTTPS `burstObservatory` check (which included 7–8 RTTs of DNS + outer/inner TLS handshakes) with a warmed HTTP/1.1 keep-alive `HEAD /generate_204` RTT probe through an isolated authenticated SOCKS5 Xray instance.
+- **Responsive layout at narrow window widths (`800×600`):** enforced single-line `whitespace-nowrap` on all badges (`v0.3.2 Beta`, `Права админа активны`), `System Proxy / TUN / Manual` mode switcher, log level badges (`[ERROR]`, `[DEBUG]`), and responsive stacking (`grid-cols-1 lg:grid-cols-2`) + aligned Wintun/MTU inputs and non-overflowing geo «Обновить» button on Settings.
+- **Diagnostics & log classification:** honored Xray's explicit `[Info]`/`[Warning]`/`[Error]`/`[Debug]` tags before substring fallback (removing false `[ERROR]` highlights on empty IPv6 AAAA DNS replies), and added gRPC/WS/XHTTP `authority`/`serviceName`/`path` redaction to diagnostics export.
+- **NSIS installer icons & GitHub Releases:** embedded Noctis `icon.ico` as `installerIcon` / `uninstallerIcon`, and set `prerelease: false` in `release.yml` so `/releases/latest` works for `v0.x` Beta releases.
+
 ## [0.3.1] - 2026-12-13
 
 ### Added

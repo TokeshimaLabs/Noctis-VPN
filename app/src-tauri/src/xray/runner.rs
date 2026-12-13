@@ -544,8 +544,10 @@ impl XrayManager {
     }
 }
 
-/// Runs Real Delay measurement across all servers using an isolated temporary `xray.exe`
-/// instance (`burstObservatory` + `/debug/vars`) so the active user connection is never disrupted.
+/// Measures true `Real Delay` (ms) for all servers in an isolated temporary `xray.exe` process
+/// without disturbing the user's active connection. Uses a warmed HTTP/1.1 keep-alive `HEAD /generate_204`
+/// over the encrypted tunnel so the reported delay reflects real single-RTT latency rather than
+/// cold-start DNS + outer/inner TLS handshakes.
 pub fn probe_real_delays(
     data_dir: &Path,
     resource_dir: Option<&Path>,
@@ -557,8 +559,8 @@ pub fn probe_real_delays(
 
     let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
     let xray_bin = resolve_xray_binary()?;
-    let metrics_port = pick_free_local_port()?;
-    let (cfg, tag_map) = build_delay_probe_config(servers, metrics_port);
+    let socks_port = pick_free_local_port()?;
+    let (cfg, tag_map) = build_delay_probe_config(servers, socks_port);
     if tag_map.is_empty() {
         return Ok(HashMap::new());
     }
@@ -566,41 +568,41 @@ pub fn probe_real_delays(
     let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
     let (mut child, job) = spawn_xray_with_stdin(&xray_bin, &geo_dir, &cfg_json)?;
 
-    let mut results: HashMap<String, i32> = HashMap::new();
-    let deadline = Instant::now() + Duration::from_millis(7500);
-
-    while Instant::now() < deadline {
+    // Wait for temporary Xray SOCKS5 inbound to accept local connections (up to 2.5s).
+    let listen_addr: SocketAddr = ([127, 0, 0, 1], socks_port).into();
+    let ready_deadline = Instant::now() + Duration::from_millis(2500);
+    let mut ready = false;
+    while Instant::now() < ready_deadline {
         if let Ok(Some(_)) = child.try_wait() {
             break;
         }
-        if let Ok(vars) = fetch_debug_vars(metrics_port) {
-            if let Some(obs) = vars.get("observatory").and_then(Value::as_object) {
-                for (tag, server_id) in &tag_map {
-                    if let Some(entry) = obs.get(tag) {
-                        let alive = entry.get("alive").and_then(Value::as_bool).unwrap_or(false);
-                        let delay = entry.get("delay").and_then(Value::as_i64).unwrap_or(0);
-                        let all = entry
-                            .pointer("/health_ping/all")
-                            .or_else(|| entry.pointer("/healthPing/all"))
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        if alive && delay > 0 {
-                            results
-                                .insert(server_id.clone(), delay.min(i64::from(i32::MAX)) as i32);
-                        } else if !alive && (all > 0 || entry.get("alive").is_some()) {
-                            results.insert(server_id.clone(), -1);
-                        }
-                    }
-                }
-            }
-            if results.len() == tag_map.len() {
-                break;
-            }
+        if TcpStream::connect_timeout(&listen_addr, Duration::from_millis(120)).is_ok() {
+            ready = true;
+            break;
         }
-        thread::sleep(Duration::from_millis(250));
+        thread::sleep(Duration::from_millis(40));
     }
 
-    // Mark servers that did not respond before timeout as failed (-1).
+    let mut results: HashMap<String, i32> = HashMap::new();
+    if ready {
+        for chunk in tag_map.chunks(16) {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (tag, server_id) in chunk {
+                let tag = tag.clone();
+                let server_id = server_id.clone();
+                handles.push(thread::spawn(move || {
+                    let ms = measure_socks5_http_rtt(listen_addr, &tag).unwrap_or(-1);
+                    (server_id, ms)
+                }));
+            }
+            for h in handles {
+                if let Ok((id, ms)) = h.join() {
+                    results.insert(id, ms);
+                }
+            }
+        }
+    }
+
     for (_, server_id) in &tag_map {
         results.entry(server_id.clone()).or_insert(-1);
     }
@@ -609,6 +611,122 @@ pub fn probe_real_delays(
     let _ = child.wait();
     drop(job);
     Ok(results)
+}
+
+fn read_http_head_status(stream: &mut TcpStream) -> Option<u16> {
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 256];
+    while buf.len() < 4096 {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let header = std::str::from_utf8(&buf).ok()?;
+    let status_line = header.lines().next()?;
+    let code_str = status_line.split_whitespace().nth(1)?;
+    code_str.parse::<u16>().ok()
+}
+
+fn measure_socks5_http_rtt(proxy_addr: SocketAddr, user: &str) -> Option<i32> {
+    const TARGET_HOST: &str = "cp.cloudflare.com";
+    const TARGET_PORT: u16 = 80;
+
+    let mut stream = TcpStream::connect_timeout(&proxy_addr, Duration::from_secs(2)).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    // 1. SOCKS5 greeting (method 0x02 = username/password).
+    stream.write_all(&[0x05, 0x01, 0x02]).ok()?;
+    let mut greet = [0u8; 2];
+    stream.read_exact(&mut greet).ok()?;
+    if greet != [0x05, 0x02] {
+        return None;
+    }
+
+    // 2. RFC 1929 username/password subnegotiation.
+    let ubytes = user.as_bytes();
+    let mut auth = Vec::with_capacity(4 + ubytes.len());
+    auth.push(0x01);
+    auth.push(ubytes.len() as u8);
+    auth.extend_from_slice(ubytes);
+    auth.push(1);
+    auth.push(b'n');
+    stream.write_all(&auth).ok()?;
+    let mut auth_resp = [0u8; 2];
+    stream.read_exact(&mut auth_resp).ok()?;
+    if auth_resp[1] != 0x00 {
+        return None;
+    }
+
+    // 3. SOCKS5 CONNECT to cp.cloudflare.com:80 (plain HTTP inside encrypted VPN tunnel).
+    let hbytes = TARGET_HOST.as_bytes();
+    let mut req = Vec::with_capacity(7 + hbytes.len());
+    req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, hbytes.len() as u8]);
+    req.extend_from_slice(hbytes);
+    req.extend_from_slice(&TARGET_PORT.to_be_bytes());
+    stream.write_all(&req).ok()?;
+
+    let mut rep = [0u8; 4];
+    stream.read_exact(&mut rep).ok()?;
+    if rep[0] != 0x05 || rep[1] != 0x00 {
+        return None;
+    }
+    match rep[3] {
+        0x01 => {
+            let mut skip = [0u8; 6];
+            stream.read_exact(&mut skip).ok()?;
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream.read_exact(&mut len).ok()?;
+            let mut skip = vec![0u8; usize::from(len[0]) + 2];
+            stream.read_exact(&mut skip).ok()?;
+        }
+        0x04 => {
+            let mut skip = [0u8; 18];
+            stream.read_exact(&mut skip).ok()?;
+        }
+        _ => return None,
+    }
+
+    // 4. First HEAD warms up the outer VPN tunnel and remote target socket.
+    let warmup_start = Instant::now();
+    stream
+        .write_all(
+            b"HEAD /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .ok()?;
+    let status1 = read_http_head_status(&mut stream)?;
+    if !(200..400).contains(&status1) {
+        return None;
+    }
+    let warmup_ms = warmup_start
+        .elapsed()
+        .as_millis()
+        .clamp(1, i32::MAX as u128) as i32;
+
+    // 5. Second HEAD on the same keep-alive stream measures true single-RTT delay through the tunnel.
+    let rtt_start = Instant::now();
+    if stream
+        .write_all(
+            b"HEAD /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n",
+        )
+        .is_ok()
+    {
+        if let Some(status2) = read_http_head_status(&mut stream) {
+            if (200..400).contains(&status2) {
+                return Some(rtt_start.elapsed().as_millis().clamp(1, i32::MAX as u128) as i32);
+            }
+        }
+    }
+
+    Some(warmup_ms)
 }
 
 pub fn resolve_xray_binary() -> Result<PathBuf, String> {
@@ -727,12 +845,19 @@ fn parse_outbound_traffic(vars: &Value) -> (u64, u64) {
 
 fn classify_xray_log_level(line: &str) -> &'static str {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("[error]") || lower.contains("failed to ") || lower.contains("panic:") {
+    // Honor Xray's explicit bracket level tags first (so `[Info] ... failed to lookup AAAA` isn't marked ERROR).
+    if lower.contains("[error]") {
         "ERROR"
-    } else if lower.contains("[warning]") || lower.contains("warn") {
+    } else if lower.contains("[warning]") {
         "WARN"
     } else if lower.contains("[debug]") {
         "DEBUG"
+    } else if lower.contains("[info]") {
+        "INFO"
+    } else if lower.contains("failed to ") || lower.contains("panic:") {
+        "ERROR"
+    } else if lower.contains("warn") {
+        "WARN"
     } else {
         "INFO"
     }
@@ -820,5 +945,27 @@ mod tests {
         assert!(!s.contains("ab12"));
         assert!(!s.contains("topsecret"));
         assert_eq!(s, "pbk=***&sid=*** pbk=*** password=***");
+    }
+
+    #[test]
+    fn classifies_xray_log_levels_by_explicit_bracket_tags_first() {
+        assert_eq!(
+            classify_xray_log_level(
+                "2026/12/14 00:31:13 [Info] app/dns: failed to lookup ip for domain api.vk.ru > empty response"
+            ),
+            "INFO"
+        );
+        assert_eq!(
+            classify_xray_log_level("2026/12/14 00:31:13 [Warning] something"),
+            "WARN"
+        );
+        assert_eq!(
+            classify_xray_log_level("2026/12/14 00:31:13 [Error] dial failed"),
+            "ERROR"
+        );
+        assert_eq!(
+            classify_xray_log_level("2026/12/14 00:31:13 [Debug] detail"),
+            "DEBUG"
+        );
     }
 }

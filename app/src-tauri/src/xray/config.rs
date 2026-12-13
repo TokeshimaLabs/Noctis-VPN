@@ -409,13 +409,15 @@ fn build_dns_routing_rule(dns_addr: &str, outbound_tag: &str) -> Option<Value> {
     }
 }
 
-/// Builds an isolated temporary Xray config using `burstObservatory` + `/debug/vars`
-/// to measure Real Delay across all servers without disturbing the primary Xray instance.
+/// Builds an isolated temporary Xray config with a single authenticated local SOCKS5 inbound
+/// (`user: "p-{idx}"` -> outbound `p-{idx}`) for warmed HTTP/1.1 keep-alive Real Delay probing.
 pub fn build_delay_probe_config(
     servers: &[ServerProfile],
-    metrics_port: u16,
+    socks_port: u16,
 ) -> (Value, Vec<(String, String)>) {
     let mut outbounds: Vec<Value> = Vec::with_capacity(servers.len() + 1);
+    let mut accounts: Vec<Value> = Vec::with_capacity(servers.len());
+    let mut rules: Vec<Value> = Vec::with_capacity(servers.len());
     let mut tag_map: Vec<(String, String)> = Vec::with_capacity(servers.len());
 
     for (idx, srv) in servers.iter().enumerate() {
@@ -424,6 +426,12 @@ pub fn build_delay_probe_config(
             obj.insert("tag".to_string(), Value::String(tag.clone()));
             strip_external_outbound_refs(&mut obj);
             outbounds.push(Value::Object(obj));
+            accounts.push(json!({ "user": tag, "pass": "n" }));
+            rules.push(json!({
+                "inboundTag": ["probe-in"],
+                "user": [tag],
+                "outboundTag": tag
+            }));
             tag_map.push((tag, srv.id.clone()));
         }
     }
@@ -434,19 +442,22 @@ pub fn build_delay_probe_config(
 
     let config = json!({
         "log": { "loglevel": "warning" },
-        "stats": {},
-        "metrics": {
-            "tag": "metrics-out",
-            "listen": format!("127.0.0.1:{metrics_port}")
-        },
-        "burstObservatory": {
-            "subjectSelector": ["p-"],
-            "pingConfig": {
-                "destination": "https://connectivitycheck.gstatic.com/generate_204",
-                "interval": "10s",
-                "sampling": 1,
-                "timeout": "5s"
+        "inbounds": [
+            {
+                "tag": "probe-in",
+                "listen": "127.0.0.1",
+                "port": socks_port,
+                "protocol": "socks",
+                "settings": {
+                    "auth": "password",
+                    "accounts": accounts,
+                    "udp": false
+                }
             }
+        ],
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": rules
         },
         "outbounds": outbounds
     });
