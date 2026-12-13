@@ -1,10 +1,15 @@
 use serde::Serialize;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
-    routing::{ensure_geo_files, load_geo_index, validate_preset_geo_tags, GeoTagIssue},
-    store::{Preferences, ServerView, Subscription, SubscriptionView},
+    routing::{ensure_geo_files, load_geo_index, validate_preset_geo_tags, GeoIndex, GeoTagIssue},
+    store::{Preferences, ServerProfile, ServerView, Subscription, SubscriptionView},
     xray::{
         parser::{fetch_subscription, next_id, parse_import_text},
         runner::{probe_real_delays, ConnectionStatus, LogEntry, TrafficStats},
@@ -65,8 +70,8 @@ pub struct SubscriptionMutationResponse {
     pub connection: Option<ConnectionStatus>,
 }
 
-fn ensure_writable(state: &AppState) -> Result<(), String> {
-    if state.read_only {
+fn ensure_writable(read_only: bool) -> Result<(), String> {
+    if read_only {
         return Err(
             "Сохранение отключено: исходный settings.json открыт в режиме только для чтения."
                 .to_string(),
@@ -93,6 +98,50 @@ fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Returns a cached [`GeoIndex`], copying/reloading `.dat` files only on first access
+/// or when bundled geo databases were updated.
+fn get_or_load_geo_index(
+    geo_cache: &Arc<Mutex<Option<GeoIndex>>>,
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+) -> Result<GeoIndex, String> {
+    let (geo_dir, updated) = ensure_geo_files(data_dir, resource_dir)?;
+    {
+        let guard = geo_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !updated {
+            if let Some(cached) = guard.as_ref() {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let idx = load_geo_index(&geo_dir);
+    *geo_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(idx.clone());
+    Ok(idx)
+}
+
+/// Preserves existing server IDs for matching `(name, address, port)` entries during
+/// subscription refresh so active connections and selection stay linked to the same ID.
+fn preserve_subscription_server_ids(
+    old_sub_servers: &[ServerProfile],
+    new_servers: &mut [ServerProfile],
+) {
+    let mut old_ids: HashMap<(String, String, u16), Vec<String>> = HashMap::new();
+    for srv in old_sub_servers {
+        old_ids
+            .entry((srv.name.clone(), srv.address.clone(), srv.port))
+            .or_default()
+            .push(srv.id.clone());
+    }
+    for srv in new_servers {
+        let key = (srv.name.clone(), srv.address.clone(), srv.port);
+        if let Some(bucket) = old_ids.get_mut(&key) {
+            if let Some(existing_id) = bucket.pop() {
+                srv.id = existing_id;
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -125,203 +174,240 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
 }
 
 #[tauri::command]
-pub fn save_preferences(
+pub async fn save_preferences(
     app: AppHandle,
     state: State<'_, AppState>,
     prefs: Preferences,
 ) -> Result<ConnectionStatus, String> {
-    ensure_writable(&state)?;
+    ensure_writable(state.read_only)?;
     prefs.validate()?;
 
-    let (should_restart, active_server, active_preset) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let changed = core_prefs_changed(&guard.prefs, &prefs);
-        let mut updated = guard.clone();
-        updated.prefs = prefs.clone();
-        state.store.save(&updated)?;
-        *guard = updated;
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
+    let geo_cache = Arc::clone(&state.geo_index);
+    let res_dir = app.path().resource_dir().ok();
 
-        let connected = state.xray.status().connected;
-        if connected && changed {
-            let srv = guard
-                .active_server_id
-                .as_deref()
-                .and_then(|id| guard.servers.iter().find(|s| s.id == id))
-                .or_else(|| guard.servers.first())
-                .cloned();
-            let preset = guard.prefs.active_preset().cloned();
-            (true, srv, preset)
-        } else {
-            (false, None, None)
-        }
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let (should_restart, active_server, active_preset) = {
+            let mut guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            let changed = core_prefs_changed(&guard.prefs, &prefs);
+            let mut updated = guard.clone();
+            updated.prefs = prefs.clone();
+            store.save(&updated)?;
+            *guard = updated;
 
-    if should_restart {
-        if let (Some(srv), Some(preset)) = (active_server, active_preset) {
-            let res_dir = app.path().resource_dir().ok();
-            let geo_dir = ensure_geo_files(state.store.data_dir(), res_dir.as_deref())?;
-            let geo_idx = load_geo_index(&geo_dir);
-            let issues = validate_preset_geo_tags(&preset, &geo_idx);
-            if !issues.is_empty() {
-                let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
-                let _ = state.xray.stop(Some(&app));
-                return Err(format!(
-                    "Подключение остановлено: неизвестные geo-теги в пресете: {}.",
-                    tags.join(", ")
-                ));
+            let connected = xray.status().connected;
+            if connected && changed {
+                let srv = guard
+                    .active_server_id
+                    .as_deref()
+                    .and_then(|id| guard.servers.iter().find(|s| s.id == id))
+                    .or_else(|| guard.servers.first())
+                    .cloned();
+                let preset = guard.prefs.active_preset().cloned();
+                (true, srv, preset)
+            } else {
+                (false, None, None)
             }
-            return state.xray.start(
+        };
+
+        if should_restart {
+            if let (Some(srv), Some(preset)) = (active_server, active_preset) {
+                let geo_idx =
+                    get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
+                let issues = validate_preset_geo_tags(&preset, &geo_idx);
+                if !issues.is_empty() {
+                    let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
+                    let _ = xray.stop(Some(&app));
+                    return Err(format!(
+                        "Подключение остановлено: неизвестные geo-теги в пресете: {}.",
+                        tags.join(", ")
+                    ));
+                }
+                return xray.start(
+                    &app,
+                    store.data_dir(),
+                    res_dir.as_deref(),
+                    &prefs,
+                    &srv,
+                    &preset,
+                );
+            }
+        }
+
+        Ok(xray.status())
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой задачи сохранения: {e}"))?
+}
+
+#[tauri::command]
+pub async fn select_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ConnectionStatus, String> {
+    ensure_writable(state.read_only)?;
+
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
+    let res_dir = app.path().resource_dir().ok();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (reconnect_target, prefs, preset) = {
+            let mut guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            let srv = guard
+                .servers
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .ok_or_else(|| "Выбранный сервер не найден.".to_string())?;
+
+            let mut updated = guard.clone();
+            updated.active_server_id = Some(id.clone());
+            store.save(&updated)?;
+            *guard = updated;
+
+            let status = xray.status();
+            if status.connected && status.server_id.as_deref() != Some(id.as_str()) {
+                (
+                    Some(srv),
+                    Some(guard.prefs.clone()),
+                    guard.prefs.active_preset().cloned(),
+                )
+            } else {
+                (None, None, None)
+            }
+        };
+
+        if let (Some(srv), Some(prefs), Some(preset)) = (reconnect_target, prefs, preset) {
+            return xray.start(
                 &app,
-                state.store.data_dir(),
+                store.data_dir(),
                 res_dir.as_deref(),
                 &prefs,
                 &srv,
                 &preset,
             );
         }
-    }
 
-    Ok(state.xray.status())
+        Ok(xray.status())
+    })
+    .await
+    .map_err(|e| format!("Ошибка переключения сервера: {e}"))?
 }
 
 #[tauri::command]
-pub fn select_server(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<ConnectionStatus, String> {
-    ensure_writable(&state)?;
-
-    let (reconnect_target, prefs, preset) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let srv = guard
-            .servers
-            .iter()
-            .find(|s| s.id == id)
-            .cloned()
-            .ok_or_else(|| "Выбранный сервер не найден.".to_string())?;
-
-        let mut updated = guard.clone();
-        updated.active_server_id = Some(id.clone());
-        state.store.save(&updated)?;
-        *guard = updated;
-
-        let status = state.xray.status();
-        if status.connected && status.server_id.as_deref() != Some(id.as_str()) {
-            (
-                Some(srv),
-                Some(guard.prefs.clone()),
-                guard.prefs.active_preset().cloned(),
-            )
-        } else {
-            (None, None, None)
-        }
-    };
-
-    if let (Some(srv), Some(prefs), Some(preset)) = (reconnect_target, prefs, preset) {
-        let res_dir = app.path().resource_dir().ok();
-        return state.xray.start(
-            &app,
-            state.store.data_dir(),
-            res_dir.as_deref(),
-            &prefs,
-            &srv,
-            &preset,
-        );
-    }
-
-    Ok(state.xray.status())
-}
-
-#[tauri::command]
-pub fn import_configs(
+pub async fn import_configs(
     app: AppHandle,
     state: State<'_, AppState>,
     raw: String,
 ) -> Result<ImportResponse, String> {
-    ensure_writable(&state)?;
-    let parsed = parse_import_text(&raw);
-    if parsed.servers.is_empty() {
-        return Err(parsed.errors.join("\n"));
-    }
+    ensure_writable(state.read_only)?;
 
-    let imported_count = parsed.servers.len();
-    let (servers_view, active_server_id) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let mut updated = guard.clone();
-        updated.servers.extend(parsed.servers);
-        if updated.active_server_id.is_none() {
-            updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed = parse_import_text(&raw);
+        if parsed.servers.is_empty() {
+            return Err(parsed.errors.join("\n"));
         }
-        state.store.save(&updated)?;
-        *guard = updated;
-        (
-            guard.servers.iter().map(ServerView::from).collect(),
-            guard.active_server_id.clone(),
-        )
-    };
 
-    state.xray.push_log(
-        Some(&app),
-        "INFO",
-        format!("Импортировано профилей: {imported_count}."),
-    );
+        let imported_count = parsed.servers.len();
+        let (servers_view, active_server_id) = {
+            let mut guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            let mut updated = guard.clone();
+            updated.servers.extend(parsed.servers);
+            if updated.active_server_id.is_none() {
+                updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
+            }
+            store.save(&updated)?;
+            *guard = updated;
+            (
+                guard.servers.iter().map(ServerView::from).collect(),
+                guard.active_server_id.clone(),
+            )
+        };
 
-    Ok(ImportResponse {
-        servers: servers_view,
-        active_server_id,
-        imported_count,
-        errors: parsed.errors,
+        xray.push_log(
+            Some(&app),
+            "INFO",
+            format!("Импортировано профилей: {imported_count}."),
+        );
+
+        Ok(ImportResponse {
+            servers: servers_view,
+            active_server_id,
+            imported_count,
+            errors: parsed.errors,
+        })
     })
+    .await
+    .map_err(|e| format!("Ошибка импорта: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_server(
+pub async fn delete_server(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<DeleteServerResponse, String> {
-    ensure_writable(&state)?;
+    ensure_writable(state.read_only)?;
 
-    let status = state.xray.status();
-    let next_status = if status.connected && status.server_id.as_deref() == Some(id.as_str()) {
-        state.xray.stop(Some(&app))?
-    } else {
-        status
-    };
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
 
-    let (servers_view, active_server_id) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let mut updated = guard.clone();
-        updated.servers.retain(|s| s.id != id);
-        if updated.active_server_id.as_deref() == Some(id.as_str()) {
-            updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
-        }
-        state.store.save(&updated)?;
-        *guard = updated;
-        (
-            guard.servers.iter().map(ServerView::from).collect(),
-            guard.active_server_id.clone(),
-        )
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let (servers_view, active_server_id, should_stop) = {
+            let mut guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            let mut updated = guard.clone();
+            updated.servers.retain(|s| s.id != id);
+            if updated.active_server_id.as_deref() == Some(id.as_str()) {
+                updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
+            }
+            store.save(&updated)?;
+            *guard = updated;
 
-    Ok(DeleteServerResponse {
-        servers: servers_view,
-        active_server_id,
-        connection: next_status,
+            let status = xray.status();
+            let orphaned = status.connected
+                && status
+                    .server_id
+                    .as_deref()
+                    .is_some_and(|sid| sid == id || !guard.servers.iter().any(|s| s.id == sid));
+            (
+                guard.servers.iter().map(ServerView::from).collect(),
+                guard.active_server_id.clone(),
+                orphaned,
+            )
+        };
+
+        let connection = if should_stop {
+            xray.stop(Some(&app))?
+        } else {
+            xray.status()
+        };
+
+        Ok(DeleteServerResponse {
+            servers: servers_view,
+            active_server_id,
+            connection,
+        })
     })
+    .await
+    .map_err(|e| format!("Ошибка удаления профиля: {e}"))?
 }
 
 #[tauri::command]
@@ -332,7 +418,7 @@ pub async fn add_subscription(
     url: String,
     via_tunnel: bool,
 ) -> Result<SubscriptionMutationResponse, String> {
-    ensure_writable(&state)?;
+    ensure_writable(state.read_only)?;
 
     let socks_port = if via_tunnel {
         if !state.xray.status().connected {
@@ -434,7 +520,7 @@ pub async fn refresh_subscription(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<SubscriptionMutationResponse, String> {
-    ensure_writable(&state)?;
+    ensure_writable(state.read_only)?;
 
     let (sub_url, via_tunnel, socks_port, sub_name) = {
         let guard = state
@@ -484,12 +570,18 @@ pub async fn refresh_subscription(
             .map_err(|_| "settings lock poisoned".to_string())?;
         let mut updated = guard.clone();
 
-        // Keep active server name if possible so re-selection stays smooth after refresh.
+        let old_sub_servers: Vec<ServerProfile> = updated
+            .servers
+            .iter()
+            .filter(|s| s.subscription_id.as_deref() == Some(id.as_str()))
+            .cloned()
+            .collect();
+        preserve_subscription_server_ids(&old_sub_servers, &mut new_servers);
+
         let prev_active_name = updated
             .active_server_id
             .as_deref()
-            .and_then(|aid| updated.servers.iter().find(|s| s.id == aid))
-            .filter(|s| s.subscription_id.as_deref() == Some(id.as_str()))
+            .and_then(|aid| old_sub_servers.iter().find(|s| s.id == aid))
             .map(|s| s.name.clone());
 
         updated
@@ -506,19 +598,21 @@ pub async fn refresh_subscription(
             sub.updated_at = Some(now_unix_secs());
         }
 
-        if let Some(name) = prev_active_name {
-            updated.active_server_id = updated
-                .servers
-                .iter()
-                .find(|s| s.subscription_id.as_deref() == Some(id.as_str()) && s.name == name)
-                .or_else(|| updated.servers.first())
-                .map(|s| s.id.clone());
-        } else if !updated
+        let active_still_exists = updated
             .active_server_id
             .as_ref()
-            .is_some_and(|aid| updated.servers.iter().any(|s| &s.id == aid))
-        {
-            updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
+            .is_some_and(|aid| updated.servers.iter().any(|s| &s.id == aid));
+        if !active_still_exists {
+            if let Some(name) = prev_active_name {
+                updated.active_server_id = updated
+                    .servers
+                    .iter()
+                    .find(|s| s.subscription_id.as_deref() == Some(id.as_str()) && s.name == name)
+                    .or_else(|| updated.servers.first())
+                    .map(|s| s.id.clone());
+            } else {
+                updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
+            }
         }
 
         state.store.save(&updated)?;
@@ -552,151 +646,174 @@ pub async fn refresh_subscription(
 }
 
 #[tauri::command]
-pub fn set_subscription_via_tunnel(
+pub async fn set_subscription_via_tunnel(
     state: State<'_, AppState>,
     id: String,
     via_tunnel: bool,
 ) -> Result<Vec<SubscriptionView>, String> {
-    ensure_writable(&state)?;
-    let mut guard = state
-        .settings
-        .lock()
-        .map_err(|_| "settings lock poisoned".to_string())?;
-    let mut updated = guard.clone();
-    let sub = updated
-        .subscriptions
-        .iter_mut()
-        .find(|s| s.id == id)
-        .ok_or_else(|| "Подписка не найдена.".to_string())?;
-    sub.via_tunnel = via_tunnel;
-    state.store.save(&updated)?;
-    *guard = updated;
-    Ok(guard
-        .subscriptions
-        .iter()
-        .map(SubscriptionView::from)
-        .collect())
+    ensure_writable(state.read_only)?;
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = settings_arc
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let mut updated = guard.clone();
+        let sub = updated
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "Подписка не найдена.".to_string())?;
+        sub.via_tunnel = via_tunnel;
+        store.save(&updated)?;
+        *guard = updated;
+        Ok(guard
+            .subscriptions
+            .iter()
+            .map(SubscriptionView::from)
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("Ошибка обновления подписки: {e}"))?
 }
 
 #[tauri::command]
-pub fn delete_subscription(
+pub async fn delete_subscription(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<SubscriptionMutationResponse, String> {
-    ensure_writable(&state)?;
+    ensure_writable(state.read_only)?;
 
-    let should_stop = {
-        let guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let status = state.xray.status();
-        status.connected
-            && status.server_id.as_deref().is_some_and(|sid| {
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let (subs_view, servers_view, active_server_id, should_stop) = {
+            let mut guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            let status = xray.status();
+            let mut updated = guard.clone();
+            updated.subscriptions.retain(|s| s.id != id);
+            updated
+                .servers
+                .retain(|s| s.subscription_id.as_deref() != Some(id.as_str()));
+            if updated
+                .active_server_id
+                .as_ref()
+                .is_some_and(|aid| !updated.servers.iter().any(|s| &s.id == aid))
+            {
+                updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
+            }
+            store.save(&updated)?;
+            *guard = updated;
+
+            // Stop active session whenever its server_id no longer exists in the remaining server list.
+            let orphaned = status.connected
+                && status
+                    .server_id
+                    .as_deref()
+                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+            (
                 guard
-                    .servers
+                    .subscriptions
                     .iter()
-                    .any(|s| s.id == sid && s.subscription_id.as_deref() == Some(id.as_str()))
-            })
-    };
+                    .map(SubscriptionView::from)
+                    .collect(),
+                guard.servers.iter().map(ServerView::from).collect(),
+                guard.active_server_id.clone(),
+                orphaned,
+            )
+        };
 
-    let connection = if should_stop {
-        Some(state.xray.stop(Some(&app))?)
-    } else {
-        None
-    };
+        let connection = if should_stop {
+            Some(xray.stop(Some(&app))?)
+        } else {
+            None
+        };
 
-    let (subs_view, servers_view, active_server_id) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let mut updated = guard.clone();
-        updated.subscriptions.retain(|s| s.id != id);
-        updated
-            .servers
-            .retain(|s| s.subscription_id.as_deref() != Some(id.as_str()));
-        if updated
-            .active_server_id
-            .as_ref()
-            .is_some_and(|aid| !updated.servers.iter().any(|s| &s.id == aid))
-        {
-            updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
-        }
-        state.store.save(&updated)?;
-        *guard = updated;
-        (
-            guard
-                .subscriptions
-                .iter()
-                .map(SubscriptionView::from)
-                .collect(),
-            guard.servers.iter().map(ServerView::from).collect(),
-            guard.active_server_id.clone(),
-        )
-    };
-
-    Ok(SubscriptionMutationResponse {
-        subscriptions: subs_view,
-        servers: servers_view,
-        active_server_id,
-        imported_count: 0,
-        warning: None,
-        errors: Vec::new(),
-        connection,
+        Ok(SubscriptionMutationResponse {
+            subscriptions: subs_view,
+            servers: servers_view,
+            active_server_id,
+            imported_count: 0,
+            warning: None,
+            errors: Vec::new(),
+            connection,
+        })
     })
+    .await
+    .map_err(|e| format!("Ошибка удаления подписки: {e}"))?
 }
 
 #[tauri::command]
-pub fn connect(app: AppHandle, state: State<'_, AppState>) -> Result<ConnectionStatus, String> {
-    let (prefs, server, preset) = {
-        let guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let srv = guard
-            .active_server_id
-            .as_deref()
-            .and_then(|id| guard.servers.iter().find(|s| s.id == id))
-            .or_else(|| guard.servers.first())
-            .cloned()
-            .ok_or_else(|| {
-                "Сначала добавьте профиль сервера через «Вставить конфиг».".to_string()
-            })?;
-        let preset = guard
-            .prefs
-            .active_preset()
-            .cloned()
-            .ok_or_else(|| "Не найден активный пресет маршрутизации.".to_string())?;
-        (guard.prefs.clone(), srv, preset)
-    };
-
+pub async fn connect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectionStatus, String> {
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
+    let geo_cache = Arc::clone(&state.geo_index);
     let res_dir = app.path().resource_dir().ok();
-    let geo_dir = ensure_geo_files(state.store.data_dir(), res_dir.as_deref())?;
-    let geo_idx = load_geo_index(&geo_dir);
-    let issues = validate_preset_geo_tags(&preset, &geo_idx);
-    if !issues.is_empty() {
-        let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
-        return Err(format!(
-            "Неизвестные geo-теги в активном пресете ({}): исправьте правила или выберите другую geo-базу.",
-            tags.join(", ")
-        ));
-    }
 
-    state.xray.start(
-        &app,
-        state.store.data_dir(),
-        res_dir.as_deref(),
-        &prefs,
-        &server,
-        &preset,
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        let (prefs, server, preset) = {
+            let guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            let srv = guard
+                .active_server_id
+                .as_deref()
+                .and_then(|id| guard.servers.iter().find(|s| s.id == id))
+                .or_else(|| guard.servers.first())
+                .cloned()
+                .ok_or_else(|| {
+                    "Сначала добавьте профиль сервера через «Вставить конфиг».".to_string()
+                })?;
+            let preset = guard
+                .prefs
+                .active_preset()
+                .cloned()
+                .ok_or_else(|| "Не найден активный пресет маршрутизации.".to_string())?;
+            (guard.prefs.clone(), srv, preset)
+        };
+
+        let geo_idx = get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
+        let issues = validate_preset_geo_tags(&preset, &geo_idx);
+        if !issues.is_empty() {
+            let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
+            return Err(format!(
+                "Неизвестные geo-теги в активном пресете ({}): исправьте правила или выберите другую geo-базу.",
+                tags.join(", ")
+            ));
+        }
+
+        xray.start(
+            &app,
+            store.data_dir(),
+            res_dir.as_deref(),
+            &prefs,
+            &server,
+            &preset,
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка запуска подключения: {e}"))?
 }
 
 #[tauri::command]
-pub fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<ConnectionStatus, String> {
-    state.xray.stop(Some(&app))
+pub async fn disconnect(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectionStatus, String> {
+    let xray = Arc::clone(&state.xray);
+    tauri::async_runtime::spawn_blocking(move || xray.stop(Some(&app)))
+        .await
+        .map_err(|e| format!("Ошибка отключения: {e}"))?
 }
 
 #[tauri::command]
@@ -749,32 +866,81 @@ pub async fn test_all_delays(
 }
 
 #[tauri::command]
-pub fn validate_preset_geo(
+pub async fn validate_preset_geo(
     app: AppHandle,
     state: State<'_, AppState>,
     preset_id: String,
 ) -> Result<Vec<GeoTagIssue>, String> {
-    let preset = {
-        let guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        guard
-            .prefs
-            .presets
-            .iter()
-            .find(|p| p.id == preset_id)
-            .cloned()
-            .ok_or_else(|| "Пресет не найден.".to_string())?
-    };
-
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let geo_cache = Arc::clone(&state.geo_index);
     let res_dir = app.path().resource_dir().ok();
-    let geo_dir = ensure_geo_files(state.store.data_dir(), res_dir.as_deref())?;
-    let idx = load_geo_index(&geo_dir);
-    Ok(validate_preset_geo_tags(&preset, &idx))
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let preset = {
+            let guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            guard
+                .prefs
+                .presets
+                .iter()
+                .find(|p| p.id == preset_id)
+                .cloned()
+                .ok_or_else(|| "Пресет не найден.".to_string())?
+        };
+        let idx = get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
+        Ok(validate_preset_geo_tags(&preset, &idx))
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки geo-тегов: {e}"))?
 }
 
 #[tauri::command]
 pub fn clear_logs(state: State<'_, AppState>) {
     state.xray.clear_logs();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_server_ids_across_subscription_refresh() {
+        let old = vec![
+            ServerProfile {
+                id: "old-1".to_string(),
+                name: "DE".to_string(),
+                address: "1.1.1.1".to_string(),
+                port: 443,
+                ..Default::default()
+            },
+            ServerProfile {
+                id: "old-2".to_string(),
+                name: "NL".to_string(),
+                address: "2.2.2.2".to_string(),
+                port: 443,
+                ..Default::default()
+            },
+        ];
+        let mut refreshed = vec![
+            ServerProfile {
+                id: "new-a".to_string(),
+                name: "DE".to_string(),
+                address: "1.1.1.1".to_string(),
+                port: 443,
+                ..Default::default()
+            },
+            ServerProfile {
+                id: "new-b".to_string(),
+                name: "US".to_string(),
+                address: "3.3.3.3".to_string(),
+                port: 443,
+                ..Default::default()
+            },
+        ];
+        preserve_subscription_server_ids(&old, &mut refreshed);
+        assert_eq!(refreshed[0].id, "old-1");
+        assert_eq!(refreshed[1].id, "new-b");
+    }
 }

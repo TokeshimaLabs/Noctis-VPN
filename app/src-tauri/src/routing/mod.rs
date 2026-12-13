@@ -21,9 +21,13 @@ pub struct GeoTagIssue {
     pub tag: String,
 }
 
-/// Ensures `<data_dir>/geo/{geoip.dat,geosite.dat}` exist by copying bundled files
-/// from `resource_dir` on first run or when missing.
-pub fn ensure_geo_files(data_dir: &Path, resource_dir: Option<&Path>) -> Result<PathBuf, String> {
+/// Ensures `<data_dir>/geo/{geoip.dat,geosite.dat}` exist and refreshes them when a newer
+/// bundled copy ships with an app update (without overwriting newer user-updated `.dat` files).
+/// Returns `(geo_dir, any_file_updated)`.
+pub fn ensure_geo_files(
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+) -> Result<(PathBuf, bool), String> {
     let geo_dir = data_dir.join("geo");
     fs::create_dir_all(&geo_dir).map_err(|e| format!("Не удалось создать папку geo: {e}"))?;
 
@@ -38,27 +42,39 @@ pub fn ensure_geo_files(data_dir: &Path, resource_dir: Option<&Path>) -> Result<
             search_dirs.push(dir.to_path_buf());
         }
     }
-    // Dev fallback (`app/src-tauri/resources`)
-    let manifest_res = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
-    search_dirs.push(manifest_res);
+    #[cfg(debug_assertions)]
+    {
+        search_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
+    }
 
+    let mut updated = false;
     for filename in ["geoip.dat", "geosite.dat"] {
         let dst = geo_dir.join(filename);
-        if dst.exists() && fs::metadata(&dst).is_ok_and(|m| m.len() > 0) {
-            continue;
-        }
-        if let Some(src) = search_dirs
+        let Some(src) = search_dirs
             .iter()
             .map(|d| d.join(filename))
             .find(|p| p.exists())
-        {
+        else {
+            continue;
+        };
+
+        let needs_copy = match (fs::metadata(&src), fs::metadata(&dst)) {
+            (Ok(src_m), Ok(dst_m)) => {
+                dst_m.len() == 0
+                    || (src_m.len() != dst_m.len() && src_m.modified().ok() > dst_m.modified().ok())
+            }
+            (Ok(_), Err(_)) => true,
+            _ => false,
+        };
+        if needs_copy {
             fs::copy(&src, &dst).map_err(|e| {
                 format!("Не удалось скопировать {filename} в {}: {e}", dst.display())
             })?;
+            updated = true;
         }
     }
 
-    Ok(geo_dir)
+    Ok((geo_dir, updated))
 }
 
 /// Reads all country/site codes from `<geo_dir>/geosite.dat` and `<geo_dir>/geoip.dat`

@@ -36,6 +36,8 @@ jobs:
           cache-dependency-path: app/package-lock.json
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -56,9 +58,12 @@ jobs:
           npm run lint
           npm run build
 
-      - name: Run Rust tests (including xray -test)
+      - name: Run Rust format, clippy, and tests (including xray -test)
         working-directory: app/src-tauri
-        run: cargo test
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
       - name: Build Windows NSIS installer
         working-directory: app

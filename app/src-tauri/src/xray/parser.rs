@@ -8,6 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use ureq::ResponseExt;
 use url::Url;
 
 use crate::store::ServerProfile;
@@ -650,10 +651,23 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
         Some((l, r)) => (l, Some(decode_percent(r))),
         None => (rest, None),
     };
-    let (body, _query) = match without_frag.split_once('?') {
+    let (body, query) = match without_frag.split_once('?') {
         Some((l, r)) => (l, Some(r)),
         None => (without_frag, None),
     };
+
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("plugin") && !v.trim().is_empty() {
+                    return Err(
+                        "Плагины Shadowsocks (SIP003, параметр plugin=) не поддерживаются ядром Xray-core."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
 
     let (method, password, address, port) =
         if let Some((userinfo, hostport)) = body.rsplit_once('@') {
@@ -952,7 +966,7 @@ pub fn fetch_subscription(
     raw_url: &str,
     socks_proxy_port: Option<u16>,
 ) -> Result<SubscriptionFetchResult, String> {
-    let warning = subscription_url_warning(raw_url)?;
+    let initial_warning = subscription_url_warning(raw_url)?;
 
     let mut cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)));
@@ -969,6 +983,16 @@ pub fn fetch_subscription(
         .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
+
+    // Check final URL after any HTTP redirects so HTTPS -> HTTP or LAN redirects never pass silently.
+    let final_url = response.get_uri().to_string();
+    let final_warning = subscription_url_warning(&final_url).ok().flatten();
+    let warning = match (initial_warning, final_warning) {
+        (Some(a), Some(b)) if a != b => Some(format!("{a} После редиректа: {b}")),
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(format!("После редиректа подписки: {b}")),
+        (None, None) => None,
+    };
 
     let (upload, download, total, expire) = response
         .headers()
@@ -1113,6 +1137,13 @@ mod tests {
         assert_eq!(s3.security, "AEAD");
         assert_eq!(s3.address, "9.8.7.6");
         assert_eq!(s3.port, 9000);
+
+        let with_plugin = format!(
+            "ss://{}@ss.example.com:8388/?plugin=obfs-local%3Bobfs%3Dtls#PluginNode",
+            general_purpose::URL_SAFE_NO_PAD.encode("aes-256-gcm:pass123")
+        );
+        let plugin_err = parse_single_uri(&with_plugin).unwrap_err();
+        assert!(plugin_err.contains("SIP003") || plugin_err.contains("plugin="));
     }
 
     #[test]

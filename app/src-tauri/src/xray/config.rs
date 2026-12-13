@@ -51,6 +51,40 @@ pub fn dns_host(raw: &str) -> Option<DnsHost> {
     }
 }
 
+fn strip_external_outbound_refs(outbound: &mut Map<String, Value>) {
+    // Raw imported JSON outbounds may reference external proxy tags absent from Noctis's config.
+    outbound.remove("proxySettings");
+    if let Some(sockopt) = outbound
+        .get_mut("streamSettings")
+        .and_then(Value::as_object_mut)
+        .and_then(|s| s.get_mut("sockopt"))
+        .and_then(Value::as_object_mut)
+    {
+        sockopt.remove("dialerProxy");
+    }
+}
+
+fn has_any_flow(outbound: &Map<String, Value>) -> bool {
+    outbound
+        .get("settings")
+        .and_then(|s| s.get("vnext"))
+        .and_then(Value::as_array)
+        .is_some_and(|vnext| {
+            vnext.iter().any(|entry| {
+                entry
+                    .get("users")
+                    .and_then(Value::as_array)
+                    .is_some_and(|users| {
+                        users.iter().any(|u| {
+                            u.get("flow")
+                                .and_then(Value::as_str)
+                                .is_some_and(|f| !f.trim().is_empty())
+                        })
+                    })
+            })
+        })
+}
+
 /// Builds a complete Xray-core v26.11.9 JSON config for System Proxy / Manual mode.
 pub fn build_xray_config(
     prefs: &Preferences,
@@ -65,14 +99,11 @@ pub fn build_xray_config(
         return Err("Профиль сервера не содержит корректный outbound JSON.".to_string());
     };
     proxy_obj.insert("tag".to_string(), Value::String("proxy".to_string()));
+    strip_external_outbound_refs(proxy_obj);
 
-    // Mux breaks XTLS Vision flow; enable only when safe.
-    let uses_vision = proxy_obj
-        .get("settings")
-        .and_then(|s| s.pointer("/vnext/0/users/0/flow"))
-        .and_then(Value::as_str)
-        .is_some_and(|f| !f.trim().is_empty());
-    if prefs.mux_enabled && !uses_vision {
+    // Mux breaks XTLS Vision flow; enable only when no user entry specifies a flow.
+    let uses_flow = has_any_flow(proxy_obj);
+    if prefs.mux_enabled && !uses_flow {
         proxy_obj.insert(
             "mux".to_string(),
             json!({ "enabled": true, "concurrency": 8 }),
@@ -82,28 +113,39 @@ pub fn build_xray_config(
     }
 
     if prefs.tls_fragment {
+        // Xray v26.11+: use streamSettings.finalmask.tcp (Freedom fragment is deprecated).
         let stream = proxy_obj
             .entry("streamSettings".to_string())
             .or_insert_with(|| json!({}));
         if let Some(stream_obj) = stream.as_object_mut() {
-            let sockopt = stream_obj
-                .entry("sockopt".to_string())
+            let finalmask = stream_obj
+                .entry("finalmask".to_string())
                 .or_insert_with(|| json!({}));
-            if let Some(sockopt_obj) = sockopt.as_object_mut() {
-                sockopt_obj.insert(
-                    "dialerProxy".to_string(),
-                    Value::String("fragment".to_string()),
+            if let Some(fm_obj) = finalmask.as_object_mut() {
+                fm_obj.insert(
+                    "tcp".to_string(),
+                    json!([{
+                        "type": "fragment",
+                        "settings": {
+                            "packets": "tlshello",
+                            "length": "100-200",
+                            "delay": "10-20"
+                        }
+                    }]),
                 );
             }
         }
     }
 
-    let mut outbounds = vec![
+    let outbounds = vec![
         proxy_outbound,
         json!({
             "tag": "direct",
             "protocol": "freedom",
-            "settings": { "domainStrategy": "UseIP" }
+            "settings": {},
+            "streamSettings": {
+                "sockopt": { "domainStrategy": "UseIP" }
+            }
         }),
         json!({
             "tag": "block",
@@ -115,20 +157,6 @@ pub fn build_xray_config(
             "protocol": "dns"
         }),
     ];
-
-    if prefs.tls_fragment {
-        outbounds.push(json!({
-            "tag": "fragment",
-            "protocol": "freedom",
-            "settings": {
-                "fragment": {
-                    "packets": "tlshello",
-                    "length": "100-200",
-                    "interval": "10-20"
-                }
-            }
-        }));
-    }
 
     let listen_addr = if prefs.allow_lan {
         "0.0.0.0"
@@ -230,16 +258,23 @@ pub fn build_xray_config(
         }
 
         // Xray evaluates fields in a single rule with AND semantics; split domain vs ip
-        // into separate rules when both are specified so a single UI rule ("domains OR ips") works intuitively.
-        if !domains.is_empty() && !ips.is_empty() && processes.is_empty() {
-            rules.push(json!({
-                "domain": domains,
-                "outboundTag": r.action
-            }));
-            rules.push(json!({
-                "ip": ips,
-                "outboundTag": r.action
-            }));
+        // into separate rules (preserving any process filter on both) so "domains OR ips" works.
+        if !domains.is_empty() && !ips.is_empty() {
+            let mut dom_rule = Map::new();
+            dom_rule.insert("domain".to_string(), json!(domains));
+            if !processes.is_empty() {
+                dom_rule.insert("process".to_string(), json!(processes));
+            }
+            dom_rule.insert("outboundTag".to_string(), Value::String(r.action.clone()));
+            rules.push(Value::Object(dom_rule));
+
+            let mut ip_rule = Map::new();
+            ip_rule.insert("ip".to_string(), json!(ips));
+            if !processes.is_empty() {
+                ip_rule.insert("process".to_string(), json!(processes));
+            }
+            ip_rule.insert("outboundTag".to_string(), Value::String(r.action.clone()));
+            rules.push(Value::Object(ip_rule));
             continue;
         }
 
@@ -316,6 +351,7 @@ pub fn build_delay_probe_config(
         if let Some(mut obj) = srv.outbound.as_object().cloned() {
             let tag = format!("p-{idx}");
             obj.insert("tag".to_string(), Value::String(tag.clone()));
+            strip_external_outbound_refs(&mut obj);
             outbounds.push(Value::Object(obj));
             tag_map.push((tag, srv.id.clone()));
         }
@@ -428,16 +464,20 @@ mod tests {
                 "outboundTag": "direct"
             }))
         );
-        // Mux must NOT be enabled on Vision flow; fragment dialerProxy must be set.
+        // Mux must NOT be enabled on Vision flow; finalmask TCP fragment must be set.
         assert!(cfg.pointer("/outbounds/0/mux").is_none());
         assert_eq!(
-            cfg.pointer("/outbounds/0/streamSettings/sockopt/dialerProxy"),
+            cfg.pointer("/outbounds/0/streamSettings/finalmask/tcp/0/type"),
             Some(&json!("fragment"))
+        );
+        assert_eq!(
+            cfg.pointer("/outbounds/0/streamSettings/finalmask/tcp/0/settings/delay"),
+            Some(&json!("10-20"))
         );
     }
 
     #[test]
-    fn xray_binary_accepts_generated_main_and_probe_configs() {
+    fn xray_binary_accepts_generated_main_fragment_mux_and_probe_configs() {
         let xray = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("binaries")
             .join("xray-x86_64-pc-windows-msvc.exe");
@@ -448,13 +488,35 @@ mod tests {
             xray.display()
         );
 
-        let prefs = Preferences::default();
-        let preset = prefs.active_preset().unwrap().clone();
-        let srv = sample_vless();
-        let main_cfg = build_xray_config(&prefs, &srv, &preset, 19001).unwrap();
-        let (probe_cfg, _) = build_delay_probe_config(&[srv], 19002);
+        let prefs_default = Preferences::default();
+        let preset = prefs_default.active_preset().unwrap().clone();
+        let srv_vision = sample_vless();
+        let mut srv_xhttp = parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@cdn.example.com:443?type=xhttp&security=tls&path=%2Fx#XHTTP",
+        )
+        .unwrap();
+        // Inject a dangling dialerProxy as a raw JSON import could contain; generator must strip it.
+        srv_xhttp.outbound["streamSettings"]["sockopt"] = json!({ "dialerProxy": "missing-tag" });
 
-        for (name, cfg) in [("main", main_cfg), ("probe", probe_cfg)] {
+        let prefs_frag_mux = Preferences {
+            tls_fragment: true,
+            mux_enabled: true,
+            ..Default::default()
+        };
+
+        let main_cfg = build_xray_config(&prefs_default, &srv_vision, &preset, 19001).unwrap();
+        let frag_mux_cfg = build_xray_config(&prefs_frag_mux, &srv_xhttp, &preset, 19003).unwrap();
+        assert_eq!(
+            frag_mux_cfg.pointer("/outbounds/0/mux/enabled"),
+            Some(&json!(true))
+        );
+        let (probe_cfg, _) = build_delay_probe_config(&[srv_vision, srv_xhttp], 19002);
+
+        for (name, cfg) in [
+            ("main", main_cfg),
+            ("fragment+mux", frag_mux_cfg),
+            ("probe", probe_cfg),
+        ] {
             let mut child = Command::new(&xray)
                 .args(["run", "-test", "-c", "stdin:"])
                 .env("XRAY_LOCATION_ASSET", &geo_dir)
@@ -470,11 +532,16 @@ mod tests {
                     .unwrap();
             } // EOF via drop(stdin)
             let output = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
                 output.status.success(),
-                "xray -test failed for {name}:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                "xray -test failed for {name}:\nstdout: {stdout}\nstderr: {stderr}"
+            );
+            assert!(
+                !stdout.to_ascii_lowercase().contains("deprecated")
+                    && !stderr.to_ascii_lowercase().contains("deprecated"),
+                "xray -test emitted deprecation warning for {name}:\nstdout: {stdout}\nstderr: {stderr}"
             );
         }
     }

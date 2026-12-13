@@ -27,6 +27,7 @@ use crate::{
 
 const MAX_LOG_LINES: usize = 500;
 const METRICS_POLL_MS: u64 = 1000;
+const STARTUP_WAIT_MS: u64 = 3000;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -149,15 +150,16 @@ impl XrayManager {
         server: &ServerProfile,
         preset: &RoutingPreset,
     ) -> Result<ConnectionStatus, String> {
+        // Stop any existing session first so mode changes (including unsupported TUN) never leave
+        // a stale Xray instance running under outdated settings.
+        let _ = self.stop(Some(app));
+
         if prefs.proxy_mode == "tun" {
             return Err(
                 "Режим TUN будет добавлен на Этапе 3. Выберите System Proxy или Manual."
                     .to_string(),
             );
         }
-
-        // Stop any existing session cleanly before starting a new one.
-        let _ = self.stop(Some(app));
 
         let listen_host = if prefs.allow_lan {
             "0.0.0.0"
@@ -168,7 +170,7 @@ impl XrayManager {
         check_port_available(listen_host, prefs.http_port)?;
         let metrics_port = pick_free_local_port()?;
 
-        let geo_dir = ensure_geo_files(data_dir, resource_dir)?;
+        let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
         let xray_bin = resolve_xray_binary()?;
         let config = build_xray_config(prefs, server, preset, metrics_port)?;
         let config_json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
@@ -186,37 +188,77 @@ impl XrayManager {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let started_flag = Arc::new(AtomicBool::new(false));
+        let startup_lines = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        // Brief startup check so immediate config/bind failures surface right away.
-        thread::sleep(Duration::from_millis(250));
-        if let Ok(Some(exit_status)) = child.try_wait() {
-            let mut err_buf = String::new();
-            if let Some(mut s) = stderr {
-                let _ = s.read_to_string(&mut err_buf);
-            }
-            if let Some(mut s) = stdout {
-                let mut out_buf = String::new();
-                let _ = s.read_to_string(&mut out_buf);
-                if err_buf.trim().is_empty() {
-                    err_buf = out_buf;
+        // Stream stdout/stderr immediately so startup readiness and errors are captured live.
+        for stream in [
+            stdout.map(|s| Box::new(s) as Box<dyn Read + Send>),
+            stderr.map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let logs = Arc::clone(&self.logs);
+            let seq = Arc::clone(&self.log_seq);
+            let started = Arc::clone(&started_flag);
+            let captured = Arc::clone(&startup_lines);
+            let app_clone = app.clone();
+            thread::spawn(move || {
+                let reader = BufReader::new(stream);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let redacted = redact_log_line(trimmed);
+                    if trimmed.to_ascii_lowercase().contains(" started") {
+                        started.store(true, Ordering::Relaxed);
+                    }
+                    {
+                        let mut buf = captured.lock().unwrap_or_else(|e| e.into_inner());
+                        if buf.len() < 32 {
+                            buf.push(redacted.clone());
+                        }
+                    }
+                    let level = classify_xray_log_level(trimmed);
+                    push_log_shared(&logs, &seq, Some(&app_clone), level, redacted);
                 }
+            });
+        }
+
+        // Wait up to 3s for Xray readiness ("started" banner or live /debug/vars) or early exit.
+        let deadline = Instant::now() + Duration::from_millis(STARTUP_WAIT_MS);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                // Give reader threads a brief moment to flush final stderr lines.
+                thread::sleep(Duration::from_millis(60));
+                let detail = startup_lines
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| "неизвестная ошибка".to_string());
+                drop(job);
+                return Err(format!(
+                    "Xray-core завершился при запуске ({exit_status}): {detail}"
+                ));
             }
-            let detail = err_buf
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("неизвестная ошибка")
-                .trim()
-                .to_string();
-            let redacted = redact_log_line(&detail);
-            self.push_log(
-                Some(app),
-                "ERROR",
-                format!("Xray завершился при старте: {redacted}"),
-            );
-            return Err(format!(
-                "Xray-core завершился при запуске ({exit_status}): {redacted}"
-            ));
+            if started_flag.load(Ordering::Relaxed) || fetch_debug_vars(metrics_port).is_ok() {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        if !ready {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                drop(job);
+                return Err(format!("Xray-core завершился при запуске ({exit_status})."));
+            }
         }
 
         if prefs.proxy_mode == "system" {
@@ -254,36 +296,6 @@ impl XrayManager {
                 proxy_mode: prefs.proxy_mode.clone(),
                 started_at,
                 data_dir: data_dir.to_path_buf(),
-            });
-        }
-
-        // Stream stdout/stderr into the log ring buffer + frontend events.
-        for stream in [
-            stdout.map(|s| Box::new(s) as Box<dyn Read + Send>),
-            stderr.map(|s| Box::new(s) as Box<dyn Read + Send>),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let logs = Arc::clone(&self.logs);
-            let seq = Arc::clone(&self.log_seq);
-            let app_clone = app.clone();
-            thread::spawn(move || {
-                let reader = BufReader::new(stream);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let level = classify_xray_log_level(trimmed);
-                    push_log_shared(
-                        &logs,
-                        &seq,
-                        Some(&app_clone),
-                        level,
-                        redact_log_line(trimmed),
-                    );
-                }
             });
         }
 
@@ -419,7 +431,7 @@ pub fn probe_real_delays(
         return Ok(HashMap::new());
     }
 
-    let geo_dir = ensure_geo_files(data_dir, resource_dir)?;
+    let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
     let xray_bin = resolve_xray_binary()?;
     let metrics_port = pick_free_local_port()?;
     let (cfg, tag_map) = build_delay_probe_config(servers, metrics_port);
@@ -484,11 +496,14 @@ pub fn resolve_xray_binary() -> Result<PathBuf, String> {
             candidates.push(dir.join("binaries").join("xray-x86_64-pc-windows-msvc.exe"));
         }
     }
-    candidates.push(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("binaries")
-            .join("xray-x86_64-pc-windows-msvc.exe"),
-    );
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("binaries")
+                .join("xray-x86_64-pc-windows-msvc.exe"),
+        );
+    }
 
     candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
         "Не найден бинарник xray.exe. Запустите app/scripts/fetch-xray.ps1.".to_string()
@@ -602,13 +617,15 @@ fn classify_xray_log_level(line: &str) -> &'static str {
 fn redact_log_line(line: &str) -> String {
     let mut out = line.to_string();
     for marker in ["password=", "pbk=", "sid=", "uuid=", "publicKey="] {
-        if let Some(pos) = out.find(marker) {
-            let start = pos + marker.len();
+        let mut cursor = 0;
+        while let Some(rel) = out[cursor..].find(marker) {
+            let start = cursor + rel + marker.len();
             let end = out[start..]
                 .find(['&', ' ', '"', '\'', ',', ';'])
                 .map(|i| start + i)
                 .unwrap_or(out.len());
             out.replace_range(start..end, "***");
+            cursor = start + 3;
         }
     }
     out
@@ -673,9 +690,11 @@ mod tests {
 
     #[test]
     fn redacts_secrets_from_log_lines() {
-        let s = redact_log_line("connecting pbk=SuperSecretKey123&sid=abcd");
-        assert!(!s.contains("SuperSecretKey123"));
-        assert!(!s.contains("abcd"));
-        assert!(s.contains("pbk=***&sid=***"));
+        let s = redact_log_line("pbk=FirstKey&sid=ab12 pbk=SecondKey password=topsecret");
+        assert!(!s.contains("FirstKey"));
+        assert!(!s.contains("SecondKey"));
+        assert!(!s.contains("ab12"));
+        assert!(!s.contains("topsecret"));
+        assert_eq!(s, "pbk=***&sid=*** pbk=*** password=***");
     }
 }
