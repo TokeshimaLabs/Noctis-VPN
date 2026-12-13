@@ -2,6 +2,8 @@ import type {
   BootstrapState,
   ConnectionStatus,
   DeleteServerResponse,
+  DiagnosticsExportResult,
+  DiagnosticsPreview,
   GeoTagIssue,
   GeoUpdateResponse,
   ImportResponse,
@@ -12,6 +14,7 @@ import type {
   SubscriptionMutationResponse,
   SubscriptionView,
   TrafficStats,
+  UpdateCheckResult,
 } from '@/lib/types'
 
 export const DEFAULT_PREFS: Preferences = {
@@ -130,7 +133,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.2.1',
+        version: '0.3.1',
         xrayVersion: 'v26.11.9',
         isPortable: false,
         isElevated: false,
@@ -262,6 +265,75 @@ export async function updateGeoFiles(): Promise<GeoUpdateResponse> {
 export async function clearCoreLogs(): Promise<void> {
   if (!isTauriRuntime()) return
   await call<void>('clear_logs')
+}
+
+export async function previewDiagnosticsArchive(): Promise<DiagnosticsPreview> {
+  if (!isTauriRuntime()) {
+    return {
+      files: [
+        {
+          name: 'system-info.json',
+          description: 'Параметры ОС, CPU/ОЗУ, версия Noctis и Xray-core',
+          sizeBytes: 512,
+        },
+        {
+          name: 'settings-redacted.json',
+          description: 'Настройки, DNS и пресеты маршрутизации (секреты скрыты)',
+          sizeBytes: 2048,
+        },
+        {
+          name: 'noctis.log',
+          description: 'Журнал работы Noctis и Xray-core (секреты, локальные IP и MAC скрыты)',
+          sizeBytes: 1024,
+        },
+      ],
+      totalSizeBytes: 3584,
+      debugEnabled: false,
+      warning:
+        'Секреты (UUID, пароли, pbk, sid, SNI, адреса серверов, URL подписок, локальные IP и MAC) маскируются автоматически. Внимание: при включённом режиме Debug файл noctis.log может содержать посещённые домены.',
+      suggestedPath: 'Desktop\\noctis-diagnostics-preview.zip',
+    }
+  }
+  return call<DiagnosticsPreview>('preview_diagnostics_archive')
+}
+
+export async function exportDiagnosticsArchive(): Promise<DiagnosticsExportResult> {
+  if (!isTauriRuntime()) {
+    throw new Error('Экспорт архива диагностики доступен только в десктопном приложении Noctis.')
+  }
+  return call<DiagnosticsExportResult>('export_diagnostics_archive')
+}
+
+export async function revealDiagnosticsArchive(path: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await call<void>('reveal_diagnostics_archive', { path })
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (!isTauriRuntime()) {
+    return {
+      currentVersion: '0.3.1',
+      latestVersion: '0.3.1',
+      updateAvailable: false,
+      isPortable: false,
+      canAutoInstall: false,
+      releaseUrl: 'https://github.com/TokeshimaLabs/Noctis-VPN/releases',
+      downloadUrl: null,
+      releaseNotes: null,
+      message: 'Установлена актуальная версия Noctis.',
+    }
+  }
+  return call<UpdateCheckResult>('check_for_updates')
+}
+
+export async function installAppUpdate(): Promise<void> {
+  if (!isTauriRuntime()) return
+  await call<void>('install_app_update')
+}
+
+export async function openReleasePage(url: string): Promise<void> {
+  if (!isTauriRuntime()) return
+  await call<void>('open_release_page', { url })
 }
 
 export async function subscribeCoreEvents(handlers: {

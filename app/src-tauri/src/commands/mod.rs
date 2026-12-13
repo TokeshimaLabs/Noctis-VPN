@@ -11,9 +11,16 @@ use crate::{
     store::{Preferences, ServerProfile, ServerView, Subscription, SubscriptionView},
     system::{
         autostart::{remove_elevated_task_with_uac, sync_autostart},
+        diagnostics::{
+            export_diagnostics_zip, preview_diagnostics, reveal_diagnostics_file,
+            DiagnosticsContext, DiagnosticsExportResult, DiagnosticsPreview,
+        },
         flush_dns_cache, is_elevated,
         processes::{scan_processes_and_services, ProcessCandidate},
         request_uac_relaunch,
+        updater::{
+            check_updates, install_signed_update, open_verified_release_url, UpdateCheckResult,
+        },
     },
     xray::{
         parser::{fetch_subscription, next_id, parse_import_text},
@@ -1078,6 +1085,154 @@ pub async fn update_geo_files(
 #[tauri::command]
 pub fn clear_logs(state: State<'_, AppState>) {
     state.xray.clear_logs();
+}
+
+#[tauri::command]
+pub async fn preview_diagnostics_archive(
+    state: State<'_, AppState>,
+) -> Result<DiagnosticsPreview, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let conn = state.xray.status();
+    let logs = state.xray.logs();
+    let is_portable = state.store.is_portable();
+    let data_dir = state.store.data_dir().to_path_buf();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = DiagnosticsContext {
+            settings: &settings,
+            connection: &conn,
+            logs: &logs,
+            is_portable,
+            is_elevated: is_elevated(),
+            data_dir: &data_dir,
+        };
+        preview_diagnostics(&ctx)
+    })
+    .await
+    .map_err(|e| format!("Ошибка подготовки предпросмотра архива: {e}"))
+}
+
+#[tauri::command]
+pub async fn export_diagnostics_archive(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DiagnosticsExportResult, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let conn = state.xray.status();
+    let logs = state.xray.logs();
+    let is_portable = state.store.is_portable();
+    let data_dir = state.store.data_dir().to_path_buf();
+    let xray = Arc::clone(&state.xray);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let ctx = DiagnosticsContext {
+            settings: &settings,
+            connection: &conn,
+            logs: &logs,
+            is_portable,
+            is_elevated: is_elevated(),
+            data_dir: &data_dir,
+        };
+        let res = export_diagnostics_zip(&ctx, None)?;
+        xray.push_log(
+            Some(&app),
+            "INFO",
+            format!(
+                "Собран архив диагностики ({} файлов, {} Б): {}",
+                res.file_count, res.size_bytes, res.path
+            ),
+        );
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Ошибка экспорта архива диагностики: {e}"))?
+}
+
+#[tauri::command]
+pub async fn reveal_diagnostics_archive(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    let data_dir = state.store.data_dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        reveal_diagnostics_file(std::path::Path::new(&path), &data_dir)
+    })
+    .await
+    .map_err(|e| format!("Ошибка открытия Проводника: {e}"))?
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckResult, String> {
+    let is_portable = state.store.is_portable();
+    let socks_port = {
+        let guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        state
+            .xray
+            .status()
+            .connected
+            .then_some(guard.prefs.socks_port)
+    };
+    let res = check_updates(&app, is_portable, socks_port).await?;
+    if res.update_available {
+        state.xray.push_log(
+            Some(&app),
+            "INFO",
+            format!(
+                "Доступно обновление Noctis v{} (текущая v{}).",
+                res.latest_version.as_deref().unwrap_or("?"),
+                res.current_version
+            ),
+        );
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let is_portable = state.store.is_portable();
+    let socks_port = {
+        let guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        state
+            .xray
+            .status()
+            .connected
+            .then_some(guard.prefs.socks_port)
+    };
+    state.xray.push_log(
+        Some(&app),
+        "INFO",
+        "Загрузка и проверка Ed25519-подписи обновления Noctis...".to_string(),
+    );
+    let xray = Arc::clone(&state.xray);
+    let app_for_stop = app.clone();
+    // Download & verify first (using active tunnel if connected), then stop Xray right before installer runs.
+    install_signed_update(&app, is_portable, socks_port, move || {
+        let _ = xray.stop(Some(&app_for_stop));
+    })
+    .await?;
+    app.restart();
+}
+
+#[tauri::command]
+pub fn open_release_page(url: String) -> Result<(), String> {
+    open_verified_release_url(&url)
 }
 
 #[cfg(test)]

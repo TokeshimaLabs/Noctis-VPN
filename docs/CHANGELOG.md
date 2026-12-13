@@ -2,6 +2,14 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.3.1] - 2026-12-13
+
+### Added
+- **Debug Diagnostics Archive (`.zip`):** preview dialog listing every included file (`system-info.json`, `settings-redacted.json`, `xray-config-redacted.json`, `noctis.log`) with explicit warning about visited domains in Debug logs, automatic redaction of UUIDs, passwords, Reality `pbk`/`sid`, SNI, server hosts, subscription URLs, LAN auth, local IPs, and MAC addresses, atomic ZIP export, and safe Reveal in Explorer.
+- **App Updates (`tauri-plugin-updater` + GitHub Releases):** Ed25519-verified `latest.json` updater for signed NSIS Installer builds (downloads and verifies before cleanly stopping Xray and releasing System Proxy/TUN/Kill Switch), GitHub Releases check + verified download links for Portable and unsigned builds, plus optional startup auto-check.
+- **Portable `.zip` Packaging & Release Pipeline:** `app/scripts/build-portable.ps1` assembling self-contained `Noctis-v<version>-windows-x64-portable.zip` (with `portable` marker, `xray.exe`, `wintun.dll`, geo databases, and licenses) and updated `.github/workflows/release.yml` publishing NSIS Installer, Portable `.zip`, optional Ed25519 `.sig`/`latest.json`, `SHA256SUMS.txt`, and pre-tag workflow artifacts.
+- **UI & Accessibility Polish:** `color-scheme` dark/light sync, `meta[name="theme-color"]` sync, `overscroll-behavior: contain` + `max-h-[90vh]` on dialogs for `800×600` windows, `aria-live="polite"` status announcements, and visible `:focus-visible` outlines.
+
 ## [0.2.1] - 2026-12-13
 
 ### Added

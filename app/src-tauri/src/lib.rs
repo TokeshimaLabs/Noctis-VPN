@@ -110,6 +110,7 @@ pub fn run() {
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             system::tray::show_main_window(app);
         }))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             store: Arc::clone(&store),
             settings: Arc::new(Mutex::new(loaded.settings)),
@@ -176,6 +177,12 @@ pub fn run() {
             commands::list_processes,
             commands::update_geo_files,
             commands::clear_logs,
+            commands::preview_diagnostics_archive,
+            commands::export_diagnostics_archive,
+            commands::reveal_diagnostics_archive,
+            commands::check_for_updates,
+            commands::install_app_update,
+            commands::open_release_page,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Noctis");

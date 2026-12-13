@@ -1,6 +1,8 @@
 pub mod autostart;
+pub mod diagnostics;
 pub mod processes;
 pub mod tray;
+pub mod updater;
 pub mod wfp;
 
 use serde::{Deserialize, Serialize};

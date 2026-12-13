@@ -1,6 +1,7 @@
 @import "tailwindcss";
 
 :root {
+  color-scheme: dark;
   --bg-app: #060709;
   --bg-sidebar: #0b0d10;
   --bg-surface: #111419;
@@ -43,6 +44,7 @@
 }
 
 .light {
+  color-scheme: light;
   --bg-app: #f5f7f9;
   --bg-sidebar: #ffffff;
   --bg-surface: #ffffff;
@@ -118,6 +120,12 @@ textarea,
 pre,
 code {
   user-select: text;
+}
+
+button:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
 
 .font-mono-num {

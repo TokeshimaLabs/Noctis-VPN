@@ -1,0 +1,851 @@
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    store::NoctisSettings,
+    xray::{
+        config::build_xray_config,
+        runner::{ConnectionStatus, LogEntry},
+    },
+    XRAY_PINNED_VERSION,
+};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsFileEntry {
+    pub name: String,
+    pub description: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsPreview {
+    pub files: Vec<DiagnosticsFileEntry>,
+    pub total_size_bytes: u64,
+    pub debug_enabled: bool,
+    pub warning: String,
+    pub suggested_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsExportResult {
+    pub path: String,
+    pub size_bytes: u64,
+    pub file_count: usize,
+}
+
+pub struct DiagnosticsContext<'a> {
+    pub settings: &'a NoctisSettings,
+    pub connection: &'a ConnectionStatus,
+    pub logs: &'a [LogEntry],
+    pub is_portable: bool,
+    pub is_elevated: bool,
+    pub data_dir: &'a Path,
+}
+
+struct ArchivePart {
+    name: String,
+    description: String,
+    bytes: Vec<u8>,
+}
+
+const SENSITIVE_JSON_KEYS: &[&str] = &[
+    "password",
+    "pass",
+    "user",
+    "lanUser",
+    "lanPass",
+    "publicKey",
+    "privateKey",
+    "shortId",
+    "serverName",
+    "sni",
+    "pbk",
+    "sid",
+    "uuid",
+    "url",
+    "address",
+    "host",
+    "spiderX",
+    "token",
+];
+
+fn is_sensitive_key(key: &str) -> bool {
+    SENSITIVE_JSON_KEYS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key))
+}
+
+fn collect_secrets_from_value(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let sensitive = is_sensitive_key(k) || k.eq_ignore_ascii_case("id");
+                if sensitive {
+                    if let Some(s) = v.as_str() {
+                        let trimmed = s.trim();
+                        if trimmed.len() >= 3 && !is_safe_literal(trimmed) {
+                            out.push(trimmed.to_string());
+                        }
+                    } else if let Some(arr) = v.as_array() {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let trimmed = s.trim();
+                                if trimmed.len() >= 3 && !is_safe_literal(trimmed) {
+                                    out.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                collect_secrets_from_value(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_secrets_from_value(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_safe_literal(s: &str) -> bool {
+    matches!(
+        s,
+        "127.0.0.1"
+            | "0.0.0.0"
+            | "::1"
+            | "localhost"
+            | "proxy"
+            | "direct"
+            | "block"
+            | "bypass-ru"
+            | "global"
+            | "none"
+            | "auto"
+    )
+}
+
+fn collect_known_secrets(settings: &NoctisSettings) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for srv in &settings.servers {
+        if srv.address.trim().len() >= 3 && !is_safe_literal(srv.address.trim()) {
+            secrets.push(srv.address.trim().to_string());
+        }
+        collect_secrets_from_value(&srv.outbound, &mut secrets);
+    }
+    for sub in &settings.subscriptions {
+        if sub.url.trim().len() >= 4 {
+            secrets.push(sub.url.trim().to_string());
+        }
+        if let Ok(parsed) = url::Url::parse(&sub.url) {
+            if let Some(host) = parsed.host_str() {
+                if host.len() >= 3 && !is_safe_literal(host) {
+                    secrets.push(host.to_string());
+                }
+            }
+        }
+    }
+    if settings.prefs.lan_user.trim().len() >= 2 {
+        secrets.push(settings.prefs.lan_user.trim().to_string());
+    }
+    if settings.prefs.lan_pass.len() >= 2 {
+        secrets.push(settings.prefs.lan_pass.clone());
+    }
+
+    // Deduplicate and replace longest literals first so partial substrings don't break longer matches.
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    secrets
+}
+
+fn is_hex_chunk(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn redact_uuids(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 36 <= bytes.len()
+            && bytes[i + 8] == b'-'
+            && bytes[i + 13] == b'-'
+            && bytes[i + 18] == b'-'
+            && bytes[i + 23] == b'-'
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + 36)
+        {
+            let slice = &input[i..i + 36];
+            if is_hex_chunk(&slice[0..8])
+                && is_hex_chunk(&slice[9..13])
+                && is_hex_chunk(&slice[14..18])
+                && is_hex_chunk(&slice[19..23])
+                && is_hex_chunk(&slice[24..36])
+            {
+                out.push_str("[REDACTED_UUID]");
+                i += 36;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_macs(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 17 <= bytes.len() && input.is_char_boundary(i) && input.is_char_boundary(i + 17) {
+            let sep = bytes[i + 2];
+            if (sep == b':' || sep == b'-')
+                && bytes[i + 5] == sep
+                && bytes[i + 8] == sep
+                && bytes[i + 11] == sep
+                && bytes[i + 14] == sep
+            {
+                let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let next_ok = i + 17 == bytes.len() || !bytes[i + 17].is_ascii_alphanumeric();
+                let s = &input[i..i + 17];
+                if prev_ok
+                    && next_ok
+                    && is_hex_chunk(&s[0..2])
+                    && is_hex_chunk(&s[3..5])
+                    && is_hex_chunk(&s[6..8])
+                    && is_hex_chunk(&s[9..11])
+                    && is_hex_chunk(&s[12..14])
+                    && is_hex_chunk(&s[15..17])
+                {
+                    out.push_str("[REDACTED_MAC]");
+                    i += 17;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_local_ipv4(a: u8, b: u8) -> bool {
+    a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+}
+
+fn redact_local_ipv4(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            let token = &input[i..end];
+            if let Ok(ip) = token.parse::<std::net::Ipv4Addr>() {
+                let oct = ip.octets();
+                if is_local_ipv4(oct[0], oct[1]) {
+                    out.push_str("[REDACTED_LOCAL_IP]");
+                    i = end;
+                    continue;
+                }
+            }
+            out.push_str(token);
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_local_ipv6(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':') {
+                end += 1;
+            }
+            let token = &input[i..end];
+            if token.contains(':') {
+                let lower = token.to_ascii_lowercase();
+                if (lower.starts_with("fe80:")
+                    || lower.starts_with("fd")
+                    || lower.starts_with("fc"))
+                    && token.parse::<std::net::Ipv6Addr>().is_ok()
+                {
+                    out.push_str("[REDACTED_LOCAL_IP]");
+                    i = end;
+                    continue;
+                }
+            }
+            out.push_str(token);
+            i = end;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_kv_markers(input: &str) -> String {
+    let mut out = input.to_string();
+    for marker in [
+        "password=",
+        "pbk=",
+        "sid=",
+        "uuid=",
+        "publicKey=",
+        "sni=",
+        "host=",
+        "token=",
+    ] {
+        let mut cursor = 0;
+        while let Some(rel) = out[cursor..].find(marker) {
+            let start = cursor + rel + marker.len();
+            let end = out[start..]
+                .find(['&', ' ', '"', '\'', ',', ';', '\r', '\n'])
+                .map(|idx| start + idx)
+                .unwrap_or(out.len());
+            out.replace_range(start..end, "[REDACTED]");
+            cursor = start + "[REDACTED]".len();
+        }
+    }
+    out
+}
+
+pub fn redact_text(input: &str, known_secrets: &[String]) -> String {
+    let mut out = input.to_string();
+    for secret in known_secrets {
+        if out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "[REDACTED]");
+        }
+    }
+    out = redact_kv_markers(&out);
+    out = redact_uuids(&out);
+    out = redact_macs(&out);
+    out = redact_local_ipv4(&out);
+    out = redact_local_ipv6(&out);
+    out
+}
+
+fn redact_json_value(val: &mut Value, known_secrets: &[String], inside_users: bool) {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "accounts" {
+                    *v = Value::String("[REDACTED]".to_string());
+                    continue;
+                }
+                let redact_leaf = is_sensitive_key(k) || (inside_users && k == "id");
+                if redact_leaf {
+                    match v {
+                        Value::String(s) if !s.is_empty() && !is_safe_literal(s) => {
+                            *s = "[REDACTED]".to_string();
+                        }
+                        Value::Array(arr) => {
+                            for item in arr.iter_mut() {
+                                if let Value::String(s) = item {
+                                    if !s.is_empty() && !is_safe_literal(s) {
+                                        *s = "[REDACTED]".to_string();
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    redact_json_value(v, known_secrets, k == "users");
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_value(item, known_secrets, inside_users);
+            }
+        }
+        Value::String(s) => {
+            *s = redact_text(s, known_secrets);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(windows)]
+fn collect_hardware_info() -> Value {
+    use std::mem::size_of;
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use winreg::{enums::HKEY_LOCAL_MACHINE, RegKey};
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let (os_name, display_ver, build) = hklm
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+        .map(|k| {
+            let name: String = k.get_value("ProductName").unwrap_or_default();
+            let ver: String = k.get_value("DisplayVersion").unwrap_or_default();
+            let bld: String = k.get_value("CurrentBuild").unwrap_or_default();
+            (name, ver, bld)
+        })
+        .unwrap_or_default();
+
+    let cpu_brand: String = hklm
+        .open_subkey(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+        .and_then(|k| k.get_value("ProcessorNameString"))
+        .unwrap_or_else(|_| "Unknown".to_string());
+
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    let (total_ram_mb, avail_ram_mb) = if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 {
+        (
+            mem.ullTotalPhys / (1024 * 1024),
+            mem.ullAvailPhys / (1024 * 1024),
+        )
+    } else {
+        (0, 0)
+    };
+
+    let logical_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
+
+    json!({
+        "os": os_name.trim(),
+        "displayVersion": display_ver.trim(),
+        "build": build.trim(),
+        "arch": std::env::consts::ARCH,
+        "cpu": cpu_brand.trim(),
+        "logicalCores": logical_cpus,
+        "totalRamMb": total_ram_mb,
+        "availableRamMb": avail_ram_mb,
+    })
+}
+
+#[cfg(not(windows))]
+fn collect_hardware_info() -> Value {
+    json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "logicalCores": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+    })
+}
+
+fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
+    let secrets = collect_known_secrets(ctx.settings);
+    let mut parts = Vec::new();
+
+    // 1. system-info.json (strictly excludes username, hostname, local IPs, MACs)
+    let sys_info = json!({
+        "appVersion": env!("CARGO_PKG_VERSION"),
+        "xrayPinnedVersion": XRAY_PINNED_VERSION,
+        "isPortable": ctx.is_portable,
+        "isElevated": ctx.is_elevated,
+        "debugMode": ctx.settings.prefs.debug_mode,
+        "proxyMode": ctx.settings.prefs.proxy_mode,
+        "connected": ctx.connection.connected,
+        "killSwitchActive": ctx.connection.kill_switch_active,
+        "serverCount": ctx.settings.servers.len(),
+        "subscriptionCount": ctx.settings.subscriptions.len(),
+        "presetCount": ctx.settings.prefs.presets.len(),
+        "hardware": collect_hardware_info(),
+    });
+    parts.push(ArchivePart {
+        name: "system-info.json".to_string(),
+        description: "Параметры ОС, CPU/ОЗУ, версия Noctis и Xray-core (без имени ПК, IP и MAC)"
+            .to_string(),
+        bytes: serde_json::to_string_pretty(&sys_info)
+            .unwrap_or_default()
+            .into_bytes(),
+    });
+
+    // 2. settings-redacted.json
+    let mut settings_val = serde_json::to_value(ctx.settings).unwrap_or(Value::Null);
+    if let Some(servers) = settings_val
+        .get_mut("servers")
+        .and_then(Value::as_array_mut)
+    {
+        for srv in servers.iter_mut() {
+            if let Some(obj) = srv.as_object_mut() {
+                obj.insert(
+                    "outbound".to_string(),
+                    Value::String("[REDACTED]".to_string()),
+                );
+            }
+        }
+    }
+    redact_json_value(&mut settings_val, &secrets, false);
+    parts.push(ArchivePart {
+        name: "settings-redacted.json".to_string(),
+        description: "Настройки, DNS и пресеты маршрутизации (ключи, адреса, SNI и URL скрыты)"
+            .to_string(),
+        bytes: serde_json::to_string_pretty(&settings_val)
+            .unwrap_or_default()
+            .into_bytes(),
+    });
+
+    // 3. xray-config-redacted.json (if active server + preset exist)
+    let active_srv = ctx
+        .settings
+        .active_server_id
+        .as_deref()
+        .and_then(|id| ctx.settings.servers.iter().find(|s| s.id == id))
+        .or_else(|| ctx.settings.servers.first());
+    if let (Some(srv), Some(preset)) = (active_srv, ctx.settings.prefs.active_preset()) {
+        if let Ok(mut cfg) = build_xray_config(&ctx.settings.prefs, srv, preset, 10888) {
+            redact_json_value(&mut cfg, &secrets, false);
+            parts.push(ArchivePart {
+                name: "xray-config-redacted.json".to_string(),
+                description:
+                    "Сгенерированный конфиг Xray для активного профиля (секреты и хосты скрыты)"
+                        .to_string(),
+                bytes: serde_json::to_string_pretty(&cfg)
+                    .unwrap_or_default()
+                    .into_bytes(),
+            });
+        }
+    }
+
+    // 4. noctis.log
+    let mut log_buf = String::new();
+    for entry in ctx.logs {
+        let clean_msg = redact_text(&entry.message, &secrets);
+        log_buf.push_str(&format!("{} [{}] {}\n", entry.ts, entry.level, clean_msg));
+    }
+    if log_buf.is_empty() {
+        log_buf.push_str("(лог пуст)\n");
+    }
+    parts.push(ArchivePart {
+        name: "noctis.log".to_string(),
+        description: "Журнал работы Noctis и Xray-core (секреты, локальные IP и MAC скрыты)"
+            .to_string(),
+        bytes: log_buf.into_bytes(),
+    });
+
+    parts
+}
+
+pub fn default_export_dir(data_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let desktop = PathBuf::from(profile).join("Desktop");
+        if desktop.is_dir() {
+            return desktop;
+        }
+    }
+    data_dir.join("diagnostics")
+}
+
+pub fn suggested_archive_path(data_dir: &Path) -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    default_export_dir(data_dir).join(format!("noctis-diagnostics-{ts}.zip"))
+}
+
+pub fn preview_diagnostics(ctx: &DiagnosticsContext<'_>) -> DiagnosticsPreview {
+    let parts = build_archive_parts(ctx);
+    let files: Vec<DiagnosticsFileEntry> = parts
+        .iter()
+        .map(|p| DiagnosticsFileEntry {
+            name: p.name.clone(),
+            description: p.description.clone(),
+            size_bytes: p.bytes.len() as u64,
+        })
+        .collect();
+    let total_size_bytes = files.iter().map(|f| f.size_bytes).sum();
+    let suggested_path = suggested_archive_path(ctx.data_dir)
+        .to_string_lossy()
+        .to_string();
+
+    DiagnosticsPreview {
+        files,
+        total_size_bytes,
+        debug_enabled: ctx.settings.prefs.debug_mode,
+        warning: "Секреты (UUID, пароли, pbk, sid, SNI, адреса серверов, URL подписок, локальные IP и MAC) маскируются автоматически. Внимание: при включённом режиме Debug файл noctis.log может содержать посещённые домены — проверьте архив перед отправкой.".to_string(),
+        suggested_path,
+    }
+}
+
+pub fn export_diagnostics_zip(
+    ctx: &DiagnosticsContext<'_>,
+    target_path: Option<&Path>,
+) -> Result<DiagnosticsExportResult, String> {
+    let parts = build_archive_parts(ctx);
+    let out_path = target_path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| suggested_archive_path(ctx.data_dir));
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать папку для архива: {e}"))?;
+    }
+
+    let zip_bytes = build_zip_stored(&parts);
+    let tmp_path = out_path.with_extension("zip.tmp");
+    {
+        let mut f = File::create(&tmp_path)
+            .map_err(|e| format!("Не удалось создать архив диагностики: {e}"))?;
+        f.write_all(&zip_bytes)
+            .map_err(|e| format!("Не удалось записать архив диагностики: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("Не удалось сохранить архив диагностики на диск: {e}"))?;
+    }
+    fs::rename(&tmp_path, &out_path)
+        .map_err(|e| format!("Не удалось завершить сохранение архива: {e}"))?;
+
+    Ok(DiagnosticsExportResult {
+        path: out_path.to_string_lossy().to_string(),
+        size_bytes: zip_bytes.len() as u64,
+        file_count: parts.len(),
+    })
+}
+
+/// Reveals an exported diagnostics `.zip` in Windows Explorer, restricted strictly to allowed export dirs.
+pub fn reveal_diagnostics_file(path: &Path, data_dir: &Path) -> Result<(), String> {
+    let canon =
+        fs::canonicalize(path).map_err(|_| "Файл архива диагностики не найден.".to_string())?;
+    if !canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("noctis-diagnostics-") && n.ends_with(".zip"))
+    {
+        return Err("Разрешено открывать только архивы диагностики Noctis.".to_string());
+    }
+
+    let mut allowed = vec![data_dir.join("diagnostics")];
+    let def = default_export_dir(data_dir);
+    if !allowed.contains(&def) {
+        allowed.push(def);
+    }
+    let in_allowed = allowed
+        .iter()
+        .filter_map(|d| fs::canonicalize(d).ok())
+        .any(|dir| canon.starts_with(&dir));
+    if !in_allowed {
+        return Err("Путь архива находится вне разрешённой папки экспорта.".to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let explorer = sys_root.join("explorer.exe");
+        let display = canon.to_string_lossy();
+        let trimmed = display.strip_prefix(r"\\?\").unwrap_or(&display);
+        std::process::Command::new(explorer)
+            .arg(format!("/select,{trimmed}"))
+            .spawn()
+            .map_err(|e| format!("Не удалось открыть Проводник: {e}"))?;
+    }
+    Ok(())
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Minimal standard PKZIP writer (Store method 0, UTF-8 names, IEEE CRC-32) with zero external crates.
+fn build_zip_stored(parts: &[ArchivePart]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    let count = parts.len() as u16;
+
+    for part in parts {
+        let name_bytes = part.name.as_bytes();
+        let crc = crc32_ieee(&part.bytes);
+        let size = part.bytes.len() as u32;
+        let offset = out.len() as u32;
+
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&part.bytes);
+
+        // Central directory header
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+        central.extend_from_slice(&0u16.to_le_bytes()); // method: store
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+
+    // End of central directory record
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{ServerProfile, Subscription};
+
+    #[test]
+    fn redacts_all_secrets_local_ips_and_macs_in_diagnostics_zip() {
+        let mut settings = NoctisSettings::default();
+        settings.prefs.lan_user = "lanAdmin42".to_string();
+        settings.prefs.lan_pass = "SuperSecretLanPass!".to_string();
+        settings.servers.push(ServerProfile {
+            id: "srv-1".to_string(),
+            name: "Frankfurt".to_string(),
+            protocol: "VLESS".to_string(),
+            security: "REALITY".to_string(),
+            transport: "TCP".to_string(),
+            address: "secret-node.example.net".to_string(),
+            port: 443,
+            ping_ms: Some(42),
+            subscription_id: Some("sub-1".to_string()),
+            outbound: json!({
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "secret-node.example.net",
+                        "port": 443,
+                        "users": [{ "id": "11111111-2222-3333-4444-555555555555", "encryption": "none" }]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "reality",
+                    "realitySettings": {
+                        "serverName": "hidden-sni.example.org",
+                        "publicKey": "MyRealityPubKeyValue123456",
+                        "shortId": "deadbeef01"
+                    }
+                }
+            }),
+        });
+        settings.active_server_id = Some("srv-1".to_string());
+        settings.subscriptions.push(Subscription {
+            id: "sub-1".to_string(),
+            name: "Provider".to_string(),
+            url: "https://panel.secret-sub.io/api/v1/token-99999".to_string(),
+            ..Default::default()
+        });
+
+        let logs = vec![LogEntry {
+            id: 1,
+            ts: 1700000000,
+            level: "DEBUG".to_string(),
+            message: "dial secret-node.example.net sni=hidden-sni.example.org from 192.168.1.45 fe80::1a2b:3c4d:5e6f:7788 mac aa:bb:cc:dd:ee:ff uuid 11111111-2222-3333-4444-555555555555".to_string(),
+        }];
+
+        let tmp = std::env::temp_dir().join(format!(
+            "noctis-diag-test-{}.zip",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let conn = ConnectionStatus::default();
+        let ctx = DiagnosticsContext {
+            settings: &settings,
+            connection: &conn,
+            logs: &logs,
+            is_portable: true,
+            is_elevated: false,
+            data_dir: &std::env::temp_dir(),
+        };
+
+        let res = export_diagnostics_zip(&ctx, Some(&tmp)).unwrap();
+        assert_eq!(res.file_count, 4);
+        let raw = fs::read(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        // Stored ZIP starts with PK\x03\x04 and ends with EOCD PK\x05\x06.
+        assert_eq!(&raw[0..4], b"PK\x03\x04");
+        assert!(raw.windows(4).any(|w| w == b"PK\x05\x06"));
+
+        let text = String::from_utf8_lossy(&raw);
+        for forbidden in [
+            "secret-node.example.net",
+            "11111111-2222-3333-4444-555555555555",
+            "hidden-sni.example.org",
+            "MyRealityPubKeyValue123456",
+            "deadbeef01",
+            "panel.secret-sub.io",
+            "token-99999",
+            "lanAdmin42",
+            "SuperSecretLanPass!",
+            "192.168.1.45",
+            "fe80::1a2b:3c4d:5e6f:7788",
+            "aa:bb:cc:dd:ee:ff",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "leaked sensitive token `{forbidden}` in diagnostics archive"
+            );
+        }
+        assert!(text.contains("system-info.json"));
+        assert!(text.contains("settings-redacted.json"));
+        assert!(text.contains("xray-config-redacted.json"));
+        assert!(text.contains("noctis.log"));
+    }
+}

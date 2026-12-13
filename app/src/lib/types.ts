@@ -179,3 +179,35 @@ export interface SubscriptionMutationResponse {
   errors: string[]
   connection: ConnectionStatus | null
 }
+
+export interface DiagnosticsFileEntry {
+  name: string
+  description: string
+  sizeBytes: number
+}
+
+export interface DiagnosticsPreview {
+  files: DiagnosticsFileEntry[]
+  totalSizeBytes: number
+  debugEnabled: boolean
+  warning: string
+  suggestedPath: string
+}
+
+export interface DiagnosticsExportResult {
+  path: string
+  sizeBytes: number
+  fileCount: number
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string
+  latestVersion: string | null
+  updateAvailable: boolean
+  isPortable: boolean
+  canAutoInstall: boolean
+  releaseUrl: string
+  downloadUrl: string | null
+  releaseNotes: string | null
+  message: string | null
+}

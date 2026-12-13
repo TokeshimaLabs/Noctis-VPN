@@ -7,7 +7,10 @@ import {
   ArrowUp,
   Check,
   ClipboardPaste,
+  Download,
+  ExternalLink,
   Folder,
+  FolderOpen,
   GitFork,
   Link2,
   Loader2,
@@ -58,17 +61,23 @@ import {
   EMPTY_CONNECTION,
   EMPTY_TRAFFIC,
   addSubscription,
+  checkForUpdates,
   clearCoreLogs,
   connectCore,
   deleteServer,
   deleteSubscription,
   disconnectCore,
+  exportDiagnosticsArchive,
   getBootstrapState,
   importConfigs,
+  installAppUpdate,
   listProcesses,
+  openReleasePage,
+  previewDiagnosticsArchive,
   refreshSubscription,
   relaunchAsAdmin,
   removeElevatedAutostartTask,
+  revealDiagnosticsArchive,
   savePreferences,
   selectServer,
   setSubscriptionViaTunnel,
@@ -80,6 +89,8 @@ import {
 import type {
   AppInfo,
   ConnectionStatus,
+  DiagnosticsExportResult,
+  DiagnosticsPreview,
   DomainStrategy,
   GeoSource,
   GeoTagIssue,
@@ -92,6 +103,7 @@ import type {
   SubscriptionView,
   ThemeMode,
   TrafficStats,
+  UpdateCheckResult,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -190,6 +202,19 @@ export default function App() {
   const [uacPending, setUacPending] = useState(false)
   const [taskDeleteOpen, setTaskDeleteOpen] = useState(false)
   const [taskDeletePending, setTaskDeletePending] = useState(false)
+
+  const [diagOpen, setDiagOpen] = useState(false)
+  const [diagLoading, setDiagLoading] = useState(false)
+  const [diagPreview, setDiagPreview] = useState<DiagnosticsPreview | null>(null)
+  const [diagExporting, setDiagExporting] = useState(false)
+  const [diagResult, setDiagResult] = useState<DiagnosticsExportResult | null>(null)
+  const [diagError, setDiagError] = useState<string | null>(null)
+
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [installingUpdate, setInstallingUpdate] = useState(false)
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
+  const [updateOpen, setUpdateOpen] = useState(false)
+  const autoCheckedUpdatesRef = useRef(false)
 
   const [ruleModalOpen, setRuleModalOpen] = useState(false)
   const [draftRuleName, setDraftRuleName] = useState('')
@@ -327,6 +352,9 @@ export default function App() {
         mode === 'light' ||
         (mode === 'system' && window.matchMedia('(prefers-color-scheme: light)').matches)
       root.classList.toggle('light', preferLight)
+      document
+        .querySelector('meta[name="theme-color"]')
+        ?.setAttribute('content', preferLight ? '#f5f7f9' : '#060709')
     }
     applyTheme(prefs.theme)
     if (prefs.theme !== 'system') return
@@ -336,11 +364,32 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange)
   }, [prefs.theme])
 
+  // Silent one-shot update check on startup when autoCheckUpdates is enabled
+  useEffect(() => {
+    if (!ready || !prefs.autoCheckUpdates || autoCheckedUpdatesRef.current) return
+    autoCheckedUpdatesRef.current = true
+    const timer = window.setTimeout(() => {
+      void checkForUpdates()
+        .then((res) => {
+          setUpdateResult(res)
+          if (res.updateAvailable && res.latestVersion) {
+            setStatusMessage(
+              `Доступно обновление Noctis v${res.latestVersion} (откройте «Настройки»).`,
+            )
+          }
+        })
+        .catch(() => {
+          // Silent background check: ignore transient network errors on startup.
+        })
+    }, 4000)
+    return () => window.clearTimeout(timer)
+  }, [ready, prefs.autoCheckUpdates])
+
   // Global Ctrl+V shortcut to open quick import with clipboard content
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'v') return
-      if (importOpen || subOpen || ruleModalOpen || uacOpen || taskDeleteOpen) return
+      if (importOpen || subOpen || ruleModalOpen || uacOpen || taskDeleteOpen || diagOpen || updateOpen) return
       const el = document.activeElement
       if (
         el &&
@@ -361,7 +410,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [importOpen, subOpen, ruleModalOpen, uacOpen, taskDeleteOpen])
+  }, [importOpen, subOpen, ruleModalOpen, uacOpen, taskDeleteOpen, diagOpen, updateOpen])
 
   // Auto-scroll logs when viewing Logs tab
   useEffect(() => {
@@ -589,6 +638,65 @@ export default function App() {
       setBannerError(extractErr(err))
     } finally {
       setTaskDeletePending(false)
+    }
+  }
+
+  async function handleOpenDiagnostics() {
+    setDiagOpen(true)
+    setDiagLoading(true)
+    setDiagResult(null)
+    setDiagError(null)
+    try {
+      const preview = await previewDiagnosticsArchive()
+      setDiagPreview(preview)
+    } catch (err) {
+      setDiagError(extractErr(err))
+    } finally {
+      setDiagLoading(false)
+    }
+  }
+
+  async function handleExportDiagnostics() {
+    if (diagExporting) return
+    setDiagExporting(true)
+    setDiagError(null)
+    try {
+      const res = await exportDiagnosticsArchive()
+      setDiagResult(res)
+      setStatusMessage(`Архив диагностики сохранён: ${res.path}`)
+    } catch (err) {
+      setDiagError(extractErr(err))
+    } finally {
+      setDiagExporting(false)
+    }
+  }
+
+  async function handleCheckUpdates() {
+    if (checkingUpdate) return
+    setCheckingUpdate(true)
+    setBannerError(null)
+    try {
+      const res = await checkForUpdates()
+      setUpdateResult(res)
+      setUpdateOpen(true)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    } finally {
+      setCheckingUpdate(false)
+    }
+  }
+
+  async function handleInstallUpdate() {
+    if (installingUpdate) return
+    setInstallingUpdate(true)
+    setBannerError(null)
+    try {
+      await installAppUpdate()
+    } catch (err) {
+      setUpdateOpen(false)
+      setBannerError(extractErr(err))
+    } finally {
+      setInstallingUpdate(false)
     }
   }
 
@@ -1035,7 +1143,7 @@ export default function App() {
                     : 'bg-muted-foreground',
               )}
             />
-            <span className="truncate text-sm font-medium">
+            <span className="truncate text-sm font-medium" aria-live="polite">
               {connection.connected
                 ? `Подключено · ${connection.serverName ?? ''}`
                 : connection.killSwitchActive
@@ -2175,14 +2283,30 @@ export default function App() {
                 />
                 <SettingRow
                   title="Автоматически проверять обновления"
-                  desc={`Текущая версия: v${appInfo.version}`}
+                  desc={
+                    updateResult?.updateAvailable && updateResult.latestVersion
+                      ? `Текущая: v${appInfo.version} · Доступна v${updateResult.latestVersion}`
+                      : `Текущая версия: v${appInfo.version} (${appInfo.isPortable ? 'Portable' : 'Installer'})`
+                  }
                   checked={prefs.autoCheckUpdates}
                   onChange={(v) => updatePrefs((prev) => ({ ...prev, autoCheckUpdates: v }))}
                 />
-                <div className="flex justify-end pt-1">
-                  <Button variant="outline" size="sm" disabled>
-                    <RefreshCw />
-                    Проверить обновления
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  {updateResult?.updateAvailable && updateResult.latestVersion ? (
+                    <Badge variant="default">Доступна v{updateResult.latestVersion}</Badge>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">
+                      {updateResult?.message ?? ''}
+                    </span>
+                  )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={checkingUpdate}
+                    onClick={() => void handleCheckUpdates()}
+                  >
+                    <RefreshCw className={cn(checkingUpdate && 'animate-spin')} />
+                    {checkingUpdate ? 'Проверка…' : 'Проверить обновления'}
                   </Button>
                 </div>
               </div>
@@ -2218,7 +2342,11 @@ export default function App() {
                 >
                   Очистить
                 </Button>
-                <Button variant="outline" size="sm" disabled>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handleOpenDiagnostics()}
+                >
                   <Archive />
                   Собрать архив (.zip)
                 </Button>
@@ -2314,8 +2442,170 @@ export default function App() {
               Оставить
             </Button>
             <Button disabled={taskDeletePending} onClick={() => void handleConfirmRemoveTask()}>
-              {taskDeletePending ? 'Ожидание UAC...' : 'Удалить задачу (UAC)'}
+              {taskDeletePending ? 'Ожидание UAC…' : 'Удалить задачу (UAC)'}
             </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Diagnostics Archive Preview & Export Dialog */}
+      <Dialog open={diagOpen} onOpenChange={setDiagOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Архив диагностики (.zip)</DialogTitle>
+            <DialogDescription>
+              Проверьте состав файлов перед сохранением. Все ключи, адреса серверов, SNI, URL
+              подписок, локальные IP и MAC-адреса маскируются автоматически.
+            </DialogDescription>
+          </DialogHeader>
+
+          {diagLoading ? (
+            <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" />
+              Подготовка предпросмотра архива…
+            </div>
+          ) : diagPreview ? (
+            <div className="flex flex-col gap-3">
+              {!diagPreview.debugEnabled ? (
+                <div className="flex items-start gap-2 rounded-lg border border-border-strong bg-elevated p-2.5 text-xs text-muted-foreground">
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+                  <span>
+                    Режим Debug сейчас выключен. Если вы воспроизводите ошибку подключения, сначала
+                    включите Debug и повторите подключение, чтобы в архив попал подробный вывод
+                    Xray.
+                  </span>
+                </div>
+              ) : null}
+
+              <div className="flex flex-col divide-y divide-border rounded-xl border border-border bg-background">
+                {diagPreview.files.map((file) => (
+                  <div
+                    key={file.name}
+                    className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-col gap-0.5">
+                      <span className="font-mono-num font-medium text-foreground">{file.name}</span>
+                      <span className="text-muted-foreground">{file.description}</span>
+                    </div>
+                    <span className="shrink-0 font-mono-num text-muted-foreground">
+                      {formatBytes(file.sizeBytes)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-start gap-2 rounded-lg border border-[rgba(251,191,36,0.3)] bg-elevated p-2.5 text-xs text-muted-foreground">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+                <span>{diagPreview.warning}</span>
+              </div>
+
+              <div className="truncate font-mono-num text-xs text-muted-foreground">
+                Путь: {diagResult?.path ?? diagPreview.suggestedPath}
+              </div>
+
+              {diagResult ? (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-turq-border bg-turq-soft px-3 py-2 text-xs text-turq-text">
+                  <span>
+                    Сохранено ({diagResult.fileCount} файлов, {formatBytes(diagResult.sizeBytes)})
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void revealDiagnosticsArchive(diagResult.path)}
+                  >
+                    <FolderOpen />
+                    Показать в Проводнике
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {diagError ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+            >
+              {diagError}
+            </div>
+          ) : null}
+
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setDiagOpen(false)}>
+              Закрыть
+            </Button>
+            <Button
+              disabled={diagLoading || diagExporting || !diagPreview}
+              onClick={() => void handleExportDiagnostics()}
+            >
+              <Archive />
+              {diagExporting ? 'Сохранение…' : 'Сохранить .zip'}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* App Updates Dialog */}
+      <Dialog open={updateOpen} onOpenChange={setUpdateOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {updateResult?.updateAvailable
+                ? `Доступна версия v${updateResult.latestVersion ?? ''}`
+                : 'Проверка обновлений'}
+            </DialogTitle>
+            <DialogDescription>
+              Текущая версия: v{updateResult?.currentVersion ?? appInfo.version} (
+              {appInfo.isPortable ? 'Portable' : 'Installer'}).
+            </DialogDescription>
+          </DialogHeader>
+
+          {updateResult?.updateAvailable ? (
+            <div className="flex flex-col gap-3">
+              {updateResult.releaseNotes ? (
+                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-xl border border-border bg-background p-3 text-xs text-muted-foreground">
+                  {updateResult.releaseNotes}
+                </div>
+              ) : null}
+              <p className="text-xs text-muted-foreground">
+                {updateResult.canAutoInstall
+                  ? 'Обновление подписано Ed25519. Перед запуском установщика Noctis автоматически отключит туннель и вернёт прокси.'
+                  : updateResult.isPortable
+                    ? 'В Portable-режиме скачайте свежий .zip из GitHub Releases и замените файлы, сохранив папку data\\.'
+                    : 'Скачайте свежий установщик со страницы GitHub Releases.'}
+              </p>
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              {updateResult?.message ?? 'Установлена актуальная версия Noctis.'}
+            </p>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setUpdateOpen(false)}>
+              Закрыть
+            </Button>
+            {updateResult ? (
+              <Button
+                variant={updateResult.canAutoInstall ? 'outline' : 'default'}
+                onClick={() =>
+                  void openReleasePage(updateResult.downloadUrl ?? updateResult.releaseUrl)
+                }
+              >
+                <ExternalLink />
+                {updateResult.downloadUrl && updateResult.updateAvailable
+                  ? updateResult.isPortable
+                    ? 'Скачать Portable (.zip)'
+                    : 'Скачать с GitHub'
+                  : 'Открыть GitHub Releases'}
+              </Button>
+            ) : null}
+            {updateResult?.updateAvailable && updateResult.canAutoInstall ? (
+              <Button disabled={installingUpdate} onClick={() => void handleInstallUpdate()}>
+                <Download />
+                {installingUpdate ? 'Установка…' : 'Установить обновление'}
+              </Button>
+            ) : null}
           </div>
         </DialogContent>
       </Dialog>
