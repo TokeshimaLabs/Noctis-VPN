@@ -164,7 +164,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ startsWith(github.ref_name, 'v0.') && format('Noctis {0} Beta', github.ref_name) || format('Noctis {0}', github.ref_name) }}
-          prerelease: ${{ startsWith(github.ref_name, 'v0.') }}
+          prerelease: false
           generate_release_notes: true
           files: |
             release-artifacts/*
