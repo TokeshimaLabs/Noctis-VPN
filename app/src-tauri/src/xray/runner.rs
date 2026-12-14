@@ -1,13 +1,14 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{hash_map::RandomState, HashMap, VecDeque},
+    hash::{BuildHasher, Hasher},
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -544,15 +545,25 @@ impl XrayManager {
     }
 }
 
+fn random_probe_password() -> String {
+    let a = RandomState::new().build_hasher().finish();
+    let b = RandomState::new().build_hasher().finish();
+    format!("{a:016x}{b:016x}")
+}
+
 /// Measures true `Real Delay` (ms) for all servers in an isolated temporary `xray.exe` process
-/// without disturbing the user's active connection. Uses a warmed HTTP/1.1 keep-alive `HEAD /generate_204`
-/// over the encrypted tunnel so the reported delay reflects real single-RTT latency rather than
-/// cold-start DNS + outer/inner TLS handshakes.
+/// without disturbing the user's active connection. Uses a 16-worker queue with a strict 12s
+/// overall deadline, random per-run SOCKS5 credentials, and a warmed HTTP/1.1 keep-alive
+/// `HEAD /generate_204` over the encrypted tunnel so all numeric values represent consistent
+/// single-RTT latency.
 pub fn probe_real_delays(
     data_dir: &Path,
     resource_dir: Option<&Path>,
     servers: &[ServerProfile],
 ) -> Result<HashMap<String, i32>, String> {
+    const PROBE_OVERALL_DEADLINE: Duration = Duration::from_secs(12);
+    const MAX_PROBE_WORKERS: usize = 16;
+
     if servers.is_empty() {
         return Ok(HashMap::new());
     }
@@ -560,17 +571,19 @@ pub fn probe_real_delays(
     let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
     let xray_bin = resolve_xray_binary()?;
     let socks_port = pick_free_local_port()?;
-    let (cfg, tag_map) = build_delay_probe_config(servers, socks_port);
+    let probe_pass = random_probe_password();
+    let (cfg, tag_map) = build_delay_probe_config(servers, socks_port, &probe_pass);
     if tag_map.is_empty() {
         return Ok(HashMap::new());
     }
 
+    let overall_deadline = Instant::now() + PROBE_OVERALL_DEADLINE;
     let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
     let (mut child, job) = spawn_xray_with_stdin(&xray_bin, &geo_dir, &cfg_json)?;
 
     // Wait for temporary Xray SOCKS5 inbound to accept local connections (up to 2.5s).
     let listen_addr: SocketAddr = ([127, 0, 0, 1], socks_port).into();
-    let ready_deadline = Instant::now() + Duration::from_millis(2500);
+    let ready_deadline = (Instant::now() + Duration::from_millis(2500)).min(overall_deadline);
     let mut ready = false;
     while Instant::now() < ready_deadline {
         if let Ok(Some(_)) = child.try_wait() {
@@ -583,34 +596,61 @@ pub fn probe_real_delays(
         thread::sleep(Duration::from_millis(40));
     }
 
-    let mut results: HashMap<String, i32> = HashMap::new();
+    let results = Arc::new(Mutex::new(HashMap::<String, i32>::new()));
+    let mut handles = Vec::new();
     if ready {
-        for chunk in tag_map.chunks(16) {
-            let mut handles = Vec::with_capacity(chunk.len());
-            for (tag, server_id) in chunk {
-                let tag = tag.clone();
-                let server_id = server_id.clone();
-                handles.push(thread::spawn(move || {
-                    let ms = measure_socks5_http_rtt(listen_addr, &tag).unwrap_or(-1);
-                    (server_id, ms)
-                }));
-            }
-            for h in handles {
-                if let Ok((id, ms)) = h.join() {
-                    results.insert(id, ms);
-                }
-            }
-        }
-    }
+        let total = tag_map.len();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let queue = Arc::new(Mutex::new(VecDeque::from(tag_map.clone())));
+        let pass = Arc::new(probe_pass);
+        let worker_count = total.min(MAX_PROBE_WORKERS);
 
-    for (_, server_id) in &tag_map {
-        results.entry(server_id.clone()).or_insert(-1);
+        for _ in 0..worker_count {
+            let queue_c = Arc::clone(&queue);
+            let results_c = Arc::clone(&results);
+            let completed_c = Arc::clone(&completed);
+            let pass_c = Arc::clone(&pass);
+            handles.push(thread::spawn(move || loop {
+                if Instant::now() >= overall_deadline {
+                    break;
+                }
+                let next = {
+                    let mut q = queue_c.lock().unwrap_or_else(|e| e.into_inner());
+                    q.pop_front()
+                };
+                let Some((tag, server_id)) = next else {
+                    break;
+                };
+                let ms = measure_socks5_http_rtt(listen_addr, &tag, &pass_c, overall_deadline)
+                    .unwrap_or(-1);
+                results_c
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(server_id, ms);
+                completed_c.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+
+        // Enforce the overall deadline: killing temporary xray.exe closes local sockets so
+        // any blocked worker threads exit immediately rather than hanging past the deadline.
+        while completed.load(Ordering::Relaxed) < total && Instant::now() < overall_deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     let _ = child.kill();
     let _ = child.wait();
     drop(job);
-    Ok(results)
+
+    for h in handles {
+        let _ = h.join();
+    }
+
+    let mut final_results = results.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (_, server_id) in &tag_map {
+        final_results.entry(server_id.clone()).or_insert(-1);
+    }
+    Ok(final_results)
 }
 
 fn read_http_head_status(stream: &mut TcpStream) -> Option<u16> {
@@ -632,14 +672,26 @@ fn read_http_head_status(stream: &mut TcpStream) -> Option<u16> {
     code_str.parse::<u16>().ok()
 }
 
-fn measure_socks5_http_rtt(proxy_addr: SocketAddr, user: &str) -> Option<i32> {
+fn measure_socks5_http_rtt(
+    proxy_addr: SocketAddr,
+    user: &str,
+    pass: &str,
+    overall_deadline: Instant,
+) -> Option<i32> {
     const TARGET_HOST: &str = "cp.cloudflare.com";
     const TARGET_PORT: u16 = 80;
 
-    let mut stream = TcpStream::connect_timeout(&proxy_addr, Duration::from_secs(2)).ok()?;
+    let remaining = overall_deadline.checked_duration_since(Instant::now())?;
+    if remaining < Duration::from_millis(200) {
+        return None;
+    }
+    let io_timeout = remaining.min(Duration::from_secs(4));
+
+    let mut stream =
+        TcpStream::connect_timeout(&proxy_addr, io_timeout.min(Duration::from_secs(2))).ok()?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
 
     // 1. SOCKS5 greeting (method 0x02 = username/password).
     stream.write_all(&[0x05, 0x01, 0x02]).ok()?;
@@ -651,12 +703,13 @@ fn measure_socks5_http_rtt(proxy_addr: SocketAddr, user: &str) -> Option<i32> {
 
     // 2. RFC 1929 username/password subnegotiation.
     let ubytes = user.as_bytes();
-    let mut auth = Vec::with_capacity(4 + ubytes.len());
+    let pbytes = pass.as_bytes();
+    let mut auth = Vec::with_capacity(3 + ubytes.len() + pbytes.len());
     auth.push(0x01);
     auth.push(ubytes.len() as u8);
     auth.extend_from_slice(ubytes);
-    auth.push(1);
-    auth.push(b'n');
+    auth.push(pbytes.len() as u8);
+    auth.extend_from_slice(pbytes);
     stream.write_all(&auth).ok()?;
     let mut auth_resp = [0u8; 2];
     stream.read_exact(&mut auth_resp).ok()?;
@@ -696,7 +749,8 @@ fn measure_socks5_http_rtt(proxy_addr: SocketAddr, user: &str) -> Option<i32> {
     }
 
     // 4. First HEAD warms up the outer VPN tunnel and remote target socket.
-    let warmup_start = Instant::now();
+    let rem_before_warmup = overall_deadline.checked_duration_since(Instant::now())?;
+    let _ = stream.set_read_timeout(Some(rem_before_warmup.min(Duration::from_secs(4))));
     stream
         .write_all(
             b"HEAD /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: keep-alive\r\n\r\n",
@@ -706,27 +760,22 @@ fn measure_socks5_http_rtt(proxy_addr: SocketAddr, user: &str) -> Option<i32> {
     if !(200..400).contains(&status1) {
         return None;
     }
-    let warmup_ms = warmup_start
-        .elapsed()
-        .as_millis()
-        .clamp(1, i32::MAX as u128) as i32;
 
-    // 5. Second HEAD on the same keep-alive stream measures true single-RTT delay through the tunnel.
+    // 5. Second HEAD on the same keep-alive stream measures true single-RTT delay.
+    // Never fall back to cold warmup timing so all numeric values in the table stay comparable.
+    let rem_before_rtt = overall_deadline.checked_duration_since(Instant::now())?;
+    let _ = stream.set_read_timeout(Some(rem_before_rtt.min(Duration::from_secs(4))));
     let rtt_start = Instant::now();
-    if stream
+    stream
         .write_all(
             b"HEAD /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nConnection: close\r\n\r\n",
         )
-        .is_ok()
-    {
-        if let Some(status2) = read_http_head_status(&mut stream) {
-            if (200..400).contains(&status2) {
-                return Some(rtt_start.elapsed().as_millis().clamp(1, i32::MAX as u128) as i32);
-            }
-        }
+        .ok()?;
+    let status2 = read_http_head_status(&mut stream)?;
+    if !(200..400).contains(&status2) {
+        return None;
     }
-
-    Some(warmup_ms)
+    Some(rtt_start.elapsed().as_millis().clamp(1, i32::MAX as u128) as i32)
 }
 
 pub fn resolve_xray_binary() -> Result<PathBuf, String> {

@@ -14,7 +14,9 @@ use crate::{store::RoutingPreset, XRAY_PINNED_VERSION};
 const BUNDLED_VERSION_MARKER: &str = ".bundled-version";
 const GEO_META_FILE: &str = ".geo-meta.json";
 const MAX_GEO_FILE_BYTES: usize = 150 * 1024 * 1024;
-const GEO_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
+const GEO_CONNECT_TIMEOUT_SECS: u64 = 15;
+const GEO_RESPONSE_TIMEOUT_SECS: u64 = 30;
+const GEO_BODY_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,7 +191,9 @@ pub fn update_geo_databases(
     };
 
     let mut cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(GEO_DOWNLOAD_TIMEOUT_SECS)));
+        .timeout_connect(Some(Duration::from_secs(GEO_CONNECT_TIMEOUT_SECS)))
+        .timeout_recv_response(Some(Duration::from_secs(GEO_RESPONSE_TIMEOUT_SECS)))
+        .timeout_recv_body(Some(Duration::from_secs(GEO_BODY_TIMEOUT_SECS)));
     if let Some(port) = socks_proxy_port {
         let proxy = ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))
             .map_err(|e| format!("Не удалось настроить SOCKS5 для загрузки geo-баз: {e}"))?;

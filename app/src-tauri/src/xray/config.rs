@@ -410,10 +410,12 @@ fn build_dns_routing_rule(dns_addr: &str, outbound_tag: &str) -> Option<Value> {
 }
 
 /// Builds an isolated temporary Xray config with a single authenticated local SOCKS5 inbound
-/// (`user: "p-{idx}"` -> outbound `p-{idx}`) for warmed HTTP/1.1 keep-alive Real Delay probing.
+/// (`user: "p-{idx}"`, random per-run `probe_pass` -> outbound `p-{idx}`) for warmed HTTP/1.1
+/// keep-alive Real Delay probing.
 pub fn build_delay_probe_config(
     servers: &[ServerProfile],
     socks_port: u16,
+    probe_pass: &str,
 ) -> (Value, Vec<(String, String)>) {
     let mut outbounds: Vec<Value> = Vec::with_capacity(servers.len() + 1);
     let mut accounts: Vec<Value> = Vec::with_capacity(servers.len());
@@ -426,7 +428,7 @@ pub fn build_delay_probe_config(
             obj.insert("tag".to_string(), Value::String(tag.clone()));
             strip_external_outbound_refs(&mut obj);
             outbounds.push(Value::Object(obj));
-            accounts.push(json!({ "user": tag, "pass": "n" }));
+            accounts.push(json!({ "user": tag, "pass": probe_pass }));
             rules.push(json!({
                 "inboundTag": ["probe-in"],
                 "user": [tag],
@@ -632,7 +634,8 @@ mod tests {
             }))
         );
 
-        let (probe_cfg, _) = build_delay_probe_config(&[srv_vision, srv_xhttp], 19002);
+        let (probe_cfg, _) =
+            build_delay_probe_config(&[srv_vision, srv_xhttp], 19002, "test-random-pass");
 
         for (name, cfg) in [
             ("main", main_cfg),

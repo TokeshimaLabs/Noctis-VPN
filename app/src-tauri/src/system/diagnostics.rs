@@ -87,11 +87,18 @@ fn is_sensitive_key(key: &str) -> bool {
         .any(|k| k.eq_ignore_ascii_case(key))
 }
 
+fn is_json_only_sensitive_key(key: &str) -> bool {
+    // Mask transport paths/serviceName in JSON, but avoid global text replacement in logs
+    // (common values like "grpc" or "/ws" would otherwise redact diagnostic log lines).
+    key.eq_ignore_ascii_case("serviceName") || key.eq_ignore_ascii_case("path")
+}
+
 fn collect_secrets_from_value(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::Object(map) => {
             for (k, v) in map {
-                let sensitive = is_sensitive_key(k) || k.eq_ignore_ascii_case("id");
+                let sensitive = (is_sensitive_key(k) && !is_json_only_sensitive_key(k))
+                    || k.eq_ignore_ascii_case("id");
                 if sensitive {
                     if let Some(s) = v.as_str() {
                         let trimmed = s.trim();
