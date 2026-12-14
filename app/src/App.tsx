@@ -3,8 +3,6 @@ import {
   Activity,
   AlertTriangle,
   Archive,
-  ArrowDown,
-  ArrowUp,
   Check,
   ClipboardPaste,
   Download,
@@ -12,24 +10,19 @@ import {
   Folder,
   FolderOpen,
   GitFork,
-  Link2,
   Loader2,
   Monitor,
   Moon,
   Plus,
-  Power,
   RefreshCw,
   Server,
   Settings,
-  ShieldAlert,
-  ShieldCheck,
   Sun,
   Terminal,
-  Trash2,
 } from 'lucide-react'
 import { NoctisLogo } from '@/components/NoctisLogo'
 import { ProcessChipList } from '@/components/ProcessChipList'
-import { ProtocolBadges } from '@/components/ProtocolBadges'
+import { SettingRow } from '@/components/SettingRow'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -48,14 +41,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
-import {
-  formatBytes,
-  formatDuration,
-  formatExpireDate,
-  formatLogTime,
-  formatSpeed,
-} from '@/lib/format'
+import { ConnectView } from '@/components/views/ConnectView'
+import { LogsView } from '@/components/views/LogsView'
+import { RoutingView } from '@/components/views/RoutingView'
+import { ServersView } from '@/components/views/ServersView'
+import { SettingsView } from '@/components/views/SettingsView'
+import { formatBytes } from '@/lib/format'
 import {
   DEFAULT_PREFS,
   EMPTY_CONNECTION,
@@ -92,7 +83,6 @@ import type {
   DiagnosticsExportResult,
   DiagnosticsPreview,
   DomainStrategy,
-  GeoSource,
   GeoTagIssue,
   LogEntry,
   Preferences,
@@ -108,7 +98,6 @@ import type {
 import { cn } from '@/lib/utils'
 
 type TabId = 'connect' | 'servers' | 'routing' | 'settings' | 'logs'
-type LogLevelFilter = 'ALL' | 'INFO' | 'WARN' | 'ERROR' | 'DEBUG'
 type ProcKindFilter = 'all' | 'app' | 'service'
 
 const NAV_ITEMS: { id: TabId; label: string; icon: typeof Activity }[] = [
@@ -145,11 +134,9 @@ export default function App() {
     Array.from({ length: SPARKLINE_POINTS }, () => 0),
   )
   const [logs, setLogs] = useState<LogEntry[]>([])
-  const [logFilter, setLogFilter] = useState<LogLevelFilter>('ALL')
-  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: '0.2.1',
+    version: '0.3.3',
     xrayVersion: 'v26.11.9',
     isPortable: false,
     isElevated: false,
@@ -170,8 +157,8 @@ export default function App() {
   const [geoIssues, setGeoIssues] = useState<GeoTagIssue[]>([])
 
   const dirtyRef = useRef(false)
+  const saveSeqRef = useRef(0)
   const latestPrefsRef = useRef(prefs)
-  const logsEndRef = useRef<HTMLDivElement | null>(null)
 
   // String drafts for validated inputs (commit onBlur/Enter, revert on Escape)
   const [socksDraft, setSocksDraft] = useState(String(DEFAULT_PREFS.socksPort))
@@ -232,33 +219,39 @@ export default function App() {
     let unlisten: (() => void) | null = null
     let cancelled = false
 
-    void getBootstrapState().then((boot) => {
-      if (cancelled) return
-      setAppInfo(boot.info)
-      setPrefs(boot.prefs)
-      setServers(boot.servers)
-      setSubscriptions(boot.subscriptions)
-      setActiveServerId(boot.activeServerId)
-      setConnection(boot.connection)
-      setTraffic(boot.traffic)
-      setLogs(boot.logs)
-      setSocksDraft(String(boot.prefs.socksPort))
-      setHttpDraft(String(boot.prefs.httpPort))
-      setMtuDraft(String(boot.prefs.tunMtu))
-      setTunNameDraft(boot.prefs.tunName)
-      setRemoteDnsDraft(boot.prefs.dns.remoteDns)
-      setDirectDnsDraft(boot.prefs.dns.directDns)
-      setLanUserDraft(boot.prefs.lanUser)
-      setLanPassDraft(boot.prefs.lanPass)
-      if (boot.servers.length > 0) {
-        setStatusMessage(
-          boot.connection.connected
-            ? `Подключено (${modeLabel(boot.connection.proxyMode)}).`
-            : 'Готов к подключению.',
-        )
-      }
-      setReady(true)
-    })
+    void getBootstrapState()
+      .then((boot) => {
+        if (cancelled) return
+        setAppInfo(boot.info)
+        setPrefs(boot.prefs)
+        setServers(boot.servers)
+        setSubscriptions(boot.subscriptions)
+        setActiveServerId(boot.activeServerId)
+        setConnection(boot.connection)
+        setTraffic(boot.traffic)
+        setLogs(boot.logs)
+        setSocksDraft(String(boot.prefs.socksPort))
+        setHttpDraft(String(boot.prefs.httpPort))
+        setMtuDraft(String(boot.prefs.tunMtu))
+        setTunNameDraft(boot.prefs.tunName)
+        setRemoteDnsDraft(boot.prefs.dns.remoteDns)
+        setDirectDnsDraft(boot.prefs.dns.directDns)
+        setLanUserDraft(boot.prefs.lanUser)
+        setLanPassDraft(boot.prefs.lanPass)
+        if (boot.servers.length > 0) {
+          setStatusMessage(
+            boot.connection.connected
+              ? `Подключено (${modeLabel(boot.connection.proxyMode)}).`
+              : 'Готов к подключению.',
+          )
+        }
+        setReady(true)
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setBannerError(`Не удалось загрузить состояние приложения: ${extractErr(err)}`)
+        }
+      })
 
     void subscribeCoreEvents({
       onConnection: (status) => {
@@ -285,13 +278,19 @@ export default function App() {
           return next.length > 500 ? next.slice(next.length - 500) : next
         })
       },
-    }).then((fn) => {
-      if (cancelled) {
-        fn()
-      } else {
-        unlisten = fn
-      }
     })
+      .then((fn) => {
+        if (cancelled) {
+          fn()
+        } else {
+          unlisten = fn
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setBannerError(`Ошибка подписки на события ядра: ${extractErr(err)}`)
+        }
+      })
 
     return () => {
       cancelled = true
@@ -299,18 +298,19 @@ export default function App() {
     }
   }, [])
 
-  // Keep ref synced for flush-on-unload without touching refs during render
   useEffect(() => {
     latestPrefsRef.current = prefs
   }, [prefs])
 
-  // Debounced preferences persistence + immediate flush on window unload
+  // Debounced preferences persistence with monotonic sequence guard against out-of-order responses
   useEffect(() => {
     if (!ready || !dirtyRef.current) return
     const timer = window.setTimeout(() => {
       dirtyRef.current = false
+      const seq = ++saveSeqRef.current
       void savePreferences(prefs)
         .then((nextConn) => {
+          if (seq !== saveSeqRef.current) return
           setBannerError(nextConn.error ?? null)
           setConnection(nextConn)
           if (nextConn.needsElevatedTaskRemoval) {
@@ -318,6 +318,7 @@ export default function App() {
           }
         })
         .catch((err: unknown) => {
+          if (seq !== saveSeqRef.current) return
           setBannerError(extractErr(err))
         })
     }, 300)
@@ -328,21 +329,12 @@ export default function App() {
     const flushOnExit = () => {
       if (dirtyRef.current) {
         dirtyRef.current = false
-        void savePreferences(latestPrefsRef.current)
+        void savePreferences(latestPrefsRef.current).catch(() => {})
       }
     }
     window.addEventListener('beforeunload', flushOnExit)
     return () => window.removeEventListener('beforeunload', flushOnExit)
   }, [])
-
-  // Session duration ticker when connected
-  useEffect(() => {
-    if (!connection.connected) return
-    const id = window.setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000))
-    }, 1000)
-    return () => window.clearInterval(id)
-  }, [connection.connected])
 
   // Theme application
   useEffect(() => {
@@ -389,7 +381,16 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'v') return
-      if (importOpen || subOpen || ruleModalOpen || uacOpen || taskDeleteOpen || diagOpen || updateOpen) return
+      if (
+        importOpen ||
+        subOpen ||
+        ruleModalOpen ||
+        uacOpen ||
+        taskDeleteOpen ||
+        diagOpen ||
+        updateOpen
+      )
+        return
       const el = document.activeElement
       if (
         el &&
@@ -400,31 +401,28 @@ export default function App() {
         return
       }
       if (!navigator.clipboard?.readText) return
-      void navigator.clipboard.readText().then((clip) => {
-        const text = clip.trim()
-        if (!text) return
-        setImportText(text)
-        setImportFeedback(null)
-        setImportOpen(true)
-      })
+      void navigator.clipboard
+        .readText()
+        .then((clip) => {
+          const text = clip.trim()
+          if (!text) return
+          setImportText(text)
+          setImportFeedback(null)
+          setImportOpen(true)
+        })
+        .catch(() => {
+          // Clipboard may hold non-text data or deny permission; ignore silently.
+        })
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [importOpen, subOpen, ruleModalOpen, uacOpen, taskDeleteOpen, diagOpen, updateOpen])
-
-  // Auto-scroll logs when viewing Logs tab
-  useEffect(() => {
-    if (tab === 'logs') {
-      logsEndRef.current?.scrollIntoView({ behavior: 'auto' })
-    }
-  }, [tab, logs.length])
 
   const activePreset = useMemo(
     () => prefs.presets.find((p) => p.id === prefs.activePresetId) ?? prefs.presets[0],
     [prefs.presets, prefs.activePresetId],
   )
 
-  // Validate geosite:/geoip: tags in the active preset against actual .dat files
   useEffect(() => {
     if (!ready || !activePreset) return
     let cancelled = false
@@ -459,11 +457,6 @@ export default function App() {
     return servers.filter((s) => s.subscriptionId === serverFilter)
   }, [servers, serverFilter])
 
-  const filteredLogs = useMemo(() => {
-    if (logFilter === 'ALL') return logs
-    return logs.filter((l) => l.level === logFilter)
-  }, [logs, logFilter])
-
   const filteredProcCandidates = useMemo(() => {
     const q = procSearch.trim().toLowerCase()
     return procCandidates.filter((c) => {
@@ -482,6 +475,14 @@ export default function App() {
     setPrefs(updater)
   }
 
+  function clearFieldError(...keys: string[]) {
+    setFieldErrors((prev) => {
+      const next = { ...prev }
+      for (const k of keys) delete next[k]
+      return next
+    })
+  }
+
   function commitPort(field: 'socksPort' | 'httpPort', raw: string) {
     const trimmed = raw.trim()
     const parsed = Number(trimmed)
@@ -495,12 +496,7 @@ export default function App() {
       setFieldErrors((prev) => ({ ...prev, [field]: 'SOCKS5 и HTTP порты не могут совпадать.' }))
       return
     }
-    setFieldErrors((prev) => {
-      const next = { ...prev }
-      delete next.socksPort
-      delete next.httpPort
-      return next
-    })
+    clearFieldError('socksPort', 'httpPort')
     if (prefs[field] !== parsed) {
       updatePrefs((prev) => ({ ...prev, [field]: parsed }))
     }
@@ -514,11 +510,7 @@ export default function App() {
       setFieldErrors((prev) => ({ ...prev, tunMtu: 'MTU должен быть от 576 до 65535.' }))
       return
     }
-    setFieldErrors((prev) => {
-      const next = { ...prev }
-      delete next.tunMtu
-      return next
-    })
+    clearFieldError('tunMtu')
     if (prefs.tunMtu !== parsed) {
       updatePrefs((prev) => ({ ...prev, tunMtu: parsed }))
     }
@@ -533,11 +525,7 @@ export default function App() {
       }))
       return
     }
-    setFieldErrors((prev) => {
-      const next = { ...prev }
-      delete next.tunName
-      return next
-    })
+    clearFieldError('tunName')
     if (prefs.tunName !== trimmed) {
       updatePrefs((prev) => ({ ...prev, tunName: trimmed }))
     }
@@ -552,11 +540,7 @@ export default function App() {
       }))
       return
     }
-    setFieldErrors((prev) => {
-      const next = { ...prev }
-      delete next[field]
-      return next
-    })
+    clearFieldError(field)
     if (prefs.dns[field] !== trimmed) {
       updatePrefs((prev) => ({ ...prev, dns: { ...prev.dns, [field]: trimmed } }))
     }
@@ -573,11 +557,7 @@ export default function App() {
       }))
       return
     }
-    setFieldErrors((prev) => {
-      const next = { ...prev }
-      delete next.lanAuth
-      return next
-    })
+    clearFieldError('lanAuth')
     if (prefs.lanUser !== user || prefs.lanPass !== passRaw) {
       updatePrefs((prev) => ({ ...prev, lanUser: user, lanPass: passRaw }))
     }
@@ -598,14 +578,18 @@ export default function App() {
     updatePrefs((prev) => ({ ...prev, proxyMode: mode }))
   }
 
+  async function flushDirtyPrefs() {
+    if (!dirtyRef.current) return
+    dirtyRef.current = false
+    saveSeqRef.current += 1
+    await savePreferences(prefs)
+  }
+
   async function handleConfirmUac() {
     if (uacPending) return
     setUacPending(true)
     try {
-      if (dirtyRef.current) {
-        dirtyRef.current = false
-        await savePreferences(prefs)
-      }
+      await flushDirtyPrefs()
       const approved = await relaunchAsAdmin(uacActivateTun)
       if (!approved) {
         setUacOpen(false)
@@ -671,6 +655,14 @@ export default function App() {
     }
   }
 
+  async function handleRevealDiagnostics(path: string) {
+    try {
+      await revealDiagnosticsArchive(path)
+    } catch (err) {
+      setDiagError(extractErr(err))
+    }
+  }
+
   async function handleCheckUpdates() {
     if (checkingUpdate) return
     setCheckingUpdate(true)
@@ -700,6 +692,14 @@ export default function App() {
     }
   }
 
+  async function handleOpenReleasePage(url: string) {
+    try {
+      await openReleasePage(url)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    }
+  }
+
   async function handleToggleConnection() {
     if (connecting) return
     if (!connection.connected && prefs.proxyMode === 'tun' && !appInfo.isElevated) {
@@ -710,10 +710,7 @@ export default function App() {
     setConnecting(true)
     setBannerError(null)
     try {
-      if (dirtyRef.current) {
-        dirtyRef.current = false
-        await savePreferences(prefs)
-      }
+      await flushDirtyPrefs()
       if (connection.connected) {
         const next = await disconnectCore()
         setConnection(next)
@@ -726,7 +723,6 @@ export default function App() {
         )
         const next = await connectCore()
         setConnection(next)
-        setNowSec(Math.floor(Date.now() / 1000))
         setStatusMessage(`Подключено: ${next.serverName ?? ''} (${modeLabel(next.proxyMode)}).`)
       }
     } catch (err) {
@@ -834,6 +830,7 @@ export default function App() {
       setSubscriptions(res.subscriptions)
       setServers(res.servers)
       setActiveServerId(res.activeServerId)
+      if (res.connection) setConnection(res.connection)
       if (res.warning) setBannerError(res.warning)
       setStatusMessage(`Подписка обновлена (${res.importedCount} серверов).`)
     } catch (err) {
@@ -884,10 +881,7 @@ export default function App() {
     setUpdatingGeo(true)
     setBannerError(null)
     try {
-      if (dirtyRef.current) {
-        dirtyRef.current = false
-        await savePreferences(prefs)
-      }
+      await flushDirtyPrefs()
       const report = await updateGeoFiles()
       if (activePreset) {
         const activeIssues = await validatePresetGeo(activePreset.id)
@@ -1039,19 +1033,7 @@ export default function App() {
     }))
   }
 
-  const sparklinePoints = useMemo(() => {
-    const max = Math.max(...speedHistory, 1024)
-    return speedHistory
-      .map((val, idx) => {
-        const x = (idx / (SPARKLINE_POINTS - 1)) * 100
-        const y = 26 - (val / max) * 22
-        return `${x.toFixed(1)},${y.toFixed(1)}`
-      })
-      .join(' ')
-  }, [speedHistory])
-
-  const ThemeIcon =
-    prefs.theme === 'dark' ? Moon : prefs.theme === 'light' ? Sun : Monitor
+  const ThemeIcon = prefs.theme === 'dark' ? Moon : prefs.theme === 'light' ? Sun : Monitor
   const formatVer = (v: string) => (v.startsWith('0.') ? `v${v} Beta` : `v${v}`)
   const isBeta = appInfo.version.startsWith('0.')
   const displayVersion = formatVer(appInfo.version)
@@ -1140,7 +1122,6 @@ export default function App() {
 
       {/* Main workspace */}
       <main className="flex min-w-0 flex-1 flex-col">
-        {/* Top bar — exact h-14 height aligned with sidebar header */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-5">
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <span
@@ -1208,7 +1189,6 @@ export default function App() {
           </div>
         </header>
 
-        {/* Startup / Runtime error banner */}
         {appInfo.startupWarning || bannerError ? (
           <div
             role="alert"
@@ -1230,1198 +1210,164 @@ export default function App() {
           </div>
         ) : null}
 
-        {/* View 1: Connect */}
         {tab === 'connect' ? (
-          <section className="flex flex-1 flex-col justify-between gap-6 overflow-y-auto p-6">
-            <div className="flex flex-1 flex-col items-center justify-center gap-5">
-              <div
-                className={cn(
-                  'relative flex size-44 items-center justify-center',
-                  connection.connected && 'core-connected',
-                  connecting && 'core-connecting',
-                )}
-              >
-                <svg
-                  className="pointer-events-none absolute inset-0 size-full -rotate-90"
-                  viewBox="0 0 176 176"
-                  aria-hidden="true"
-                >
-                  <circle
-                    cx="88"
-                    cy="88"
-                    r="75"
-                    fill="none"
-                    stroke="var(--border-subtle)"
-                    strokeWidth="2.5"
-                  />
-                  <circle
-                    cx="88"
-                    cy="88"
-                    r="75"
-                    fill="none"
-                    stroke="var(--turq)"
-                    strokeWidth="3"
-                    strokeLinecap="round"
-                    className="core-ring-progress"
-                  />
-                </svg>
-                <button
-                  type="button"
-                  disabled={connecting}
-                  onClick={() => void handleToggleConnection()}
-                  className={cn(
-                    'btn-tactile flex size-32 flex-col items-center justify-center gap-1.5 rounded-full border bg-card cursor-pointer disabled:opacity-70',
-                    connection.connected
-                      ? 'border-turq-border bg-turq-soft'
-                      : 'border-border-strong hover:border-turq-border',
-                  )}
-                >
-                  {connecting ? (
-                    <Loader2 className="size-8 animate-spin text-turq-text" />
-                  ) : (
-                    <Power
-                      className={cn(
-                        'size-8',
-                        connection.connected ? 'text-turq-text' : 'text-foreground',
-                      )}
-                    />
-                  )}
-                  <span
-                    className={cn(
-                      'text-xs font-medium',
-                      connection.connected ? 'text-turq-text' : 'text-muted-foreground',
-                    )}
-                  >
-                    {connecting
-                      ? 'Запуск...'
-                      : connection.connected
-                        ? 'Отключить'
-                        : 'Подключить'}
-                  </span>
-                </button>
-              </div>
-
-              <div className="flex flex-col items-center gap-2 text-center">
-                <div className="font-mono-num text-2xl font-semibold tracking-tight">
-                  {connection.connected
-                    ? formatDuration(connection.startedAt, nowSec)
-                    : '00:00:00'}
-                </div>
-                <div className="max-w-md text-xs text-muted-foreground">{statusMessage}</div>
-                {!connection.connected && connection.killSwitchActive ? (
-                  <Button
-                    variant="destructive"
-                    size="sm"
-                    onClick={() => void handleReleaseKillSwitch()}
-                  >
-                    <ShieldAlert />
-                    Снять Kill Switch
-                  </Button>
-                ) : null}
-              </div>
-
-              <div className="flex w-full max-w-md items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5">
-                <div className="flex min-w-0 flex-col gap-1">
-                  {activeServer ? (
-                    <>
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium">{activeServer.name}</span>
-                        <ProtocolBadges
-                          protocol={activeServer.protocol}
-                          security={activeServer.security}
-                        />
-                      </div>
-                      <span className="truncate font-mono-num text-xs text-muted-foreground">
-                        {activeServer.address}:{activeServer.port}
-                        {activeServer.pingMs !== null
-                          ? activeServer.pingMs < 0
-                            ? ' · таймаут'
-                            : ` · ${activeServer.pingMs} ms`
-                          : ''}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="text-sm font-medium">Профиль не выбран</span>
-                      <span className="text-xs text-muted-foreground">
-                        Вставьте ссылку vless://, vmess://, trojan://, ss:// или JSON (Ctrl+V)
-                      </span>
-                    </>
-                  )}
-                </div>
-                <Button variant="subtle" size="sm" onClick={() => setTab('servers')}>
-                  Серверы
-                </Button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
-                <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>Трафик</span>
-                  <span className="font-mono-num text-turq-text">
-                    {formatSpeed(traffic.downBps + traffic.upBps)}
-                  </span>
-                </div>
-                <svg
-                  viewBox="0 0 100 28"
-                  preserveAspectRatio="none"
-                  className="h-7 w-full"
-                  aria-hidden="true"
-                >
-                  <polyline
-                    fill="none"
-                    stroke="var(--turq)"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    points={sparklinePoints}
-                  />
-                </svg>
-                <div className="flex items-center justify-between font-mono-num text-xs text-muted-foreground">
-                  <span>↓ {formatBytes(traffic.totalDown)}</span>
-                  <span>↑ {formatBytes(traffic.totalUp)}</span>
-                </div>
-              </div>
-
-              <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
-                <span className="text-xs text-muted-foreground">Маршрутизация</span>
-                <span className="truncate text-sm font-medium">{activePreset.name}</span>
-                <div className="flex items-center justify-between text-xs">
-                  <span className="text-muted-foreground">
-                    Правил: {activePreset.rules.filter((r) => r.enabled).length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setTab('routing')}
-                    className="font-medium text-turq-text hover:underline cursor-pointer"
-                  >
-                    Настроить
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
-                <span className="text-xs text-muted-foreground">Быстрый импорт</span>
-                <span className="text-xs text-muted-foreground">
-                  URI, подписка или сырой Xray JSON
-                </span>
-                <Button
-                  size="sm"
-                  className="w-full"
-                  onClick={() => {
-                    setImportFeedback(null)
-                    setImportOpen(true)
-                  }}
-                >
-                  Вставить конфиг
-                </Button>
-              </div>
-            </div>
-          </section>
+          <ConnectView
+            connection={connection}
+            connecting={connecting}
+            statusMessage={statusMessage}
+            activeServer={activeServer}
+            activePreset={activePreset}
+            traffic={traffic}
+            speedHistory={speedHistory}
+            onToggleConnection={() => void handleToggleConnection()}
+            onReleaseKillSwitch={() => void handleReleaseKillSwitch()}
+            onGoServers={() => setTab('servers')}
+            onGoRouting={() => setTab('routing')}
+            onOpenImport={() => {
+              setImportFeedback(null)
+              setImportOpen(true)
+            }}
+          />
         ) : null}
 
-        {/* View 2: Servers & Subscriptions */}
         {tab === 'servers' ? (
-          <section className="flex flex-1 flex-col gap-4 overflow-y-auto p-6">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-col gap-0.5">
-                <h2 className="text-base font-semibold">Серверы и подписки</h2>
-                <p className="text-xs text-muted-foreground">
-                  Профили VLESS, VMess, Trojan, Shadowsocks, подписки и замер Real Delay.
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={testingDelays || servers.length === 0}
-                  onClick={() => void handleTestDelays()}
-                >
-                  <RefreshCw className={cn(testingDelays && 'animate-spin')} />
-                  {testingDelays ? 'Замер...' : 'Проверить пинг'}
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setSubFeedback(null)
-                    setSubOpen(true)
-                  }}
-                >
-                  <Link2 />
-                  Подписка
-                </Button>
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setImportFeedback(null)
-                    setImportOpen(true)
-                  }}
-                >
-                  <Plus />
-                  Вставить конфиг
-                </Button>
-              </div>
-            </div>
-
-            {subscriptions.length > 0 ? (
-              <div className="flex flex-col gap-2.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      ['all', `Все (${servers.length})`],
-                      [
-                        'manual',
-                        `Вручную (${servers.filter((s) => s.subscriptionId === null).length})`,
-                      ],
-                      ...subscriptions.map(
-                        (sub) =>
-                          [
-                            sub.id,
-                            `${sub.name} (${servers.filter((s) => s.subscriptionId === sub.id).length})`,
-                          ] as const,
-                      ),
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => setServerFilter(id)}
-                      className={cn(
-                        'h-7 rounded-lg border px-2.5 text-xs font-medium cursor-pointer transition-colors',
-                        serverFilter === id
-                          ? 'border-turq-border bg-turq-soft text-turq-text'
-                          : 'border-border bg-card text-muted-foreground hover:text-foreground',
-                      )}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                  {subscriptions.map((sub) => {
-                    const used = (sub.upload ?? 0) + (sub.download ?? 0)
-                    const expireStr = formatExpireDate(sub.expire)
-                    return (
-                      <div
-                        key={sub.id}
-                        className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5"
-                      >
-                        <div className="flex min-w-0 flex-col gap-0.5">
-                          <div className="flex items-center gap-2">
-                            <span className="truncate text-sm font-medium">{sub.name}</span>
-                            <span className="truncate font-mono-num text-xs text-muted-foreground">
-                              {sub.host}
-                            </span>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2 font-mono-num text-xs text-muted-foreground">
-                            {sub.total ? (
-                              <span>
-                                {formatBytes(used)} / {formatBytes(sub.total)}
-                              </span>
-                            ) : null}
-                            {expireStr ? <span>до {expireStr}</span> : null}
-                            {sub.updateIntervalHours ? (
-                              <span>каждые {sub.updateIntervalHours}ч</span>
-                            ) : null}
-                          </div>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                            <span>Через туннель</span>
-                            <Switch
-                              checked={sub.viaTunnel}
-                              onCheckedChange={(v) => void handleToggleSubViaTunnel(sub.id, v)}
-                            />
-                          </label>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            disabled={refreshingSubId !== null}
-                            aria-label={`Обновить подписку ${sub.name}`}
-                            onClick={() => void handleRefreshSubscription(sub.id)}
-                          >
-                            <RefreshCw
-                              className={cn(refreshingSubId === sub.id && 'animate-spin')}
-                            />
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            aria-label={`Удалить подписку ${sub.name}`}
-                            onClick={() => void handleDeleteSubscription(sub.id)}
-                            className="text-muted-foreground hover:text-destructive"
-                          >
-                            <Trash2 />
-                          </Button>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-            ) : null}
-
-            <div className="overflow-hidden rounded-xl border border-border bg-card">
-              <table className="w-full table-fixed border-collapse text-left">
-                <thead>
-                  <tr className="border-b border-border text-xs text-muted-foreground">
-                    <th className="w-[32%] px-4 py-2.5 font-medium">Профиль</th>
-                    <th className="w-[26%] px-3 py-2.5 font-medium">Протокол</th>
-                    <th className="w-[22%] px-3 py-2.5 font-medium">Адрес</th>
-                    <th className="w-[12%] px-3 py-2.5 text-right font-medium">Real Delay</th>
-                    <th className="w-[8%] px-4 py-2.5 text-right font-medium">Удал.</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border text-sm">
-                  {filteredServers.length === 0 ? (
-                    <tr>
-                      <td
-                        colSpan={5}
-                        className="px-4 py-10 text-center text-xs text-muted-foreground"
-                      >
-                        Список серверов пуст. Нажмите «Вставить конфиг» (или Ctrl+V), чтобы
-                        импортировать vless://, vmess://, trojan://, ss:// или Xray JSON.
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredServers.map((srv) => {
-                      const active = srv.id === activeServer?.id
-                      const pingClass =
-                        srv.pingMs === null
-                          ? 'text-muted-foreground'
-                          : srv.pingMs < 0
-                            ? 'text-destructive'
-                            : srv.pingMs < 200
-                              ? 'text-turq-text'
-                              : 'text-warn'
-                      return (
-                        <tr
-                          key={srv.id}
-                          onClick={() => void handleSelectServer(srv.id)}
-                          className={cn(
-                            'cursor-pointer transition-colors',
-                            active ? 'bg-turq-soft' : 'hover:bg-elevated',
-                          )}
-                        >
-                          <td className="truncate px-4 py-3 font-medium">{srv.name}</td>
-                          <td className="px-3 py-3">
-                            <div className="flex flex-wrap items-center gap-1">
-                              <ProtocolBadges protocol={srv.protocol} security={srv.security} />
-                              {srv.transport !== 'TCP' && srv.transport !== srv.security ? (
-                                <Badge variant="muted">{srv.transport}</Badge>
-                              ) : null}
-                            </div>
-                          </td>
-                          <td className="truncate px-3 py-3 font-mono-num text-xs text-muted-foreground">
-                            {srv.address}:{srv.port}
-                          </td>
-                          <td className={cn('px-3 py-3 text-right font-mono-num text-xs', pingClass)}>
-                            {srv.pingMs === null
-                              ? '—'
-                              : srv.pingMs < 0
-                                ? 'Таймаут'
-                                : `${srv.pingMs} ms`}
-                          </td>
-                          <td className="px-4 py-3 text-right">
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              aria-label={`Удалить профиль ${srv.name}`}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                void handleDeleteServer(srv.id)
-                              }}
-                              className="text-muted-foreground hover:text-destructive"
-                            >
-                              <Trash2 />
-                            </Button>
-                          </td>
-                        </tr>
-                      )
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
+          <ServersView
+            servers={servers}
+            filteredServers={filteredServers}
+            subscriptions={subscriptions}
+            activeServerId={activeServer?.id ?? null}
+            serverFilter={serverFilter}
+            testingDelays={testingDelays}
+            refreshingSubId={refreshingSubId}
+            onSetServerFilter={setServerFilter}
+            onTestDelays={() => void handleTestDelays()}
+            onOpenSubModal={() => {
+              setSubFeedback(null)
+              setSubOpen(true)
+            }}
+            onOpenImportModal={() => {
+              setImportFeedback(null)
+              setImportOpen(true)
+            }}
+            onToggleSubViaTunnel={(id, v) => void handleToggleSubViaTunnel(id, v)}
+            onRefreshSubscription={(id) => void handleRefreshSubscription(id)}
+            onDeleteSubscription={(id) => void handleDeleteSubscription(id)}
+            onSelectServer={(id) => void handleSelectServer(id)}
+            onDeleteServer={(id) => void handleDeleteServer(id)}
+          />
         ) : null}
 
-        {/* View 3: Routing & DNS */}
         {tab === 'routing' ? (
-          <section className="flex flex-1 flex-col gap-5 overflow-y-auto p-6">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex flex-col gap-0.5">
-                <h2 className="text-base font-semibold">Маршрутизация и DNS</h2>
-                <p className="text-xs text-muted-foreground">
-                  Кастомные пресеты по доменам, IP/CIDR и процессам ПК. Правила по процессам
-                  полноценно работают в режиме TUN.
-                </p>
-              </div>
-              <Button size="sm" onClick={addPreset}>
-                <Plus />
-                Новый пресет
-              </Button>
-            </div>
-
-            <div className="grid grid-cols-12 items-start gap-4">
-              {/* Presets column */}
-              <div className="col-span-4 flex flex-col gap-2">
-                {prefs.presets.map((preset) => {
-                  const active = preset.id === activePreset.id
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() =>
-                        updatePrefs((prev) => ({ ...prev, activePresetId: preset.id }))
-                      }
-                      className={cn(
-                        'btn-tactile flex flex-col gap-1 rounded-xl border p-3 text-left cursor-pointer',
-                        active
-                          ? 'border-turq-border bg-turq-soft'
-                          : 'border-border bg-card hover:border-border-strong',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate text-sm font-medium">{preset.name}</span>
-                        <span className="rounded bg-elevated px-1.5 py-0.5 font-mono-num text-xs text-muted-foreground">
-                          {preset.rules.filter((r) => r.enabled).length}
-                        </span>
-                      </div>
-                      <span className="line-clamp-2 text-xs text-muted-foreground">
-                        {preset.description}
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-
-              {/* Active preset rules */}
-              <div className="col-span-8 flex flex-col gap-4 rounded-xl border border-border bg-card p-4">
-                <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
-                  <div className="flex min-w-0 flex-col gap-0.5">
-                    <div className="flex items-center gap-2">
-                      <h3 className="truncate text-sm font-semibold">{activePreset.name}</h3>
-                      <Badge variant="default">Активен</Badge>
-                    </div>
-                    <p className="text-xs text-muted-foreground">{activePreset.description}</p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {!activePreset.builtin ? (
-                      <Button variant="destructive" size="sm" onClick={deleteActivePreset}>
-                        Удалить
-                      </Button>
-                    ) : null}
-                    <Button size="sm" onClick={openRuleModal}>
-                      <Plus />
-                      Правило
-                    </Button>
-                  </div>
-                </div>
-
-                {geoIssues.length > 0 ? (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2 rounded-lg border border-[rgba(248,113,113,0.34)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
-                  >
-                    <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-                    <span>
-                      Неизвестные теги в текущей geo-базе:{' '}
-                      <span className="font-mono-num">
-                        {geoIssues.map((i) => i.tag).join(', ')}
-                      </span>
-                      . Удалите их или обновите geo-базу в Настройках.
-                    </span>
-                  </div>
-                ) : null}
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="flex flex-col gap-1.5">
-                    <span className="text-xs text-muted-foreground">DomainStrategy</span>
-                    <Select
-                      value={activePreset.domainStrategy}
-                      onValueChange={(val) =>
-                        updatePrefs((prev) => ({
-                          ...prev,
-                          presets: prev.presets.map((p) =>
-                            p.id === activePreset.id
-                              ? { ...p, domainStrategy: val as DomainStrategy }
-                              : p,
-                          ),
-                        }))
-                      }
-                    >
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          <SelectItem value="IPIfNonMatch">IPIfNonMatch</SelectItem>
-                          <SelectItem value="AsIs">AsIs</SelectItem>
-                          <SelectItem value="IPOnDemand">IPOnDemand</SelectItem>
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  <div className="flex flex-col gap-1.5">
-                    <span className="text-xs text-muted-foreground">
-                      Маршрут по умолчанию
-                    </span>
-                    <Select
-                      value={activePreset.defaultOutbound}
-                      onValueChange={(val) =>
-                        updatePrefs((prev) => ({
-                          ...prev,
-                          presets: prev.presets.map((p) =>
-                            p.id === activePreset.id
-                              ? { ...p, defaultOutbound: val as 'proxy' | 'direct' }
-                              : p,
-                          ),
-                        }))
-                      }
-                    >
-                      <SelectTrigger>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          <SelectItem value="proxy">Proxy (через VPN)</SelectItem>
-                          <SelectItem value="direct">Direct (напрямую)</SelectItem>
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </div>
-
-                <div className="flex flex-col gap-2">
-                  {activePreset.rules.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-border-strong p-5 text-center text-xs text-muted-foreground">
-                      Нет правил. Нажмите «+ Правило», чтобы добавить домены, IP или процессы.
-                    </div>
-                  ) : (
-                    activePreset.rules.map((rule, idx) => (
-                      <div
-                        key={rule.id}
-                        className={cn(
-                          'flex flex-col gap-2 rounded-xl border border-border bg-elevated p-3',
-                          !rule.enabled && 'opacity-55',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-2.5">
-                            <Switch
-                              checked={rule.enabled}
-                              onCheckedChange={(v) => toggleRule(rule.id, v)}
-                            />
-                            <span className="truncate text-sm font-medium">{rule.name}</span>
-                            <Badge
-                              variant={
-                                rule.action === 'proxy'
-                                  ? 'default'
-                                  : rule.action === 'block'
-                                    ? 'destructive'
-                                    : 'muted'
-                              }
-                            >
-                              {rule.action === 'proxy'
-                                ? 'Proxy'
-                                : rule.action === 'block'
-                                  ? 'Block'
-                                  : 'Direct'}
-                            </Badge>
-                          </div>
-                          <div className="flex items-center gap-1">
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              disabled={idx === 0}
-                              onClick={() => moveRule(rule.id, -1)}
-                              aria-label="Выше"
-                            >
-                              <ArrowUp />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              disabled={idx === activePreset.rules.length - 1}
-                              onClick={() => moveRule(rule.id, 1)}
-                              aria-label="Ниже"
-                            >
-                              <ArrowDown />
-                            </Button>
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => deleteRule(rule.id)}
-                              aria-label="Удалить правило"
-                              className="text-muted-foreground hover:text-destructive"
-                            >
-                              <Trash2 />
-                            </Button>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap gap-1.5">
-                          {rule.domains.map((d) => (
-                            <Badge
-                              key={`d-${d}`}
-                              variant={
-                                invalidGeoTagSet.has(`${rule.id}::${d}`) ? 'destructive' : 'muted'
-                              }
-                            >
-                              dom: {d}
-                            </Badge>
-                          ))}
-                          {rule.ips.map((ip) => (
-                            <Badge
-                              key={`ip-${ip}`}
-                              variant={
-                                invalidGeoTagSet.has(`${rule.id}::${ip}`) ? 'destructive' : 'muted'
-                              }
-                            >
-                              ip: {ip}
-                            </Badge>
-                          ))}
-                          {rule.processes.map((proc) => (
-                            <Badge key={`p-${proc}`} variant="default">
-                              exe: {proc}
-                            </Badge>
-                          ))}
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* DNS Card */}
-            <div className="grid grid-cols-3 items-start gap-4 rounded-xl border border-border bg-card p-4">
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="remote-dns"
-                  className="text-xs font-medium text-muted-foreground"
-                >
-                  Remote DNS (всегда через Proxy)
-                </label>
-                <Input
-                  id="remote-dns"
-                  aria-invalid={Boolean(fieldErrors.remoteDns)}
-                  className="font-mono-num"
-                  value={remoteDnsDraft}
-                  onChange={(e) => setRemoteDnsDraft(e.target.value)}
-                  onBlur={() => commitDns('remoteDns', remoteDnsDraft)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitDns('remoteDns', remoteDnsDraft)
-                    if (e.key === 'Escape') {
-                      setRemoteDnsDraft(prefs.dns.remoteDns)
-                      setFieldErrors((prev) => {
-                        const next = { ...prev }
-                        delete next.remoteDns
-                        return next
-                      })
-                    }
-                  }}
-                />
-                {fieldErrors.remoteDns ? (
-                  <span className="text-xs text-destructive">{fieldErrors.remoteDns}</span>
-                ) : null}
-              </div>
-
-              <div className="flex flex-col gap-1.5">
-                <label
-                  htmlFor="direct-dns"
-                  className="text-xs font-medium text-muted-foreground"
-                >
-                  Direct DNS (для прямых доменов)
-                </label>
-                <Input
-                  id="direct-dns"
-                  aria-invalid={Boolean(fieldErrors.directDns)}
-                  className="font-mono-num"
-                  value={directDnsDraft}
-                  onChange={(e) => setDirectDnsDraft(e.target.value)}
-                  onBlur={() => commitDns('directDns', directDnsDraft)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitDns('directDns', directDnsDraft)
-                    if (e.key === 'Escape') {
-                      setDirectDnsDraft(prefs.dns.directDns)
-                      setFieldErrors((prev) => {
-                        const next = { ...prev }
-                        delete next.directDns
-                        return next
-                      })
-                    }
-                  }}
-                />
-                {fieldErrors.directDns ? (
-                  <span className="text-xs text-destructive">{fieldErrors.directDns}</span>
-                ) : null}
-              </div>
-
-              <div className="flex h-9 items-center justify-between gap-3 pt-5">
-                <div className="flex flex-col">
-                  <span className="text-xs font-medium">FakeIP (TUN)</span>
-                  <span className="text-xs text-muted-foreground">Сброс DNS-кэша при выходе</span>
-                </div>
-                <Switch
-                  checked={prefs.dns.fakeIp}
-                  onCheckedChange={(v) =>
-                    updatePrefs((prev) => ({
-                      ...prev,
-                      dns: { ...prev.dns, fakeIp: v },
-                    }))
-                  }
-                />
-              </div>
-            </div>
-          </section>
+          <RoutingView
+            prefs={prefs}
+            activePreset={activePreset}
+            geoIssues={geoIssues}
+            invalidGeoTagSet={invalidGeoTagSet}
+            remoteDnsDraft={remoteDnsDraft}
+            directDnsDraft={directDnsDraft}
+            fieldErrors={fieldErrors}
+            onAddPreset={addPreset}
+            onSelectPreset={(id) => updatePrefs((prev) => ({ ...prev, activePresetId: id }))}
+            onDeleteActivePreset={deleteActivePreset}
+            onOpenRuleModal={openRuleModal}
+            onChangeDomainStrategy={(val: DomainStrategy) =>
+              updatePrefs((prev) => ({
+                ...prev,
+                presets: prev.presets.map((p) =>
+                  p.id === activePreset.id ? { ...p, domainStrategy: val } : p,
+                ),
+              }))
+            }
+            onChangeDefaultOutbound={(val: 'proxy' | 'direct') =>
+              updatePrefs((prev) => ({
+                ...prev,
+                presets: prev.presets.map((p) =>
+                  p.id === activePreset.id ? { ...p, defaultOutbound: val } : p,
+                ),
+              }))
+            }
+            onToggleRule={toggleRule}
+            onMoveRule={moveRule}
+            onDeleteRule={deleteRule}
+            onRemoteDnsDraftChange={setRemoteDnsDraft}
+            onDirectDnsDraftChange={setDirectDnsDraft}
+            onCommitDns={commitDns}
+            onRevertDns={(field) => {
+              if (field === 'remoteDns') setRemoteDnsDraft(prefs.dns.remoteDns)
+              else setDirectDnsDraft(prefs.dns.directDns)
+              clearFieldError(field)
+            }}
+            onToggleFakeIp={(v) =>
+              updatePrefs((prev) => ({ ...prev, dns: { ...prev.dns, fakeIp: v } }))
+            }
+          />
         ) : null}
 
-        {/* View 4: Settings */}
         {tab === 'settings' ? (
-          <section className="flex flex-1 flex-col gap-5 overflow-y-auto p-6">
-            <div className="flex flex-col gap-0.5">
-              <h2 className="text-base font-semibold">Настройки ядра, системы и обновлений</h2>
-              <p className="text-xs text-muted-foreground">
-                Хранилище: <span className="font-mono-num">{appInfo.dataDir}</span>
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {/* Core & Ports */}
-              <div className="flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate text-sm font-medium">
-                    Ядро и локальные порты
-                  </span>
-                  <Badge variant="default">Xray-core {appInfo.xrayVersion}</Badge>
-                </div>
-
-                <div className="flex flex-col gap-1.5">
-                  <span className="text-xs text-muted-foreground">Источник geo-баз</span>
-                  <div className="flex min-w-0 items-center gap-2">
-                    <Select
-                      value={prefs.geoSource}
-                      onValueChange={(v) =>
-                        updatePrefs((prev) => ({ ...prev, geoSource: v as GeoSource }))
-                      }
-                    >
-                      <SelectTrigger className="min-w-0 flex-1">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectGroup>
-                          <SelectItem value="v2fly">v2fly / Loyalsoldier (стандартная)</SelectItem>
-                          <SelectItem value="ru-blocked">
-                            Расширенная (geosite:ru-blocked)
-                          </SelectItem>
-                        </SelectGroup>
-                      </SelectContent>
-                    </Select>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="shrink-0 whitespace-nowrap"
-                      disabled={updatingGeo}
-                      onClick={() => void handleUpdateGeo()}
-                    >
-                      <RefreshCw className={cn(updatingGeo && 'animate-spin')} />
-                      {updatingGeo ? 'Загрузка…' : 'Обновить'}
-                    </Button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="flex flex-col gap-1.5">
-                    <label htmlFor="socks-port" className="text-xs text-muted-foreground">
-                      SOCKS5 порт
-                    </label>
-                    <Input
-                      id="socks-port"
-                      inputMode="numeric"
-                      aria-invalid={Boolean(fieldErrors.socksPort)}
-                      className="font-mono-num"
-                      value={socksDraft}
-                      onChange={(e) => setSocksDraft(e.target.value)}
-                      onBlur={() => commitPort('socksPort', socksDraft)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') commitPort('socksPort', socksDraft)
-                        if (e.key === 'Escape') {
-                          setSocksDraft(String(prefs.socksPort))
-                          setFieldErrors((prev) => {
-                            const next = { ...prev }
-                            delete next.socksPort
-                            return next
-                          })
-                        }
-                      }}
-                    />
-                    {fieldErrors.socksPort ? (
-                      <span className="text-xs text-destructive">{fieldErrors.socksPort}</span>
-                    ) : null}
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label htmlFor="http-port" className="text-xs text-muted-foreground">
-                      HTTP порт
-                    </label>
-                    <Input
-                      id="http-port"
-                      inputMode="numeric"
-                      aria-invalid={Boolean(fieldErrors.httpPort)}
-                      className="font-mono-num"
-                      value={httpDraft}
-                      onChange={(e) => setHttpDraft(e.target.value)}
-                      onBlur={() => commitPort('httpPort', httpDraft)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') commitPort('httpPort', httpDraft)
-                        if (e.key === 'Escape') {
-                          setHttpDraft(String(prefs.httpPort))
-                          setFieldErrors((prev) => {
-                            const next = { ...prev }
-                            delete next.httpPort
-                            return next
-                          })
-                        }
-                      }}
-                    />
-                    {fieldErrors.httpPort ? (
-                      <span className="text-xs text-destructive">{fieldErrors.httpPort}</span>
-                    ) : null}
-                  </div>
-                </div>
-
-                <SettingRow
-                  title="Разрешить подключения из LAN"
-                  desc="Открывает прокси в локальной сети (учтите Брандмауэр Windows)"
-                  checked={prefs.allowLan}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, allowLan: v }))}
-                />
-                {prefs.allowLan ? (
-                  <div className="flex flex-col gap-2 rounded-lg border border-border bg-elevated p-3">
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div className="flex flex-col gap-1">
-                        <label htmlFor="lan-user" className="text-xs text-muted-foreground">
-                          Логин LAN (опционально)
-                        </label>
-                        <Input
-                          id="lan-user"
-                          aria-invalid={Boolean(fieldErrors.lanAuth)}
-                          value={lanUserDraft}
-                          onChange={(e) => setLanUserDraft(e.target.value)}
-                          onBlur={() => commitLanAuth(lanUserDraft, lanPassDraft)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') commitLanAuth(lanUserDraft, lanPassDraft)
-                            if (e.key === 'Escape') {
-                              setLanUserDraft(prefs.lanUser)
-                              setLanPassDraft(prefs.lanPass)
-                              setFieldErrors((prev) => {
-                                const next = { ...prev }
-                                delete next.lanAuth
-                                return next
-                              })
-                            }
-                          }}
-                        />
-                      </div>
-                      <div className="flex flex-col gap-1">
-                        <label htmlFor="lan-pass" className="text-xs text-muted-foreground">
-                          Пароль LAN (опционально)
-                        </label>
-                        <Input
-                          id="lan-pass"
-                          type="password"
-                          aria-invalid={Boolean(fieldErrors.lanAuth)}
-                          value={lanPassDraft}
-                          onChange={(e) => setLanPassDraft(e.target.value)}
-                          onBlur={() => commitLanAuth(lanUserDraft, lanPassDraft)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') commitLanAuth(lanUserDraft, lanPassDraft)
-                            if (e.key === 'Escape') {
-                              setLanUserDraft(prefs.lanUser)
-                              setLanPassDraft(prefs.lanPass)
-                              setFieldErrors((prev) => {
-                                const next = { ...prev }
-                                delete next.lanAuth
-                                return next
-                              })
-                            }
-                          }}
-                        />
-                      </div>
-                    </div>
-                    {fieldErrors.lanAuth ? (
-                      <span className="text-xs text-destructive">{fieldErrors.lanAuth}</span>
-                    ) : !prefs.lanUser ? (
-                      <span className="text-xs text-warn">
-                        Без логина и пароля прокси доступен любому устройству в вашей LAN.
-                      </span>
-                    ) : null}
-                  </div>
-                ) : null}
-
-                <SettingRow
-                  title="Mux (мультиплексирование)"
-                  desc="Отключается автоматически для XTLS Vision"
-                  checked={prefs.muxEnabled}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, muxEnabled: v }))}
-                />
-                <SettingRow
-                  title="TLS Fragment"
-                  desc="Выключено по умолчанию — применяется к соединению до сервера"
-                  checked={prefs.tlsFragment}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, tlsFragment: v }))}
-                />
-              </div>
-
-              {/* TUN, System & Updates */}
-              <div className="flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate text-sm font-medium">
-                    TUN, система и обновления
-                  </span>
-                  {appInfo.isElevated ? (
-                    <Badge variant="default">
-                      <ShieldCheck className="mr-1 size-3 shrink-0" />
-                      Права админа активны
-                    </Badge>
-                  ) : (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="shrink-0 whitespace-nowrap"
-                      onClick={() => {
-                        setUacActivateTun(false)
-                        setUacOpen(true)
-                      }}
-                    >
-                      Запустить от админа
-                    </Button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-2 items-end gap-3">
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <label
-                      htmlFor="tun-name"
-                      className="truncate whitespace-nowrap text-xs text-muted-foreground"
-                    >
-                      Интерфейс Wintun
-                    </label>
-                    <Input
-                      id="tun-name"
-                      aria-invalid={Boolean(fieldErrors.tunName)}
-                      className="font-mono-num"
-                      value={tunNameDraft}
-                      onChange={(e) => setTunNameDraft(e.target.value)}
-                      onBlur={() => commitTunName(tunNameDraft)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') commitTunName(tunNameDraft)
-                        if (e.key === 'Escape') {
-                          setTunNameDraft(prefs.tunName)
-                          setFieldErrors((prev) => {
-                            const next = { ...prev }
-                            delete next.tunName
-                            return next
-                          })
-                        }
-                      }}
-                    />
-                    {fieldErrors.tunName ? (
-                      <span className="text-xs text-destructive">{fieldErrors.tunName}</span>
-                    ) : null}
-                  </div>
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <label
-                      htmlFor="tun-mtu"
-                      className="truncate whitespace-nowrap text-xs text-muted-foreground"
-                    >
-                      MTU (дефолт: 1500)
-                    </label>
-                    <Input
-                      id="tun-mtu"
-                      inputMode="numeric"
-                      aria-invalid={Boolean(fieldErrors.tunMtu)}
-                      className="font-mono-num"
-                      value={mtuDraft}
-                      onChange={(e) => setMtuDraft(e.target.value)}
-                      onBlur={() => commitMtu(mtuDraft)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') commitMtu(mtuDraft)
-                        if (e.key === 'Escape') {
-                          setMtuDraft(String(prefs.tunMtu))
-                          setFieldErrors((prev) => {
-                            const next = { ...prev }
-                            delete next.tunMtu
-                            return next
-                          })
-                        }
-                      }}
-                    />
-                    {fieldErrors.tunMtu ? (
-                      <span className="text-xs text-destructive">{fieldErrors.tunMtu}</span>
-                    ) : null}
-                  </div>
-                </div>
-
-                <SettingRow
-                  title="Защита от утечек WFP (dns, misconfigtun)"
-                  desc="Может мешать NAT VM, captive portal и другим VPN"
-                  checked={prefs.tunWfpBlockLeak}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, tunWfpBlockLeak: v }))}
-                />
-                <SettingRow
-                  title="Автоповышение прав при старте в TUN"
-                  desc="Запрашивает UAC при запуске, если выбран режим TUN"
-                  checked={prefs.tunAutoElevate}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, tunAutoElevate: v }))}
-                />
-                <SettingRow
-                  title="Kill Switch (только в TUN)"
-                  desc="Динамическая WFP-сессия: блокирует трафик при обрыве xray.exe"
-                  checked={prefs.killSwitch}
-                  disabled={prefs.proxyMode !== 'tun'}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, killSwitch: v }))}
-                />
-                <SettingRow
-                  title="Запускать вместе с Windows"
-                  desc={
-                    prefs.proxyMode === 'tun' || prefs.tunAutoElevate
-                      ? 'Задача Планировщика (Program Files) или HKCU\\Run с запросом UAC'
-                      : 'Обычный запуск через HKCU\\Run без окна UAC'
-                  }
-                  checked={prefs.autostart}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, autostart: v }))}
-                />
-                <SettingRow
-                  title="Сворачивать в трей при закрытии"
-                  desc="Откат прокси происходит только при выходе из приложения"
-                  checked={prefs.minimizeToTray}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, minimizeToTray: v }))}
-                />
-                <SettingRow
-                  title="Автоматически проверять обновления"
-                  desc={
-                    updateResult?.updateAvailable && updateResult.latestVersion
-                      ? `Текущая: ${displayVersion} · Доступна ${formatVer(updateResult.latestVersion)}`
-                      : `Текущая версия: ${displayVersion} (${appInfo.isPortable ? 'Portable' : 'Installer'})`
-                  }
-                  checked={prefs.autoCheckUpdates}
-                  onChange={(v) => updatePrefs((prev) => ({ ...prev, autoCheckUpdates: v }))}
-                />
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  {updateResult?.updateAvailable && updateResult.latestVersion ? (
-                    <Badge variant="default">Доступна v{updateResult.latestVersion}</Badge>
-                  ) : (
-                    <span className="text-xs text-muted-foreground">
-                      {updateResult?.message ?? ''}
-                    </span>
-                  )}
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={checkingUpdate}
-                    onClick={() => void handleCheckUpdates()}
-                  >
-                    <RefreshCw className={cn(checkingUpdate && 'animate-spin')} />
-                    {checkingUpdate ? 'Проверка…' : 'Проверить обновления'}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          </section>
+          <SettingsView
+            appInfo={appInfo}
+            prefs={prefs}
+            displayVersion={displayVersion}
+            formatVer={formatVer}
+            socksDraft={socksDraft}
+            httpDraft={httpDraft}
+            mtuDraft={mtuDraft}
+            tunNameDraft={tunNameDraft}
+            lanUserDraft={lanUserDraft}
+            lanPassDraft={lanPassDraft}
+            fieldErrors={fieldErrors}
+            updatingGeo={updatingGeo}
+            checkingUpdate={checkingUpdate}
+            updateResult={updateResult}
+            onUpdatePrefs={updatePrefs}
+            onUpdateGeo={() => void handleUpdateGeo()}
+            onSocksDraftChange={setSocksDraft}
+            onHttpDraftChange={setHttpDraft}
+            onCommitPort={commitPort}
+            onRevertPort={(field) => {
+              if (field === 'socksPort') setSocksDraft(String(prefs.socksPort))
+              else setHttpDraft(String(prefs.httpPort))
+              clearFieldError(field)
+            }}
+            onLanUserDraftChange={setLanUserDraft}
+            onLanPassDraftChange={setLanPassDraft}
+            onCommitLanAuth={commitLanAuth}
+            onRevertLanAuth={() => {
+              setLanUserDraft(prefs.lanUser)
+              setLanPassDraft(prefs.lanPass)
+              clearFieldError('lanAuth')
+            }}
+            onTunNameDraftChange={setTunNameDraft}
+            onCommitTunName={commitTunName}
+            onRevertTunName={() => {
+              setTunNameDraft(prefs.tunName)
+              clearFieldError('tunName')
+            }}
+            onMtuDraftChange={setMtuDraft}
+            onCommitMtu={commitMtu}
+            onRevertMtu={() => {
+              setMtuDraft(String(prefs.tunMtu))
+              clearFieldError('tunMtu')
+            }}
+            onRequestAdmin={() => {
+              setUacActivateTun(false)
+              setUacOpen(true)
+            }}
+            onCheckUpdates={() => void handleCheckUpdates()}
+          />
         ) : null}
 
-        {/* View 5: Logs & Debug */}
         {tab === 'logs' ? (
-          <section className="flex flex-1 flex-col gap-4 overflow-hidden p-6">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-col gap-0.5">
-                <h2 className="text-base font-semibold">Логи и диагностика</h2>
-                <p className="text-xs text-muted-foreground">
-                  Переключение режима Debug перезапустит ядро Xray с уровнем логирования debug.
-                </p>
-              </div>
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="text-muted-foreground">Режим Debug</span>
-                  <Switch
-                    checked={prefs.debugMode}
-                    onCheckedChange={(v) => updatePrefs((prev) => ({ ...prev, debugMode: v }))}
-                  />
-                </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    void clearCoreLogs()
-                    setLogs([])
-                  }}
-                >
-                  Очистить
-                </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => void handleOpenDiagnostics()}
-                >
-                  <Archive />
-                  Собрать архив (.zip)
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              {(['ALL', 'INFO', 'WARN', 'ERROR', 'DEBUG'] as const).map((lvl) => (
-                <button
-                  key={lvl}
-                  type="button"
-                  onClick={() => setLogFilter(lvl)}
-                  className={cn(
-                    'h-7 rounded-lg border px-2.5 font-mono-num text-xs font-medium cursor-pointer transition-colors',
-                    logFilter === lvl
-                      ? 'border-turq-border bg-turq-soft text-turq-text'
-                      : 'border-border bg-card text-muted-foreground hover:text-foreground',
-                  )}
-                >
-                  {lvl === 'ALL' ? `Все (${logs.length})` : lvl}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex-1 overflow-y-auto rounded-xl border border-border bg-sidebar p-4 font-mono-num text-xs leading-relaxed">
-              {filteredLogs.length === 0 ? (
-                <div className="text-muted-foreground">Нет записей лога для выбранного фильтра.</div>
-              ) : (
-                filteredLogs.map((entry) => {
-                  const lvlColor =
-                    entry.level === 'ERROR'
-                      ? 'text-destructive'
-                      : entry.level === 'WARN'
-                        ? 'text-warn'
-                        : entry.level === 'DEBUG'
-                          ? 'text-turq-text'
-                          : 'text-muted-foreground'
-                  return (
-                    <div key={entry.id} className="flex gap-2 break-all">
-                      <span className="shrink-0 text-muted-foreground">
-                        {formatLogTime(entry.ts)}
-                      </span>
-                      <span className={cn('w-16 shrink-0 whitespace-nowrap font-semibold', lvlColor)}>
-                        [{entry.level}]
-                      </span>
-                      <span className="text-foreground">{entry.message}</span>
-                    </div>
-                  )
-                })
-              )}
-              <div ref={logsEndRef} />
-            </div>
-          </section>
+          <LogsView
+            logs={logs}
+            debugMode={prefs.debugMode}
+            onToggleDebugMode={(v) => updatePrefs((prev) => ({ ...prev, debugMode: v }))}
+            onClearLogs={() => {
+              void clearCoreLogs().catch((err: unknown) => setBannerError(extractErr(err)))
+              setLogs([])
+            }}
+            onOpenDiagnostics={() => void handleOpenDiagnostics()}
+          />
         ) : null}
       </main>
 
@@ -2533,7 +1479,7 @@ export default function App() {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => void revealDiagnosticsArchive(diagResult.path)}
+                    onClick={() => void handleRevealDiagnostics(diagResult.path)}
                   >
                     <FolderOpen />
                     Показать в Проводнике
@@ -2611,7 +1557,7 @@ export default function App() {
               <Button
                 variant={updateResult.canAutoInstall ? 'outline' : 'default'}
                 onClick={() =>
-                  void openReleasePage(updateResult.downloadUrl ?? updateResult.releaseUrl)
+                  void handleOpenReleasePage(updateResult.downloadUrl ?? updateResult.releaseUrl)
                 }
               >
                 <ExternalLink />
@@ -2736,7 +1682,7 @@ export default function App() {
         </DialogContent>
       </Dialog>
 
-      {/* Add Routing Rule Dialog (with live process & dedicated Windows service picker) */}
+      {/* Add Routing Rule Dialog */}
       <Dialog open={ruleModalOpen} onOpenChange={setRuleModalOpen}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
@@ -2902,9 +1848,7 @@ export default function App() {
 
             <ProcessChipList
               items={draftProcesses}
-              onRemove={(item) =>
-                setDraftProcesses((prev) => prev.filter((x) => x !== item))
-              }
+              onRemove={(item) => setDraftProcesses((prev) => prev.filter((x) => x !== item))}
             />
 
             <div className="grid max-h-44 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
@@ -2992,26 +1936,6 @@ export default function App() {
           </div>
         </DialogContent>
       </Dialog>
-    </div>
-  )
-}
-
-interface SettingRowProps {
-  title: string
-  desc: string
-  checked: boolean
-  disabled?: boolean
-  onChange: (value: boolean) => void
-}
-
-function SettingRow({ title, desc, checked, disabled, onChange }: SettingRowProps) {
-  return (
-    <div className="flex items-center justify-between gap-3">
-      <div className="flex min-w-0 flex-col">
-        <span className="text-sm">{title}</span>
-        <span className="text-xs text-muted-foreground">{desc}</span>
-      </div>
-      <Switch checked={checked} disabled={disabled} onCheckedChange={onChange} />
     </div>
   )
 }

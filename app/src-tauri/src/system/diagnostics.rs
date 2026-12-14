@@ -79,6 +79,9 @@ const SENSITIVE_JSON_KEYS: &[&str] = &[
     "path",
     "spiderX",
     "token",
+    "encryption",
+    "authorization",
+    "cookie",
 ];
 
 fn is_sensitive_key(key: &str) -> bool {
@@ -349,31 +352,45 @@ fn redact_kv_markers(input: &str) -> String {
     out
 }
 
-fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
+fn replace_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() {
         return input.to_string();
     }
-    let hay_lower = input.to_ascii_lowercase();
-    let needle_lower = needle.to_ascii_lowercase();
-    if hay_lower.len() != input.len() {
-        // Fallback for non-ASCII case folding length changes: exact replace.
-        return input.replace(needle, replacement);
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return input.to_string();
     }
-    let mut out = String::with_capacity(input.len());
-    let mut cursor = 0;
-    while let Some(rel) = hay_lower[cursor..].find(&needle_lower) {
-        let start = cursor + rel;
-        let end = start + needle_lower.len();
-        if input.is_char_boundary(start) && input.is_char_boundary(end) {
-            out.push_str(&input[cursor..start]);
-            out.push_str(replacement);
-            cursor = end;
-        } else {
-            out.push_str(&input[cursor..]);
-            return out;
+    // Map every char boundary in `input` to its lowercase char sequence so Cyrillic/Unicode paths match reliably.
+    let mut flat_chars: Vec<(usize, char)> = Vec::with_capacity(input.len());
+    for (byte_idx, ch) in input.char_indices() {
+        for lc in ch.to_lowercase() {
+            flat_chars.push((byte_idx, lc));
         }
     }
-    out.push_str(&input[cursor..]);
+    let mut out = String::with_capacity(input.len());
+    let mut last_byte = 0usize;
+    let mut i = 0usize;
+    let nlen = needle_chars.len();
+    while i + nlen <= flat_chars.len() {
+        let start_byte = flat_chars[i].0;
+        if start_byte >= last_byte && (0..nlen).all(|k| flat_chars[i + k].1 == needle_chars[k]) {
+            let end_byte = if i + nlen < flat_chars.len() {
+                flat_chars[i + nlen].0
+            } else {
+                input.len()
+            };
+            // Ensure match spans whole characters (never slices inside a multi-char lowercase expansion).
+            if end_byte > start_byte {
+                out.push_str(&input[last_byte..start_byte]);
+                out.push_str(replacement);
+                last_byte = end_byte;
+                i += nlen;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&input[last_byte..]);
     out
 }
 
@@ -413,7 +430,7 @@ pub fn redact_text_with_paths(
 ) -> String {
     let mut out = input.to_string();
     for (prefix, placeholder) in path_replacements {
-        out = replace_ascii_case_insensitive(&out, prefix, placeholder);
+        out = replace_case_insensitive(&out, prefix, placeholder);
     }
     for secret in known_secrets {
         if out.contains(secret.as_str()) {
@@ -440,6 +457,14 @@ fn redact_json_value(
                 if k == "accounts" {
                     *v = Value::String("[REDACTED]".to_string());
                     continue;
+                }
+                if k.eq_ignore_ascii_case("headers") {
+                    if let Some(hdrs) = v.as_object_mut() {
+                        for hv in hdrs.values_mut() {
+                            *hv = Value::String("[REDACTED]".to_string());
+                        }
+                        continue;
+                    }
                 }
                 let redact_leaf = is_sensitive_key(k) || (inside_users && k == "id");
                 if redact_leaf {
@@ -595,7 +620,7 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
         .and_then(|id| ctx.settings.servers.iter().find(|s| s.id == id))
         .or_else(|| ctx.settings.servers.first());
     if let (Some(srv), Some(preset)) = (active_srv, ctx.settings.prefs.active_preset()) {
-        if let Ok(mut cfg) = build_xray_config(&ctx.settings.prefs, srv, preset, 10888) {
+        if let Ok(mut cfg) = build_xray_config(&ctx.settings.prefs, srv, preset, 10888, None) {
             redact_json_value(&mut cfg, &secrets, &path_replacements, false);
             parts.push(ArchivePart {
                 name: "xray-config-redacted.json".to_string(),
@@ -644,13 +669,7 @@ fn known_desktop_dir() -> Option<PathBuf> {
     if hr != 0 || ptr.is_null() {
         return None;
     }
-    let s = unsafe {
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-    };
+    let s = unsafe { crate::system::pwstr_to_string(ptr) };
     unsafe { CoTaskMemFree(ptr.cast::<c_void>()) };
     let p = PathBuf::from(s);
     p.is_dir().then_some(p)
@@ -760,10 +779,7 @@ pub fn reveal_diagnostics_file(path: &Path, data_dir: &Path) -> Result<(), Strin
 
     #[cfg(windows)]
     {
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let explorer = sys_root.join("explorer.exe");
+        let explorer = crate::system::windows_dir().join("explorer.exe");
         let display = canon.to_string_lossy();
         let trimmed = display.strip_prefix(r"\\?\").unwrap_or(&display);
         std::process::Command::new(explorer)
@@ -871,6 +887,7 @@ mod tests {
             port: 443,
             ping_ms: Some(42),
             subscription_id: Some("sub-1".to_string()),
+            allow_insecure: false,
             outbound: json!({
                 "protocol": "vless",
                 "settings": {
@@ -978,6 +995,36 @@ mod tests {
         assert!(text.contains("settings-redacted.json"));
         assert!(text.contains("xray-config-redacted.json"));
         assert!(text.contains("noctis.log"));
+    }
+
+    #[test]
+    fn redacts_cyrillic_paths_case_insensitively_and_custom_headers() {
+        let fake_data = PathBuf::from(r"C:\Users\Иван\AppData\Roaming\Noctis");
+        let pairs = collect_path_replacements(&fake_data);
+        let cleaned = redact_text_with_paths(
+            r"log from c:\users\иван\appdata\roaming\noctis\geo",
+            &[],
+            &pairs,
+        );
+        assert!(!cleaned.to_lowercase().contains("иван"));
+        assert!(cleaned.contains("%NOCTIS_DATA%"));
+
+        let mut cfg = json!({
+            "streamSettings": {
+                "wsSettings": {
+                    "headers": {
+                        "Authorization": "Bearer secret-jwt",
+                        "X-Custom": "private-val"
+                    }
+                }
+            },
+            "encryption": "mlkem768x25519plus.native.0rtt.secretkey"
+        });
+        redact_json_value(&mut cfg, &[], &[], false);
+        let serialized = cfg.to_string();
+        assert!(!serialized.contains("secret-jwt"));
+        assert!(!serialized.contains("private-val"));
+        assert!(!serialized.contains("secretkey"));
     }
 
     #[cfg(windows)]

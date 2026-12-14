@@ -1,0 +1,233 @@
+import { useEffect, useMemo, useState } from 'react'
+import { Loader2, Power, ShieldAlert } from 'lucide-react'
+import { ProtocolBadges } from '@/components/ProtocolBadges'
+import { Button } from '@/components/ui/button'
+import { formatBytes, formatDuration, formatSpeed } from '@/lib/format'
+import type { ConnectionStatus, RoutingPreset, ServerView, TrafficStats } from '@/lib/types'
+import { cn } from '@/lib/utils'
+
+interface ConnectViewProps {
+  connection: ConnectionStatus
+  connecting: boolean
+  statusMessage: string
+  activeServer: ServerView | null
+  activePreset: RoutingPreset
+  traffic: TrafficStats
+  speedHistory: number[]
+  onToggleConnection: () => void
+  onReleaseKillSwitch: () => void
+  onGoServers: () => void
+  onGoRouting: () => void
+  onOpenImport: () => void
+}
+
+export function ConnectView({
+  connection,
+  connecting,
+  statusMessage,
+  activeServer,
+  activePreset,
+  traffic,
+  speedHistory,
+  onToggleConnection,
+  onReleaseKillSwitch,
+  onGoServers,
+  onGoRouting,
+  onOpenImport,
+}: ConnectViewProps) {
+  // Keep 1-second session duration clock local so parent App does not re-render every second.
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+
+  useEffect(() => {
+    if (!connection.connected) return
+    const id = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000))
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [connection.connected])
+
+  const sparklinePoints = useMemo(() => {
+    const max = Math.max(...speedHistory, 1024)
+    const denom = Math.max(speedHistory.length - 1, 1)
+    return speedHistory
+      .map((val, idx) => {
+        const x = (idx / denom) * 100
+        const y = 26 - (val / max) * 22
+        return `${x.toFixed(1)},${y.toFixed(1)}`
+      })
+      .join(' ')
+  }, [speedHistory])
+
+  return (
+    <section className="flex flex-1 flex-col justify-between gap-6 overflow-y-auto p-6">
+      <div className="flex flex-1 flex-col items-center justify-center gap-5">
+        <div
+          className={cn(
+            'relative flex size-44 items-center justify-center',
+            connection.connected && 'core-connected',
+            connecting && 'core-connecting',
+          )}
+        >
+          <svg
+            className="pointer-events-none absolute inset-0 size-full -rotate-90"
+            viewBox="0 0 176 176"
+            aria-hidden="true"
+          >
+            <circle
+              cx="88"
+              cy="88"
+              r="75"
+              fill="none"
+              stroke="var(--border-subtle)"
+              strokeWidth="2.5"
+            />
+            <circle
+              cx="88"
+              cy="88"
+              r="75"
+              fill="none"
+              stroke="var(--turq)"
+              strokeWidth="3"
+              strokeLinecap="round"
+              className="core-ring-progress"
+            />
+          </svg>
+          <button
+            type="button"
+            disabled={connecting}
+            onClick={onToggleConnection}
+            className={cn(
+              'btn-tactile flex size-32 flex-col items-center justify-center gap-1.5 rounded-full border bg-card cursor-pointer disabled:opacity-70',
+              connection.connected
+                ? 'border-turq-border bg-turq-soft'
+                : 'border-border-strong hover:border-turq-border',
+            )}
+          >
+            {connecting ? (
+              <Loader2 className="size-8 animate-spin text-turq-text" />
+            ) : (
+              <Power
+                className={cn(
+                  'size-8',
+                  connection.connected ? 'text-turq-text' : 'text-foreground',
+                )}
+              />
+            )}
+            <span
+              className={cn(
+                'text-xs font-medium',
+                connection.connected ? 'text-turq-text' : 'text-muted-foreground',
+              )}
+            >
+              {connecting ? 'Запуск...' : connection.connected ? 'Отключить' : 'Подключить'}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex flex-col items-center gap-2 text-center">
+          <div className="font-mono-num text-2xl font-semibold tracking-tight">
+            {connection.connected ? formatDuration(connection.startedAt, nowSec) : '00:00:00'}
+          </div>
+          <div className="max-w-md text-xs text-muted-foreground">{statusMessage}</div>
+          {!connection.connected && connection.killSwitchActive ? (
+            <Button variant="destructive" size="sm" onClick={onReleaseKillSwitch}>
+              <ShieldAlert />
+              Снять Kill Switch
+            </Button>
+          ) : null}
+        </div>
+
+        <div className="flex w-full max-w-md items-center justify-between gap-3 rounded-xl border border-border bg-card p-3.5">
+          <div className="flex min-w-0 flex-col gap-1">
+            {activeServer ? (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="truncate text-sm font-medium">{activeServer.name}</span>
+                  <ProtocolBadges
+                    protocol={activeServer.protocol}
+                    security={activeServer.security}
+                  />
+                </div>
+                <span className="truncate font-mono-num text-xs text-muted-foreground">
+                  {activeServer.address}:{activeServer.port}
+                  {activeServer.pingMs !== null
+                    ? activeServer.pingMs < 0
+                      ? ' · таймаут'
+                      : ` · ${activeServer.pingMs} ms`
+                    : ''}
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="text-sm font-medium">Профиль не выбран</span>
+                <span className="text-xs text-muted-foreground">
+                  Вставьте ссылку vless://, vmess://, trojan://, ss:// или JSON (Ctrl+V)
+                </span>
+              </>
+            )}
+          </div>
+          <Button variant="subtle" size="sm" onClick={onGoServers}>
+            Серверы
+          </Button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-3 gap-3">
+        <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+          <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <span>Трафик</span>
+            <span className="font-mono-num text-turq-text">
+              {formatSpeed(traffic.downBps + traffic.upBps)}
+            </span>
+          </div>
+          <svg
+            viewBox="0 0 100 28"
+            preserveAspectRatio="none"
+            className="h-7 w-full"
+            aria-hidden="true"
+          >
+            <polyline
+              fill="none"
+              stroke="var(--turq)"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              points={sparklinePoints}
+            />
+          </svg>
+          <div className="flex items-center justify-between font-mono-num text-xs text-muted-foreground">
+            <span>↓ {formatBytes(traffic.totalDown)}</span>
+            <span>↑ {formatBytes(traffic.totalUp)}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+          <span className="text-xs text-muted-foreground">Маршрутизация</span>
+          <span className="truncate text-sm font-medium">{activePreset.name}</span>
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-muted-foreground">
+              Правил: {activePreset.rules.filter((r) => r.enabled).length}
+            </span>
+            <button
+              type="button"
+              onClick={onGoRouting}
+              className="font-medium text-turq-text hover:underline cursor-pointer"
+            >
+              Настроить
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+          <span className="text-xs text-muted-foreground">Быстрый импорт</span>
+          <span className="text-xs text-muted-foreground">
+            URI, подписка или сырой Xray JSON
+          </span>
+          <Button size="sm" className="w-full" onClick={onOpenImport}>
+            Вставить конфиг
+          </Button>
+        </div>
+      </div>
+    </section>
+  )
+}

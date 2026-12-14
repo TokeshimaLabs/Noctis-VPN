@@ -71,12 +71,12 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
-fn build_http_agent(socks_port: Option<u16>) -> Result<ureq::Agent, String> {
+fn build_http_agent(socks_proxy_url: Option<&str>) -> Result<ureq::Agent, String> {
     let mut cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false);
-    if let Some(port) = socks_port {
-        let proxy = ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}")).map_err(|e| {
+    if let Some(proxy_url) = socks_proxy_url {
+        let proxy = ureq::Proxy::new(proxy_url).map_err(|e| {
             format!("Не удалось настроить SOCKS5-прокси для проверки обновлений: {e}")
         })?;
         cfg = cfg.proxy(Some(proxy));
@@ -86,10 +86,10 @@ fn build_http_agent(socks_port: Option<u16>) -> Result<ureq::Agent, String> {
 
 fn check_github_releases(
     is_portable: bool,
-    socks_port: Option<u16>,
+    socks_proxy_url: Option<&str>,
 ) -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
-    let agent = build_http_agent(socks_port)?;
+    let agent = build_http_agent(socks_proxy_url)?;
     let resp = agent
         .get(RELEASES_API_URL)
         .header("User-Agent", &format!("Noctis/{current}"))
@@ -198,7 +198,7 @@ fn check_github_releases(
 pub async fn check_updates(
     app: &AppHandle,
     is_portable: bool,
-    socks_port: Option<u16>,
+    socks_proxy_url: Option<String>,
 ) -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
     if !is_portable {
@@ -210,8 +210,8 @@ pub async fn check_updates(
                 .endpoints(vec![endpoint])
                 .map_err(|e| format!("Некорректный endpoint апдейтера: {e}"))?
                 .timeout(Duration::from_secs(15));
-            if let Some(port) = socks_port {
-                if let Ok(proxy_url) = Url::parse(&format!("socks5h://127.0.0.1:{port}")) {
+            if let Some(ref raw_proxy) = socks_proxy_url {
+                if let Ok(proxy_url) = Url::parse(raw_proxy) {
                     builder = builder.proxy(proxy_url);
                 }
             }
@@ -249,9 +249,11 @@ pub async fn check_updates(
         }
     }
 
-    tauri::async_runtime::spawn_blocking(move || check_github_releases(is_portable, socks_port))
-        .await
-        .map_err(|e| format!("Ошибка фоновой проверки обновлений: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        check_github_releases(is_portable, socks_proxy_url.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой проверки обновлений: {e}"))?
 }
 
 /// Downloads, verifies Ed25519 signature, runs `before_install` (to stop Xray and release
@@ -259,7 +261,7 @@ pub async fn check_updates(
 pub async fn install_signed_update<F>(
     app: &AppHandle,
     is_portable: bool,
-    socks_port: Option<u16>,
+    socks_proxy_url: Option<String>,
     before_install: F,
 ) -> Result<(), String>
 where
@@ -281,9 +283,9 @@ where
         .pubkey(pk.to_string())
         .endpoints(vec![endpoint])
         .map_err(|e| format!("Некорректный endpoint апдейтера: {e}"))?
-        .timeout(Duration::from_secs(60));
-    if let Some(port) = socks_port {
-        if let Ok(proxy_url) = Url::parse(&format!("socks5h://127.0.0.1:{port}")) {
+        .timeout(Duration::from_secs(300));
+    if let Some(ref raw_proxy) = socks_proxy_url {
+        if let Ok(proxy_url) = Url::parse(raw_proxy) {
             builder = builder.proxy(proxy_url);
         }
     }
@@ -322,7 +324,16 @@ pub fn open_verified_release_url(url: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        use crate::system::to_wide;
+        use crate::system::{is_elevated, to_wide, windows_dir};
+        // When running elevated (TUN mode), delegate URL opening to explorer.exe so the
+        // user's default browser is never launched with Administrator privileges.
+        if is_elevated() {
+            std::process::Command::new(windows_dir().join("explorer.exe"))
+                .arg(url)
+                .spawn()
+                .map_err(|_| "Не удалось открыть страницу релиза в браузере.".to_string())?;
+            return Ok(());
+        }
         use std::ptr::null;
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
         let verb = to_wide("open");

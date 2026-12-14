@@ -133,7 +133,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.3.2',
+        version: '0.3.3',
         xrayVersion: 'v26.11.9',
         isPortable: false,
         isElevated: false,
@@ -312,8 +312,8 @@ export async function revealDiagnosticsArchive(path: string): Promise<void> {
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: '0.3.2',
-      latestVersion: '0.3.2',
+      currentVersion: '0.3.3',
+      latestVersion: '0.3.3',
       updateAvailable: false,
       isPortable: false,
       canAutoInstall: false,

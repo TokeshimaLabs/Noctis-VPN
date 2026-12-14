@@ -1,0 +1,338 @@
+import { AlertTriangle, ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
+import type { DomainStrategy, GeoTagIssue, Preferences, RoutingPreset } from '@/lib/types'
+import { cn } from '@/lib/utils'
+
+interface RoutingViewProps {
+  prefs: Preferences
+  activePreset: RoutingPreset
+  geoIssues: GeoTagIssue[]
+  invalidGeoTagSet: Set<string>
+  remoteDnsDraft: string
+  directDnsDraft: string
+  fieldErrors: Record<string, string>
+  onAddPreset: () => void
+  onSelectPreset: (id: string) => void
+  onDeleteActivePreset: () => void
+  onOpenRuleModal: () => void
+  onChangeDomainStrategy: (val: DomainStrategy) => void
+  onChangeDefaultOutbound: (val: 'proxy' | 'direct') => void
+  onToggleRule: (ruleId: string, enabled: boolean) => void
+  onMoveRule: (ruleId: string, dir: -1 | 1) => void
+  onDeleteRule: (ruleId: string) => void
+  onRemoteDnsDraftChange: (v: string) => void
+  onDirectDnsDraftChange: (v: string) => void
+  onCommitDns: (field: 'remoteDns' | 'directDns', raw: string) => void
+  onRevertDns: (field: 'remoteDns' | 'directDns') => void
+  onToggleFakeIp: (v: boolean) => void
+}
+
+export function RoutingView({
+  prefs,
+  activePreset,
+  geoIssues,
+  invalidGeoTagSet,
+  remoteDnsDraft,
+  directDnsDraft,
+  fieldErrors,
+  onAddPreset,
+  onSelectPreset,
+  onDeleteActivePreset,
+  onOpenRuleModal,
+  onChangeDomainStrategy,
+  onChangeDefaultOutbound,
+  onToggleRule,
+  onMoveRule,
+  onDeleteRule,
+  onRemoteDnsDraftChange,
+  onDirectDnsDraftChange,
+  onCommitDns,
+  onRevertDns,
+  onToggleFakeIp,
+}: RoutingViewProps) {
+  return (
+    <section className="flex flex-1 flex-col gap-5 overflow-y-auto p-6">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex flex-col gap-0.5">
+          <h2 className="text-base font-semibold">Маршрутизация и DNS</h2>
+          <p className="text-xs text-muted-foreground">
+            Кастомные пресеты по доменам, IP/CIDR и процессам ПК. Правила по процессам полноценно
+            работают в режиме TUN.
+          </p>
+        </div>
+        <Button size="sm" onClick={onAddPreset}>
+          <Plus />
+          Новый пресет
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-12 items-start gap-4">
+        <div className="col-span-4 flex flex-col gap-2">
+          {prefs.presets.map((preset) => {
+            const active = preset.id === activePreset.id
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => onSelectPreset(preset.id)}
+                className={cn(
+                  'btn-tactile flex flex-col gap-1 rounded-xl border p-3 text-left cursor-pointer',
+                  active
+                    ? 'border-turq-border bg-turq-soft'
+                    : 'border-border bg-card hover:border-border-strong',
+                )}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-sm font-medium">{preset.name}</span>
+                  <span className="rounded bg-elevated px-1.5 py-0.5 font-mono-num text-xs text-muted-foreground">
+                    {preset.rules.filter((r) => r.enabled).length}
+                  </span>
+                </div>
+                <span className="line-clamp-2 text-xs text-muted-foreground">
+                  {preset.description}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+
+        <div className="col-span-8 flex flex-col gap-4 rounded-xl border border-border bg-card p-4">
+          <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <div className="flex items-center gap-2">
+                <h3 className="truncate text-sm font-semibold">{activePreset.name}</h3>
+                <Badge variant="default">Активен</Badge>
+              </div>
+              <p className="text-xs text-muted-foreground">{activePreset.description}</p>
+            </div>
+            <div className="flex items-center gap-2">
+              {!activePreset.builtin ? (
+                <Button variant="destructive" size="sm" onClick={onDeleteActivePreset}>
+                  Удалить
+                </Button>
+              ) : null}
+              <Button size="sm" onClick={onOpenRuleModal}>
+                <Plus />
+                Правило
+              </Button>
+            </div>
+          </div>
+
+          {geoIssues.length > 0 ? (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-[rgba(248,113,113,0.34)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+            >
+              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+              <span>
+                Неизвестные теги в текущей geo-базе:{' '}
+                <span className="font-mono-num">{geoIssues.map((i) => i.tag).join(', ')}</span>.
+                Удалите их, отключите правило или обновите geo-базу в Настройках.
+              </span>
+            </div>
+          ) : null}
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs text-muted-foreground">DomainStrategy</span>
+              <Select
+                value={activePreset.domainStrategy}
+                onValueChange={(val) => onChangeDomainStrategy(val as DomainStrategy)}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="IPIfNonMatch">IPIfNonMatch</SelectItem>
+                    <SelectItem value="AsIs">AsIs</SelectItem>
+                    <SelectItem value="IPOnDemand">IPOnDemand</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs text-muted-foreground">Маршрут по умолчанию</span>
+              <Select
+                value={activePreset.defaultOutbound}
+                onValueChange={(val) => onChangeDefaultOutbound(val as 'proxy' | 'direct')}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="proxy">Proxy (через VPN)</SelectItem>
+                    <SelectItem value="direct">Direct (напрямую)</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2">
+            {activePreset.rules.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-border-strong p-5 text-center text-xs text-muted-foreground">
+                Нет правил. Нажмите «+ Правило», чтобы добавить домены, IP или процессы.
+              </div>
+            ) : (
+              activePreset.rules.map((rule, idx) => (
+                <div
+                  key={rule.id}
+                  className={cn(
+                    'flex flex-col gap-2 rounded-xl border border-border bg-elevated p-3',
+                    !rule.enabled && 'opacity-55',
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <Switch
+                        checked={rule.enabled}
+                        onCheckedChange={(v) => onToggleRule(rule.id, v)}
+                      />
+                      <span className="truncate text-sm font-medium">{rule.name}</span>
+                      <Badge
+                        variant={
+                          rule.action === 'proxy'
+                            ? 'default'
+                            : rule.action === 'block'
+                              ? 'destructive'
+                              : 'muted'
+                        }
+                      >
+                        {rule.action === 'proxy'
+                          ? 'Proxy'
+                          : rule.action === 'block'
+                            ? 'Block'
+                            : 'Direct'}
+                      </Badge>
+                    </div>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        disabled={idx === 0}
+                        onClick={() => onMoveRule(rule.id, -1)}
+                        aria-label="Выше"
+                      >
+                        <ArrowUp />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        disabled={idx === activePreset.rules.length - 1}
+                        onClick={() => onMoveRule(rule.id, 1)}
+                        aria-label="Ниже"
+                      >
+                        <ArrowDown />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => onDeleteRule(rule.id)}
+                        aria-label="Удалить правило"
+                        className="text-muted-foreground hover:text-destructive"
+                      >
+                        <Trash2 />
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {rule.domains.map((d) => (
+                      <Badge
+                        key={`d-${d}`}
+                        variant={invalidGeoTagSet.has(`${rule.id}::${d}`) ? 'destructive' : 'muted'}
+                      >
+                        dom: {d}
+                      </Badge>
+                    ))}
+                    {rule.ips.map((ip) => (
+                      <Badge
+                        key={`ip-${ip}`}
+                        variant={
+                          invalidGeoTagSet.has(`${rule.id}::${ip}`) ? 'destructive' : 'muted'
+                        }
+                      >
+                        ip: {ip}
+                      </Badge>
+                    ))}
+                    {rule.processes.map((proc) => (
+                      <Badge key={`p-${proc}`} variant="default">
+                        exe: {proc}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-3 items-start gap-4 rounded-xl border border-border bg-card p-4">
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="remote-dns" className="text-xs font-medium text-muted-foreground">
+            Remote DNS (всегда через Proxy)
+          </label>
+          <Input
+            id="remote-dns"
+            aria-invalid={Boolean(fieldErrors.remoteDns)}
+            className="font-mono-num"
+            value={remoteDnsDraft}
+            onChange={(e) => onRemoteDnsDraftChange(e.target.value)}
+            onBlur={() => onCommitDns('remoteDns', remoteDnsDraft)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') onCommitDns('remoteDns', remoteDnsDraft)
+              if (e.key === 'Escape') onRevertDns('remoteDns')
+            }}
+          />
+          {fieldErrors.remoteDns ? (
+            <span className="text-xs text-destructive">{fieldErrors.remoteDns}</span>
+          ) : null}
+        </div>
+
+        <div className="flex flex-col gap-1.5">
+          <label htmlFor="direct-dns" className="text-xs font-medium text-muted-foreground">
+            Direct DNS (для прямых доменов)
+          </label>
+          <Input
+            id="direct-dns"
+            aria-invalid={Boolean(fieldErrors.directDns)}
+            className="font-mono-num"
+            value={directDnsDraft}
+            onChange={(e) => onDirectDnsDraftChange(e.target.value)}
+            onBlur={() => onCommitDns('directDns', directDnsDraft)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') onCommitDns('directDns', directDnsDraft)
+              if (e.key === 'Escape') onRevertDns('directDns')
+            }}
+          />
+          {fieldErrors.directDns ? (
+            <span className="text-xs text-destructive">{fieldErrors.directDns}</span>
+          ) : null}
+        </div>
+
+        <div className="flex h-9 items-center justify-between gap-3 pt-5">
+          <div className="flex flex-col">
+            <span className="text-xs font-medium">FakeIP (TUN)</span>
+            <span className="text-xs text-muted-foreground">Сброс DNS-кэша при выходе</span>
+          </div>
+          <Switch checked={prefs.dns.fakeIp} onCheckedChange={onToggleFakeIp} />
+        </div>
+      </div>
+    </section>
+  )
+}

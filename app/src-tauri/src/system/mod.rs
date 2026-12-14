@@ -63,6 +63,68 @@ pub(crate) fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Converts a NUL-terminated UTF-16 pointer into a Rust `String`.
+///
+/// # Safety
+/// `ptr` must be null or point to a valid NUL-terminated UTF-16 string.
+#[cfg(windows)]
+pub(crate) unsafe fn pwstr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+/// Returns the authoritative Windows `System32` directory via `GetSystemDirectoryW`
+/// (immune to spoofable `%SystemRoot%` environment variables).
+#[cfg(windows)]
+pub(crate) fn windows_system_dir() -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    }
+    PathBuf::from(r"C:\Windows\System32")
+}
+
+/// Returns the authoritative Windows root directory via `GetWindowsDirectoryW`
+/// (immune to spoofable `%SystemRoot%` environment variables).
+#[cfg(windows)]
+pub(crate) fn windows_dir() -> PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    }
+    PathBuf::from(r"C:\Windows")
+}
+
+/// Generates a 128-bit cryptographically secure random lowercase hex string via OS CSPRNG.
+pub(crate) fn random_hex_128() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Formats a local `socks5h://` proxy URL with optional percent-encoded LAN credentials.
+pub fn format_local_socks5_url(port: u16, auth: Option<(&str, &str)>) -> String {
+    match auth {
+        Some((user, pass)) if !user.is_empty() && !pass.is_empty() => {
+            use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+            let u = utf8_percent_encode(user, NON_ALPHANUMERIC);
+            let p = utf8_percent_encode(pass, NON_ALPHANUMERIC);
+            format!("socks5h://{u}:{p}@127.0.0.1:{port}")
+        }
+        _ => format!("socks5h://127.0.0.1:{port}"),
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -216,11 +278,8 @@ mod win {
             }
         }
 
-        // Fallback: invoke `%SystemRoot%\System32\ipconfig.exe /flushdns` directly without shell.
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let ipconfig = sys_root.join("System32").join("ipconfig.exe");
+        // Fallback: invoke authoritative `System32\ipconfig.exe /flushdns` directly without shell.
+        let ipconfig = windows_system_dir().join("ipconfig.exe");
         let _ = Command::new(ipconfig)
             .arg("/flushdns")
             .creation_flags(CREATE_NO_WINDOW)
@@ -492,5 +551,17 @@ mod tests {
         let free = pick_free_local_port().unwrap();
         assert!(free > 0);
         assert!(check_port_available("127.0.0.1", free).is_ok());
+    }
+
+    #[test]
+    fn formats_authenticated_local_socks5_url_accepted_by_ureq() {
+        let plain = format_local_socks5_url(10808, None);
+        assert_eq!(plain, "socks5h://127.0.0.1:10808");
+        assert!(ureq::Proxy::new(&plain).is_ok());
+
+        let with_auth = format_local_socks5_url(10808, Some(("my user", "p@ss:word/1")));
+        assert!(with_auth.starts_with("socks5h://"));
+        assert!(with_auth.ends_with("@127.0.0.1:10808"));
+        assert!(ureq::Proxy::new(&with_auth).is_ok());
     }
 }

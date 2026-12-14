@@ -30,12 +30,31 @@ pub fn dns_host(raw: &str) -> Option<DnsHost> {
         return Some(DnsHost::Ip(ip.to_string()));
     }
 
-    let candidate = if trimmed.contains("://") {
+    let has_scheme = trimmed.contains("://");
+    let candidate = if has_scheme {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
     };
     let parsed = Url::parse(&candidate).ok()?;
+    if has_scheme
+        && !matches!(
+            parsed.scheme(),
+            "https"
+                | "tls"
+                | "quic"
+                | "udp"
+                | "tcp"
+                | "h2c"
+                | "https+local"
+                | "tls+local"
+                | "quic+local"
+                | "udp+local"
+                | "tcp+local"
+        )
+    {
+        return None;
+    }
     let host = parsed.host_str()?;
     let bare = host
         .strip_prefix('[')
@@ -51,16 +70,67 @@ pub fn dns_host(raw: &str) -> Option<DnsHost> {
     }
 }
 
-fn strip_external_outbound_refs(outbound: &mut Map<String, Value>) {
-    // Raw imported JSON outbounds may reference external proxy tags absent from Noctis's config.
-    outbound.remove("proxySettings");
-    if let Some(sockopt) = outbound
-        .get_mut("streamSettings")
-        .and_then(Value::as_object_mut)
-        .and_then(|s| s.get_mut("sockopt"))
-        .and_then(Value::as_object_mut)
-    {
-        sockopt.remove("dialerProxy");
+fn is_forbidden_outbound_key(key: &str) -> bool {
+    // Match case-insensitively because Go's `encoding/json` in Xray accepts any casing.
+    const FORBIDDEN: &[&str] = &[
+        "proxySettings",
+        "sendThrough",
+        "masterKeyLog",
+        "certificateFile",
+        "keyFile",
+        "dialerProxy",
+        "interface",
+        "tproxy",
+    ];
+    FORBIDDEN.iter().any(|f| key.eq_ignore_ascii_case(f))
+}
+
+fn has_inline_cert_bytes(obj: &Map<String, Value>) -> bool {
+    obj.iter().any(|(k, v)| {
+        (k.eq_ignore_ascii_case("certificate") || k.eq_ignore_ascii_case("key"))
+            && match v {
+                Value::Array(arr) => !arr.is_empty(),
+                Value::String(s) => !s.trim().is_empty(),
+                _ => false,
+            }
+    })
+}
+
+fn strip_forbidden_recursive(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.retain(|k, _| !is_forbidden_outbound_key(k));
+            for (k, v) in map.iter_mut() {
+                strip_forbidden_recursive(v);
+                if k.eq_ignore_ascii_case("certificates") {
+                    // Drop file-only certificate entries that became empty after removing certificateFile/keyFile.
+                    if let Some(arr) = v.as_array_mut() {
+                        arr.retain(|item| item.as_object().is_some_and(has_inline_cert_bytes));
+                    }
+                }
+            }
+            map.retain(|k, v| {
+                !(k.eq_ignore_ascii_case("certificates") && v.as_array().is_some_and(Vec::is_empty))
+            });
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                strip_forbidden_recursive(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Recursively strips unsafe or external-reference fields from an imported outbound JSON object
+/// (including nested `streamSettings` inside `xhttpSettings.extra.downloadSettings`) so untrusted
+/// configs cannot write files via `masterKeyLog`, read local files via `certificateFile`/`keyFile`,
+/// or bind interfaces, while preserving inline PEM `certificates`.
+pub(crate) fn sanitize_outbound_json(outbound: &mut Map<String, Value>) {
+    let mut wrapped = Value::Object(std::mem::take(outbound));
+    strip_forbidden_recursive(&mut wrapped);
+    if let Value::Object(cleaned) = wrapped {
+        *outbound = cleaned;
     }
 }
 
@@ -85,12 +155,15 @@ fn has_any_flow(outbound: &Map<String, Value>) -> bool {
         })
 }
 
-/// Builds a complete Xray-core v26.11.9 JSON config for System Proxy / Manual mode.
+/// Builds a complete Xray-core v26.11.9 JSON config for System Proxy / TUN / Manual mode.
+/// When `local_sys_http_port` is `Some(port)`, adds a loopback-only unauthenticated HTTP inbound
+/// for Windows System Proxy so LAN proxy credentials never break local Windows apps with 407.
 pub fn build_xray_config(
     prefs: &Preferences,
     server: &ServerProfile,
     preset: &RoutingPreset,
     metrics_port: u16,
+    local_sys_http_port: Option<u16>,
 ) -> Result<Value, String> {
     prefs.validate()?;
 
@@ -99,7 +172,7 @@ pub fn build_xray_config(
         return Err("Профиль сервера не содержит корректный outbound JSON.".to_string());
     };
     proxy_obj.insert("tag".to_string(), Value::String("proxy".to_string()));
-    strip_external_outbound_refs(proxy_obj);
+    sanitize_outbound_json(proxy_obj);
 
     // Mux breaks XTLS Vision flow; enable only when no user entry specifies a flow.
     let uses_flow = has_any_flow(proxy_obj);
@@ -165,8 +238,7 @@ pub fn build_xray_config(
     };
     let is_tun = prefs.proxy_mode == "tun";
     let use_fake_ip = is_tun && prefs.dns.fake_ip;
-    let has_lan_auth =
-        prefs.allow_lan && !prefs.lan_user.trim().is_empty() && !prefs.lan_pass.is_empty();
+    let has_lan_auth = prefs.has_lan_auth();
 
     let mut socks_settings = Map::new();
     socks_settings.insert("udp".to_string(), Value::Bool(true));
@@ -216,6 +288,20 @@ pub fn build_xray_config(
             }
         }),
     ];
+
+    if let Some(sys_port) = local_sys_http_port {
+        inbounds.push(json!({
+            "tag": "system-http-in",
+            "listen": "127.0.0.1",
+            "port": sys_port,
+            "protocol": "http",
+            "settings": {},
+            "sniffing": {
+                "enabled": true,
+                "destOverride": sniff_override
+            }
+        }));
+    }
 
     if is_tun {
         // Use fd00:6e6f:6374::/64 ULA for TUN gateway so it never overlaps Xray's fc00::/18 FakeIPv6 pool.
@@ -426,7 +512,7 @@ pub fn build_delay_probe_config(
         if let Some(mut obj) = srv.outbound.as_object().cloned() {
             let tag = format!("p-{idx}");
             obj.insert("tag".to_string(), Value::String(tag.clone()));
-            strip_external_outbound_refs(&mut obj);
+            sanitize_outbound_json(&mut obj);
             outbounds.push(Value::Object(obj));
             accounts.push(json!({ "user": tag, "pass": probe_pass }));
             rules.push(json!({
@@ -492,7 +578,7 @@ mod tests {
             ..Default::default()
         };
         let preset = prefs.active_preset().unwrap().clone();
-        let cfg = build_xray_config(&prefs, &sample_vless(), &preset, 18999).unwrap();
+        let cfg = build_xray_config(&prefs, &sample_vless(), &preset, 18999, None).unwrap();
 
         // Exact top-level keys (catches typos Xray would silently ignore).
         let keys: Vec<&str> = cfg
@@ -579,8 +665,34 @@ mod tests {
             "vless://11111111-1111-1111-1111-111111111111@cdn.example.com:443?type=xhttp&security=tls&path=%2Fx#XHTTP",
         )
         .unwrap();
-        // Inject a dangling dialerProxy as a raw JSON import could contain; generator must strip it.
-        srv_xhttp.outbound["streamSettings"]["sockopt"] = json!({ "dialerProxy": "missing-tag" });
+        // Inject dangerous fields (top-level, mixed-case, and nested downloadSettings) as an untrusted JSON could contain.
+        srv_xhttp.outbound["sendThrough"] = json!("0.0.0.0");
+        srv_xhttp.outbound["streamSettings"]["sockopt"] =
+            json!({ "dialerProxy": "missing-tag", "interface": "eth0" });
+        srv_xhttp.outbound["streamSettings"]["tlsSettings"]["certificates"] = json!([{
+            "usage": "verify",
+            "certificate": ["-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"],
+            "certificateFile": "C:/Windows/win.ini",
+            "keyFile": "C:/Windows/win.ini"
+        }]);
+        srv_xhttp.outbound["streamSettings"]["tlsSettings"]["MasterKeyLog"] =
+            json!("C:/Windows/Temp/leaked-keys.log");
+        srv_xhttp.outbound["streamSettings"]["xhttpSettings"]["extra"] = json!({
+            "downloadSettings": {
+                "address": "cdn.example.com",
+                "port": 443,
+                "network": "xhttp",
+                "security": "tls",
+                "tlsSettings": {
+                    "serverName": "cdn.example.com",
+                    "masterKeyLog": "C:/Windows/System32/evil.log",
+                    "certificates": [{ "certificateFile": "C:/Windows/win.ini" }]
+                },
+                "sockopt": {
+                    "dialerProxy": "missing-nested-tag"
+                }
+            }
+        });
 
         let prefs_frag_mux = Preferences {
             tls_fragment: true,
@@ -588,12 +700,66 @@ mod tests {
             ..Default::default()
         };
 
-        let main_cfg = build_xray_config(&prefs_default, &srv_vision, &preset, 19001).unwrap();
-        let frag_mux_cfg = build_xray_config(&prefs_frag_mux, &srv_xhttp, &preset, 19003).unwrap();
+        let main_cfg =
+            build_xray_config(&prefs_default, &srv_vision, &preset, 19001, None).unwrap();
+        let frag_mux_cfg =
+            build_xray_config(&prefs_frag_mux, &srv_xhttp, &preset, 19003, None).unwrap();
+        assert!(frag_mux_cfg.pointer("/outbounds/0/sendThrough").is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/tlsSettings/certificates/0/certificateFile")
+            .is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/tlsSettings/certificates/0/keyFile")
+            .is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/tlsSettings/certificates/0/certificate")
+            .is_some());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/tlsSettings/MasterKeyLog")
+            .is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/sockopt/interface")
+            .is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/xhttpSettings/extra/downloadSettings/tlsSettings/masterKeyLog")
+            .is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/xhttpSettings/extra/downloadSettings/tlsSettings/certificates/0/certificateFile")
+            .is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/xhttpSettings/extra/downloadSettings/sockopt/dialerProxy")
+            .is_none());
         assert_eq!(
             frag_mux_cfg.pointer("/outbounds/0/mux/enabled"),
             Some(&json!(true))
         );
+        let prefs_sys_lan_auth = Preferences {
+            proxy_mode: "system".to_string(),
+            allow_lan: true,
+            lan_user: "noctis".to_string(),
+            lan_pass: "secret123".to_string(),
+            ..Default::default()
+        };
+        let sys_lan_cfg = build_xray_config(
+            &prefs_sys_lan_auth,
+            &srv_vision,
+            &preset,
+            19005,
+            Some(19006),
+        )
+        .unwrap();
+        assert_eq!(
+            sys_lan_cfg.pointer("/inbounds/2/tag"),
+            Some(&json!("system-http-in"))
+        );
+        assert_eq!(
+            sys_lan_cfg.pointer("/inbounds/2/listen"),
+            Some(&json!("127.0.0.1"))
+        );
+        assert!(sys_lan_cfg
+            .pointer("/inbounds/2/settings/accounts")
+            .is_none());
+
         let prefs_tun = Preferences {
             proxy_mode: "tun".to_string(),
             allow_lan: true,
@@ -611,7 +777,8 @@ mod tests {
             ips: vec![],
             processes: vec!["Discord.exe".to_string(), "C:\\Games\\Steam\\".to_string()],
         });
-        let tun_cfg = build_xray_config(&prefs_tun, &srv_vision, &preset_with_proc, 19004).unwrap();
+        let tun_cfg =
+            build_xray_config(&prefs_tun, &srv_vision, &preset_with_proc, 19004, None).unwrap();
         assert_eq!(tun_cfg.pointer("/inbounds/2/protocol"), Some(&json!("tun")));
         assert_eq!(
             tun_cfg.pointer("/inbounds/2/settings/autoSystemWfpBlockLeak"),
@@ -640,6 +807,7 @@ mod tests {
         for (name, cfg) in [
             ("main", main_cfg),
             ("fragment+mux", frag_mux_cfg),
+            ("sys-proxy+lan-auth", sys_lan_cfg),
             ("tun+fakedns+proc+lan-auth", tun_cfg),
             ("probe", probe_cfg),
         ] {

@@ -2235,9 +2235,10 @@ dependencies = [
 
 [[package]]
 name = "noctis"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
+ "getrandom 0.3.4",
  "percent-encoding",
  "serde",
  "serde_json",

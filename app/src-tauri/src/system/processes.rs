@@ -75,6 +75,7 @@ pub fn extract_service_exe_path(cmd_line: &str) -> Option<String> {
 #[cfg(windows)]
 mod win {
     use super::*;
+    use crate::system::pwstr_to_string;
     use std::{
         collections::BTreeMap,
         ffi::c_void,
@@ -104,17 +105,6 @@ mod win {
     fn wide_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         String::from_utf16_lossy(&buf[..len])
-    }
-
-    unsafe fn pwstr_to_string(ptr: *const u16) -> String {
-        if ptr.is_null() {
-            return String::new();
-        }
-        let mut len = 0usize;
-        while unsafe { *ptr.add(len) } != 0 {
-            len += 1;
-        }
-        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
     }
 
     fn query_process_full_path(pid: u32) -> Option<String> {
@@ -221,7 +211,9 @@ mod win {
                 );
             }
             if bytes_needed > 0 {
-                let mut buf = vec![0u8; bytes_needed as usize];
+                // Use u64-backed buffer so `ENUM_SERVICE_STATUS_PROCESSW` (8-byte aligned on x64) is aligned.
+                let mut buf = vec![0u64; (bytes_needed as usize).div_ceil(size_of::<u64>())];
+                let buf_bytes = buf.len() * size_of::<u64>();
                 resume_handle = 0;
                 let ok = unsafe {
                     EnumServicesStatusExW(
@@ -229,19 +221,23 @@ mod win {
                         SC_ENUM_PROCESS_INFO,
                         SERVICE_WIN32,
                         SERVICE_ACTIVE,
-                        buf.as_mut_ptr(),
-                        bytes_needed,
+                        buf.as_mut_ptr().cast::<u8>(),
+                        buf_bytes as u32,
                         &mut bytes_needed,
                         &mut services_returned,
                         &mut resume_handle,
                         null(),
                     )
                 };
-                if ok != 0 && services_returned > 0 {
+                let count = services_returned as usize;
+                let fits = count
+                    .checked_mul(size_of::<ENUM_SERVICE_STATUS_PROCESSW>())
+                    .is_some_and(|req| req <= buf_bytes);
+                if ok != 0 && count > 0 && fits {
                     let items = unsafe {
                         std::slice::from_raw_parts(
                             buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
-                            services_returned as usize,
+                            count,
                         )
                     };
                     for item in items {
@@ -317,14 +313,16 @@ mod win {
         unsafe {
             let _ = QueryServiceConfigW(svc, null_mut(), 0, &mut needed);
         }
-        if needed == 0 {
+        if (needed as usize) < size_of::<QUERY_SERVICE_CONFIGW>() {
             unsafe { CloseServiceHandle(svc) };
             return None;
         }
-        let mut buf = vec![0u8; needed as usize];
+        // Use u64-backed buffer so `QUERY_SERVICE_CONFIGW` (8-byte aligned on x64) is aligned.
+        let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+        let buf_bytes = (buf.len() * size_of::<u64>()) as u32;
         let cfg_ptr = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-        let ok = unsafe { QueryServiceConfigW(svc, cfg_ptr, needed, &mut needed) };
-        let res = if ok != 0 {
+        let ok = unsafe { QueryServiceConfigW(svc, cfg_ptr, buf_bytes, &mut needed) };
+        let res = if ok != 0 && (needed as usize) >= size_of::<QUERY_SERVICE_CONFIGW>() {
             let bin = unsafe { pwstr_to_string((*cfg_ptr).lpBinaryPathName) };
             (!bin.is_empty()).then_some(bin)
         } else {

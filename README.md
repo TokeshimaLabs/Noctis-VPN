@@ -9,17 +9,17 @@
 </p>
 
 <p align="center">
-  <strong>Русский</strong> · <a href="./docs/README.en.md">English</a> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Скачать v0.3.2 Beta</a>
+  <strong>Русский</strong> · <a href="./docs/README.en.md">English</a> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Скачать v0.3.3 Beta</a>
 </p>
 
 ---
 
 ## Скачать
 
-Актуальная версия: **`v0.3.2 Beta`** (Windows 10 / 11, x64) — [перейти к релизам](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
+Актуальная версия: **`v0.3.3 Beta`** (Windows 10 / 11, x64) — [перейти к релизам](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
 
-- **Установщик (`Noctis_0.3.2_x64-setup.exe`)** — стандартная установка (для текущего пользователя или в `Program Files`), хранит настройки в `%APPDATA%\Noctis\`.
-- **Portable (`Noctis-v0.3.2-windows-x64-portable.zip`)** — распакуйте в любую папку и запустите `Noctis.exe`; все настройки и базы хранятся рядом в `.\data\`.
+- **Установщик (`Noctis_0.3.3_x64-setup.exe`)** — стандартная установка (для текущего пользователя или в `Program Files`), хранит настройки в `%APPDATA%\Noctis\`.
+- **Portable (`Noctis-v0.3.3-windows-x64-portable.zip`)** — распакуйте в любую папку и запустите `Noctis.exe`; все настройки и базы хранятся рядом в `.\data\`.
 
 ## Возможности
 
@@ -31,6 +31,7 @@
 ## Полезные заметки
 
 - **Windows SmartScreen:** тестовые Beta-сборки не подписаны платным EV-сертификатом, поэтому при первом запуске установщика Windows может показать стандартное предупреждение SmartScreen.
+- **Хранение ключей в Portable:** `.\data\settings.json` хранит профили и ссылки подписок в открытом виде — на общем ПК держите Portable-папку внутри своего профиля Windows или используйте установщик (`%APPDATA%\Noctis\`).
 - **WebView2 (Windows 10):** для Portable-версии на старых сборках Windows 10 требуется [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (в Windows 11 уже встроен).
 - **Ручной сброс сети:** если нужно вернуть исходные настройки прокси Windows и очистить DNS-кэш вручную (без сброса автозапуска), выполните:
   ```powershell

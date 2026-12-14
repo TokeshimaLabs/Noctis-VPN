@@ -2,6 +2,20 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.3.3] - 2026-12-14
+
+### Security
+- **Recursive outbound JSON sanitization:** recursively strips `masterKeyLog`, `certificateFile`, `keyFile`, `proxySettings`, `sendThrough`, `dialerProxy`, `interface`, and `tproxy` (case-insensitively, including nested `xhttpSettings.extra.downloadSettings`) while preserving inline PEM `certificates` pinning; adds an `Insecure` badge in the server table when `allowInsecure` is enabled; enforces a 5 MB cap on raw imports.
+- **Subscription SSRF & redirect hardening:** disables automatic redirects and validates up to 5 hops pre-request (blocking HTTPS→HTTP downgrade, non-HTTP(S) schemes, IPv4-mapped IPv6 `[::ffff:127.0.0.1]`, `0.0.0.0/8`, CGNAT `100.64.0.0/10`, link-local/ULA IPv6, and direct DNS targets resolving to local/private IPs).
+- **Authoritative Windows paths & elevation hygiene:** resolves `schtasks.exe`, `explorer.exe`, and `ipconfig.exe` via Win32 `GetSystemDirectoryW` / `GetWindowsDirectoryW` (immune to `%SystemRoot%` spoofing), fails closed when current user SID cannot be queried for Task Scheduler XML, uses OS CSPRNG (`getrandom`) for local SOCKS5 probe passwords and temp filenames, and opens release URLs via `explorer.exe` when elevated so the browser is never spawned as Admin.
+- **Diagnostics redaction & CI/CD hardening:** redacts `encryption`, `authorization`, `cookie`, custom `headers` objects, and Cyrillic user profile paths case-insensitively; sets `permissions: contents: read` in `ci.yml`, pins all GitHub Actions to 40-char commit SHAs, and moves all `${{ ... }}` expressions into `env:` in `release.yml`.
+
+### Fixed
+- **LAN authentication + System Proxy & tunnel requests:** adds a loopback-only `system-http-in` inbound when LAN auth is active in System Proxy mode (fixing `407 Proxy Authentication Required`) and passes percent-encoded LAN credentials to internal SOCKS5 clients (subscriptions, geo-updates, app updates).
+- **`Real Delay` 4 KB Windows pipe deadlock:** sends temporary probe `xray.exe` `stdout`/`stderr` to `Stdio::null` so large server lists never deadlock on warning output.
+- **Win32 FFI alignment safety:** uses 8-byte aligned `Vec<u64>` buffers with size checks for `ENUM_SERVICE_STATUS_PROCESSW`, `QUERY_SERVICE_CONFIGW`, and `TOKEN_USER`.
+- **Restart & subscription lifecycle races:** bumps a monotonic generation counter on `stop()`, `connect`, `save_preferences`, and `select_server` (plus a frontend sequence guard) so stale async restarts never resurrect a disconnected session; stops Xray with a warning if the active server is removed on subscription refresh; skips disabled routing rules during geo-tag validation; emits `connection-state` if Kill Switch activation fails; raises signed update download timeout to 300 s; splits `App.tsx` into per-tab view components isolating the 1-second session clock.
+
 ## [0.3.2] - 2026-12-14
 
 ### Fixed

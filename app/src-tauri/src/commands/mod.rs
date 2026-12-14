@@ -185,6 +185,7 @@ pub(crate) fn connect_blocking(
         (guard.prefs.clone(), srv, preset)
     };
 
+    let my_gen = state.xray.bump_generation();
     let res_dir = app.path().resource_dir().ok();
     let (_, geo_idx) =
         get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())?;
@@ -204,6 +205,7 @@ pub(crate) fn connect_blocking(
         &prefs,
         &server,
         &preset,
+        Some(my_gen),
     )
 }
 
@@ -253,7 +255,7 @@ pub async fn save_preferences(
     let res_dir = app.path().resource_dir().ok();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let (should_restart, sync_auto, flush_fakeip, active_server, active_preset) = {
+        let (should_restart, sync_auto, flush_fakeip, active_server, active_preset, my_gen) = {
             let mut guard = settings_arc
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
@@ -267,6 +269,7 @@ pub async fn save_preferences(
             updated.prefs = prefs.clone();
             store.save(&updated)?;
             *guard = updated;
+            let gen_val = xray.bump_generation();
 
             let connected = xray.status().connected;
             if connected && changed {
@@ -277,9 +280,9 @@ pub async fn save_preferences(
                     .or_else(|| guard.servers.first())
                     .cloned();
                 let preset = guard.prefs.active_preset().cloned();
-                (true, auto_changed, fakeip_disabled, srv, preset)
+                (true, auto_changed, fakeip_disabled, srv, preset, gen_val)
             } else {
-                (false, auto_changed, fakeip_disabled, None, None)
+                (false, auto_changed, fakeip_disabled, None, None, gen_val)
             }
         };
 
@@ -327,6 +330,7 @@ pub async fn save_preferences(
                     &prefs,
                     &srv,
                     &preset,
+                    Some(my_gen),
                 )?
             } else {
                 xray.status()
@@ -359,7 +363,7 @@ pub async fn select_server(
     let res_dir = app.path().resource_dir().ok();
 
     tauri::async_runtime::spawn_blocking(move || {
-        let (reconnect_target, prefs, preset) = {
+        let (reconnect_target, prefs, preset, my_gen) = {
             let mut guard = settings_arc
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
@@ -374,6 +378,7 @@ pub async fn select_server(
             updated.active_server_id = Some(id.clone());
             store.save(&updated)?;
             *guard = updated;
+            let gen_val = xray.bump_generation();
 
             let status = xray.status();
             if status.connected && status.server_id.as_deref() != Some(id.as_str()) {
@@ -381,9 +386,10 @@ pub async fn select_server(
                     Some(srv),
                     Some(guard.prefs.clone()),
                     guard.prefs.active_preset().cloned(),
+                    gen_val,
                 )
             } else {
-                (None, None, None)
+                (None, None, None, gen_val)
             }
         };
 
@@ -395,6 +401,7 @@ pub async fn select_server(
                 &prefs,
                 &srv,
                 &preset,
+                Some(my_gen),
             );
         }
 
@@ -521,7 +528,7 @@ pub async fn add_subscription(
 ) -> Result<SubscriptionMutationResponse, String> {
     ensure_writable(state.read_only)?;
 
-    let socks_port = if via_tunnel {
+    let socks_proxy_url = if via_tunnel {
         if !state.xray.status().connected {
             return Err(
                 "Чтобы загрузить подписку через туннель, сначала подключитесь к серверу."
@@ -532,16 +539,17 @@ pub async fn add_subscription(
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
-        Some(guard.prefs.socks_port)
+        Some(guard.prefs.local_socks5_proxy_url())
     } else {
         None
     };
 
     let url_trimmed = url.trim().to_string();
-    let fetched =
-        tauri::async_runtime::spawn_blocking(move || fetch_subscription(&url_trimmed, socks_port))
-            .await
-            .map_err(|e| format!("Ошибка фоновой задачи подписки: {e}"))??;
+    let fetched = tauri::async_runtime::spawn_blocking(move || {
+        fetch_subscription(&url_trimmed, socks_proxy_url.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Ошибка фоновой задачи подписки: {e}"))??;
 
     let sub_id = next_id("sub");
     let resolved_name = if !name.trim().is_empty() {
@@ -623,7 +631,7 @@ pub async fn refresh_subscription(
 ) -> Result<SubscriptionMutationResponse, String> {
     ensure_writable(state.read_only)?;
 
-    let (sub_url, via_tunnel, socks_port, sub_name) = {
+    let (sub_url, via_tunnel, socks_proxy_url, sub_name) = {
         let guard = state
             .settings
             .lock()
@@ -636,27 +644,28 @@ pub async fn refresh_subscription(
         (
             sub.url.clone(),
             sub.via_tunnel,
-            guard.prefs.socks_port,
+            guard.prefs.local_socks5_proxy_url(),
             sub.name.clone(),
         )
     };
 
-    let proxy_port = if via_tunnel {
+    let proxy_url = if via_tunnel {
         if !state.xray.status().connected {
             return Err(
                 "Для этой подписки включено обновление через туннель — сначала подключитесь."
                     .to_string(),
             );
         }
-        Some(socks_port)
+        Some(socks_proxy_url)
     } else {
         None
     };
 
-    let fetched =
-        tauri::async_runtime::spawn_blocking(move || fetch_subscription(&sub_url, proxy_port))
-            .await
-            .map_err(|e| format!("Ошибка обновления подписки: {e}"))??;
+    let fetched = tauri::async_runtime::spawn_blocking(move || {
+        fetch_subscription(&sub_url, proxy_url.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Ошибка обновления подписки: {e}"))??;
 
     let mut new_servers = fetched.servers;
     for srv in &mut new_servers {
@@ -664,11 +673,12 @@ pub async fn refresh_subscription(
     }
     let imported_count = new_servers.len();
 
-    let (subs_view, servers_view, active_server_id) = {
+    let (subs_view, servers_view, active_server_id, should_stop) = {
         let mut guard = state
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
+        let status = state.xray.status();
         let mut updated = guard.clone();
 
         let old_sub_servers: Vec<ServerProfile> = updated
@@ -718,6 +728,12 @@ pub async fn refresh_subscription(
 
         state.store.save(&updated)?;
         *guard = updated;
+
+        let orphaned = status.connected
+            && status
+                .server_id
+                .as_deref()
+                .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
         (
             guard
                 .subscriptions
@@ -726,7 +742,30 @@ pub async fn refresh_subscription(
                 .collect(),
             guard.servers.iter().map(ServerView::from).collect(),
             guard.active_server_id.clone(),
+            orphaned,
         )
+    };
+
+    let (connection, stop_notice) = if should_stop {
+        let xray = Arc::clone(&state.xray);
+        let app_stop = app.clone();
+        let stopped = tauri::async_runtime::spawn_blocking(move || xray.stop(Some(&app_stop)))
+            .await
+            .map_err(|e| format!("Ошибка остановки удалённого сервера: {e}"))??;
+        let msg = format!(
+            "Текущий сервер был удалён из подписки «{sub_name}» — подключение остановлено."
+        );
+        state.xray.push_log(Some(&app), "WARN", msg.clone());
+        (Some(stopped), Some(msg))
+    } else {
+        (None, None)
+    };
+
+    let combined_warning = match (stop_notice, fetched.warning) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     };
 
     state.xray.push_log(
@@ -740,9 +779,9 @@ pub async fn refresh_subscription(
         servers: servers_view,
         active_server_id,
         imported_count,
-        warning: fetched.warning,
+        warning: combined_warning,
         errors: fetched.errors,
-        connection: None,
+        connection,
     })
 }
 
@@ -1022,7 +1061,7 @@ pub async fn update_geo_files(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<GeoUpdateResponse, String> {
-    let (geo_source, socks_port, presets) = {
+    let (geo_source, socks_proxy_url, presets) = {
         let guard = state
             .settings
             .lock()
@@ -1031,7 +1070,7 @@ pub async fn update_geo_files(
             .xray
             .status()
             .connected
-            .then_some(guard.prefs.socks_port);
+            .then(|| guard.prefs.local_socks5_proxy_url());
         (
             guard.prefs.geo_source.clone(),
             socks,
@@ -1050,7 +1089,12 @@ pub async fn update_geo_files(
     );
 
     tauri::async_runtime::spawn_blocking(move || {
-        let idx = update_geo_databases(&geo_cache, store.data_dir(), &geo_source, socks_port)?;
+        let idx = update_geo_databases(
+            &geo_cache,
+            store.data_dir(),
+            &geo_source,
+            socks_proxy_url.as_deref(),
+        )?;
         let mut preset_reports = Vec::new();
         for preset in &presets {
             let issues = validate_preset_geo_tags(preset, &idx);
@@ -1175,7 +1219,7 @@ pub async fn check_for_updates(
     state: State<'_, AppState>,
 ) -> Result<UpdateCheckResult, String> {
     let is_portable = state.store.is_portable();
-    let socks_port = {
+    let socks_proxy_url = {
         let guard = state
             .settings
             .lock()
@@ -1184,9 +1228,9 @@ pub async fn check_for_updates(
             .xray
             .status()
             .connected
-            .then_some(guard.prefs.socks_port)
+            .then(|| guard.prefs.local_socks5_proxy_url())
     };
-    let res = check_updates(&app, is_portable, socks_port).await?;
+    let res = check_updates(&app, is_portable, socks_proxy_url).await?;
     if res.update_available {
         state.xray.push_log(
             Some(&app),
@@ -1204,7 +1248,7 @@ pub async fn check_for_updates(
 #[tauri::command]
 pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let is_portable = state.store.is_portable();
-    let socks_port = {
+    let socks_proxy_url = {
         let guard = state
             .settings
             .lock()
@@ -1213,7 +1257,7 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
             .xray
             .status()
             .connected
-            .then_some(guard.prefs.socks_port)
+            .then(|| guard.prefs.local_socks5_proxy_url())
     };
     state.xray.push_log(
         Some(&app),
@@ -1223,7 +1267,7 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
     let xray = Arc::clone(&state.xray);
     let app_for_stop = app.clone();
     // Download & verify first (using active tunnel if connected), then stop Xray right before installer runs.
-    install_signed_update(&app, is_portable, socks_port, move || {
+    install_signed_update(&app, is_portable, socks_proxy_url, move || {
         let _ = xray.stop(Some(&app_for_stop));
     })
     .await?;

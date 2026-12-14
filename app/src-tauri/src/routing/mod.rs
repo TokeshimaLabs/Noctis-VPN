@@ -173,7 +173,7 @@ pub fn update_geo_databases(
     geo_cache: &Mutex<Option<GeoIndex>>,
     data_dir: &Path,
     geo_source: &str,
-    socks_proxy_port: Option<u16>,
+    socks_proxy_url: Option<&str>,
 ) -> Result<GeoIndex, String> {
     let (geoip_url, geoip_sum_url, geosite_url, geosite_sum_url) = match geo_source {
         "ru-blocked" => (
@@ -194,8 +194,8 @@ pub fn update_geo_databases(
         .timeout_connect(Some(Duration::from_secs(GEO_CONNECT_TIMEOUT_SECS)))
         .timeout_recv_response(Some(Duration::from_secs(GEO_RESPONSE_TIMEOUT_SECS)))
         .timeout_recv_body(Some(Duration::from_secs(GEO_BODY_TIMEOUT_SECS)));
-    if let Some(port) = socks_proxy_port {
-        let proxy = ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))
+    if let Some(proxy_url) = socks_proxy_url {
+        let proxy = ureq::Proxy::new(proxy_url)
             .map_err(|e| format!("Не удалось настроить SOCKS5 для загрузки geo-баз: {e}"))?;
         cfg = cfg.proxy(Some(proxy));
     }
@@ -324,10 +324,13 @@ pub fn load_geo_index(geo_dir: &Path) -> GeoIndex {
     GeoIndex { geosite, geoip }
 }
 
-/// Validates every `geosite:*` and `geoip:*` reference in a preset against loaded `.dat` files.
+/// Validates every `geosite:*` and `geoip:*` reference in enabled rules of a preset against loaded `.dat` files.
 pub fn validate_preset_geo_tags(preset: &RoutingPreset, index: &GeoIndex) -> Vec<GeoTagIssue> {
     let mut issues = Vec::new();
     for rule in &preset.rules {
+        if !rule.enabled {
+            continue;
+        }
         for raw in &rule.domains {
             let trimmed = raw.trim();
             if let Some(rest) = trimmed
@@ -536,6 +539,11 @@ mod tests {
         assert_eq!(issues.len(), 2);
         assert_eq!(issues[0].tag, "geosite:definitely-nonexistent-tag");
         assert_eq!(issues[1].tag, "geoip:zz-nope");
+
+        // Disabled rules with missing tags must not block connection.
+        let mut disabled_preset = preset;
+        disabled_preset.rules[0].enabled = false;
+        assert!(validate_preset_geo_tags(&disabled_preset, &idx).is_empty());
     }
 
     #[test]

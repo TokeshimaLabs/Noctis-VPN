@@ -1,14 +1,13 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{hash_map::RandomState, HashMap, VecDeque},
-    hash::{BuildHasher, Hasher},
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -21,8 +20,8 @@ use crate::{
     store::{Preferences, RoutingPreset, ServerProfile},
     system::{
         check_port_available, enable_system_proxy, flush_dns_cache, is_elevated,
-        pick_free_local_port, restore_system_proxy, tray::refresh_tray_status, wfp::WfpKillSwitch,
-        JobGuard,
+        pick_free_local_port, random_hex_128, restore_system_proxy, tray::refresh_tray_status,
+        wfp::WfpKillSwitch, JobGuard,
     },
     xray::config::{build_delay_probe_config, build_xray_config},
 };
@@ -82,6 +81,9 @@ pub struct XrayManager {
     /// Serializes `start()` and `stop()` so concurrent async commands or `RunEvent::Exit`
     /// can never race during the Xray startup wait window.
     lifecycle: Mutex<()>,
+    /// Monotonic generation bumped on every connect/disconnect/settings save so stale async
+    /// restarts (e.g. `save_preferences` finishing after user clicked Disconnect) are dropped.
+    generation: AtomicU64,
     session: Arc<Mutex<Option<ActiveSession>>>,
     /// Dynamic WFP Kill Switch kept outside `ActiveSession` so it stays active if `xray.exe` crashes.
     kill_switch: Arc<Mutex<Option<WfpKillSwitch>>>,
@@ -100,12 +102,17 @@ impl XrayManager {
     pub fn new() -> Self {
         Self {
             lifecycle: Mutex::new(()),
+            generation: AtomicU64::new(0),
             session: Arc::new(Mutex::new(None)),
             kill_switch: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             log_seq: Arc::new(Mutex::new(1)),
             traffic: Arc::new(Mutex::new(TrafficStats::default())),
         }
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     pub fn status(&self) -> ConnectionStatus {
@@ -163,6 +170,7 @@ impl XrayManager {
         push_log_shared(&self.logs, &self.log_seq, app, level, message.into());
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &self,
         app: &AppHandle,
@@ -171,8 +179,14 @@ impl XrayManager {
         prefs: &Preferences,
         server: &ServerProfile,
         preset: &RoutingPreset,
+        expected_gen: Option<u64>,
     ) -> Result<ConnectionStatus, String> {
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(expected) = expected_gen {
+            if self.generation.load(Ordering::Acquire) != expected {
+                return Ok(self.status());
+            }
+        }
 
         let is_tun = prefs.proxy_mode == "tun";
         let want_kill_switch = is_tun && prefs.kill_switch;
@@ -201,6 +215,13 @@ impl XrayManager {
         check_port_available(listen_host, prefs.socks_port)?;
         check_port_available(listen_host, prefs.http_port)?;
         let metrics_port = pick_free_local_port()?;
+        // When LAN auth is active in System Proxy mode, add a loopback-only HTTP inbound without
+        // credentials for Windows System Proxy so local browsers don't hit 407 Proxy Auth Required.
+        let local_sys_http_port = if prefs.proxy_mode == "system" && prefs.has_lan_auth() {
+            Some(pick_free_local_port()?)
+        } else {
+            None
+        };
 
         let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
         let xray_bin = resolve_xray_binary()?;
@@ -219,7 +240,7 @@ impl XrayManager {
             let _ = restore_system_proxy(data_dir);
         }
 
-        let config = build_xray_config(prefs, server, preset, metrics_port)?;
+        let config = build_xray_config(prefs, server, preset, metrics_port, local_sys_http_port)?;
         let config_json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
 
         self.push_log(
@@ -231,7 +252,7 @@ impl XrayManager {
             ),
         );
 
-        let (mut child, job) = spawn_xray_with_stdin(&xray_bin, &geo_dir, &config_json)?;
+        let (mut child, job) = spawn_xray_with_stdin(&xray_bin, &geo_dir, &config_json, true)?;
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -314,7 +335,8 @@ impl XrayManager {
         }
 
         if prefs.proxy_mode == "system" {
-            if let Err(err) = enable_system_proxy(data_dir, prefs.http_port) {
+            let sys_port = local_sys_http_port.unwrap_or(prefs.http_port);
+            if let Err(err) = enable_system_proxy(data_dir, sys_port) {
                 drop(job);
                 let _ = child.kill();
                 let _ = child.wait();
@@ -343,6 +365,7 @@ impl XrayManager {
                 if is_tun && prefs.dns.fake_ip {
                     flush_dns_cache();
                 }
+                let _ = app.emit("connection-state", self.status());
                 return Err(err);
             }
         }
@@ -483,6 +506,8 @@ impl XrayManager {
     }
 
     pub fn stop(&self, app: Option<&AppHandle>) -> Result<ConnectionStatus, String> {
+        // Invalidate any in-flight `save_preferences`/`select_server` restart before waiting on lifecycle.
+        self.bump_generation();
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         self.stop_session_internal(app, true)
     }
@@ -545,12 +570,6 @@ impl XrayManager {
     }
 }
 
-fn random_probe_password() -> String {
-    let a = RandomState::new().build_hasher().finish();
-    let b = RandomState::new().build_hasher().finish();
-    format!("{a:016x}{b:016x}")
-}
-
 /// Measures true `Real Delay` (ms) for all servers in an isolated temporary `xray.exe` process
 /// without disturbing the user's active connection. Uses a 16-worker queue with a strict 12s
 /// overall deadline, random per-run SOCKS5 credentials, and a warmed HTTP/1.1 keep-alive
@@ -571,7 +590,7 @@ pub fn probe_real_delays(
     let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
     let xray_bin = resolve_xray_binary()?;
     let socks_port = pick_free_local_port()?;
-    let probe_pass = random_probe_password();
+    let probe_pass = random_hex_128();
     let (cfg, tag_map) = build_delay_probe_config(servers, socks_port, &probe_pass);
     if tag_map.is_empty() {
         return Ok(HashMap::new());
@@ -579,7 +598,8 @@ pub fn probe_real_delays(
 
     let overall_deadline = Instant::now() + PROBE_OVERALL_DEADLINE;
     let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
-    let (mut child, job) = spawn_xray_with_stdin(&xray_bin, &geo_dir, &cfg_json)?;
+    // Pass `capture_output = false` (`Stdio::null`) so Xray warnings never fill Windows' 4 KB pipe and deadlock.
+    let (mut child, job) = spawn_xray_with_stdin(&xray_bin, &geo_dir, &cfg_json, false)?;
 
     // Wait for temporary Xray SOCKS5 inbound to accept local connections (up to 2.5s).
     let listen_addr: SocketAddr = ([127, 0, 0, 1], socks_port).into();
@@ -805,13 +825,22 @@ fn spawn_xray_with_stdin(
     xray_bin: &Path,
     geo_dir: &Path,
     config_json: &str,
+    capture_output: bool,
 ) -> Result<(Child, JobGuard), String> {
     let mut cmd = Command::new(xray_bin);
     cmd.args(["run", "-c", "stdin:"])
         .env("XRAY_LOCATION_ASSET", geo_dir)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(if capture_output {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stderr(if capture_output {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
 
     #[cfg(windows)]
     {

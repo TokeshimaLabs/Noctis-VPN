@@ -140,12 +140,10 @@ pub fn build_scheduled_task_xml(exe_path: &Path, user_id: Option<&str>) -> Strin
 #[cfg(windows)]
 mod win {
     use super::*;
-    use crate::system::to_wide;
+    use crate::system::{pwstr_to_string, random_hex_128, to_wide, windows_system_dir};
     use std::{
-        collections::hash_map::RandomState,
         ffi::c_void,
         fs::{self, OpenOptions},
-        hash::{BuildHasher, Hasher},
         io::Write,
         mem::size_of,
         os::windows::process::CommandExt,
@@ -306,14 +304,6 @@ mod win {
         protected
     }
 
-    unsafe fn pwstr_to_string(ptr: PWSTR) -> String {
-        let mut len = 0usize;
-        while *ptr.add(len) != 0 {
-            len += 1;
-        }
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-    }
-
     fn known_folder_path(folder_id: &GUID) -> Option<PathBuf> {
         let mut ptr: PWSTR = null_mut();
         // SAFETY: SHGetKnownFolderPath allocates a CoTaskMem UTF-16 string freed below.
@@ -358,27 +348,29 @@ mod win {
         unsafe {
             GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
         }
-        if needed == 0 {
+        if (needed as usize) < size_of::<TOKEN_USER>() {
             unsafe { CloseHandle(token) };
             return None;
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        // Allocate u64-backed storage so `TOKEN_USER` (8-byte aligned on x64) is always properly aligned.
+        let mut buf = vec![0u64; (needed as usize).div_ceil(size_of::<u64>())];
+        let buf_bytes = (buf.len() * size_of::<u64>()) as u32;
         let ok = unsafe {
             GetTokenInformation(
                 token,
                 TokenUser,
                 buf.as_mut_ptr().cast::<c_void>(),
-                needed,
+                buf_bytes,
                 &mut needed,
             )
         };
         unsafe { CloseHandle(token) };
-        if ok == 0 {
+        if ok == 0 || (needed as usize) < size_of::<TOKEN_USER>() {
             return None;
         }
 
-        // SAFETY: `buf` holds a valid `TOKEN_USER` structure populated by `GetTokenInformation`.
+        // SAFETY: `buf` is 8-byte aligned and holds a valid `TOKEN_USER` populated by `GetTokenInformation`.
         let sid = unsafe { (*(buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
         let mut sid_ptr: PWSTR = null_mut();
         if unsafe { ConvertSidToStringSidW(sid, &mut sid_ptr) } == 0 || sid_ptr.is_null() {
@@ -389,17 +381,8 @@ mod win {
         (!sid_str.is_empty()).then_some(sid_str)
     }
 
-    fn random_hex_128() -> String {
-        let a = RandomState::new().build_hasher().finish();
-        let b = RandomState::new().build_hasher().finish();
-        format!("{a:016x}{b:016x}")
-    }
-
     fn schtasks_path() -> PathBuf {
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        sys_root.join("System32").join("schtasks.exe")
+        windows_system_dir().join("schtasks.exe")
     }
 
     fn current_exe_quoted() -> Result<String, String> {
@@ -427,8 +410,10 @@ mod win {
             .parent()
             .ok_or_else(|| "Не удалось определить папку установки Noctis.exe.".to_string())?;
 
-        let user_sid = current_user_sid();
-        let xml = build_scheduled_task_xml(exe, user_sid.as_deref());
+        let user_sid = current_user_sid().ok_or_else(|| {
+            "Не удалось определить SID текущего пользователя для задачи Планировщика.".to_string()
+        })?;
+        let xml = build_scheduled_task_xml(exe, Some(&user_sid));
         // Encode as UTF-16LE with BOM to match `encoding="UTF-16"` expected by schtasks /XML.
         let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
         utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);

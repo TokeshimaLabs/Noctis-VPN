@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
     io::Read,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, ToSocketAddrs},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -12,8 +12,11 @@ use ureq::ResponseExt;
 use url::Url;
 
 use crate::store::ServerProfile;
+use crate::xray::config::sanitize_outbound_json;
 
+const MAX_IMPORT_BYTES: usize = 5 * 1024 * 1024;
 const MAX_SUBSCRIPTION_BYTES: usize = 5 * 1024 * 1024;
+const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
 const SUBSCRIPTION_TIMEOUT_SECS: u64 = 15;
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -48,6 +51,12 @@ pub struct SubscriptionFetchResult {
 
 /// Parses one or more proxy URIs, a base64-encoded URI list, or raw Xray JSON.
 pub fn parse_import_text(raw: &str) -> ParseBatchResult {
+    if raw.len() > MAX_IMPORT_BYTES {
+        return ParseBatchResult {
+            servers: Vec::new(),
+            errors: vec!["Размер импортируемых данных превышает лимит 5 МБ.".to_string()],
+        };
+    }
     let trimmed = raw
         .trim()
         .strip_prefix('\u{FEFF}')
@@ -403,6 +412,11 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{address}:{port}"));
 
+    let allow_insecure = outbound
+        .pointer("/streamSettings/tlsSettings/allowInsecure")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Ok(ServerProfile {
         id: next_id("srv"),
         name,
@@ -413,6 +427,7 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
         port,
         ping_ms: None,
         subscription_id: None,
+        allow_insecure,
         outbound,
     })
 }
@@ -450,6 +465,11 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{address}:{port}"));
 
+    let allow_insecure = outbound
+        .pointer("/streamSettings/tlsSettings/allowInsecure")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Ok(ServerProfile {
         id: next_id("srv"),
         name,
@@ -460,6 +480,7 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
         port,
         ping_ms: None,
         subscription_id: None,
+        allow_insecure,
         outbound,
     })
 }
@@ -567,6 +588,11 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             sec_label
         };
 
+        let allow_insecure = outbound
+            .pointer("/streamSettings/tlsSettings/allowInsecure")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
         return Ok(ServerProfile {
             id: next_id("srv"),
             name,
@@ -577,6 +603,7 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             port,
             ping_ms: None,
             subscription_id: None,
+            allow_insecure,
             outbound,
         });
     }
@@ -627,6 +654,11 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
         sec_label
     };
 
+    let allow_insecure = outbound
+        .pointer("/streamSettings/tlsSettings/allowInsecure")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Ok(ServerProfile {
         id: next_id("srv"),
         name,
@@ -637,6 +669,7 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
         port,
         ping_ms: None,
         subscription_id: None,
+        allow_insecure,
         outbound,
     })
 }
@@ -734,6 +767,7 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
         port,
         ping_ms: None,
         subscription_id: None,
+        allow_insecure: false,
         outbound,
     })
 }
@@ -879,6 +913,15 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         .map(str::to_string)
         .unwrap_or_else(|| format!("{address}:{port}"));
 
+    let mut cleaned_outbound = item.clone();
+    if let Some(obj) = cleaned_outbound.as_object_mut() {
+        sanitize_outbound_json(obj);
+    }
+    let allow_insecure = cleaned_outbound
+        .pointer("/streamSettings/tlsSettings/allowInsecure")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Ok(ServerProfile {
         id: next_id("srv"),
         name,
@@ -889,7 +932,8 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         port,
         ping_ms: None,
         subscription_id: None,
-        outbound: item.clone(),
+        allow_insecure,
+        outbound: cleaned_outbound,
     })
 }
 
@@ -918,26 +962,84 @@ pub fn subscription_url_warning(raw_url: &str) -> Result<Option<String>, String>
     }
 }
 
+fn is_local_or_private_ipv4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    let is_this_network = oct[0] == 0; // 0.0.0.0/8
+    let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]); // 100.64.0.0/10
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_this_network
+        || is_cgnat
+}
+
+fn is_local_or_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_local_or_private_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_local_or_private_ipv4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
+            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+        }
+    }
+}
+
 fn is_local_or_private_host(host: &str) -> bool {
     let h = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
+        .trim_end_matches('.')
         .to_ascii_lowercase();
-    if h == "localhost" || h.ends_with(".local") || h.ends_with(".lan") {
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".internal")
+    {
         return true;
     }
     if let Ok(ip) = h.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-            }
-            IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
-            }
-        };
+        return is_local_or_private_ip(ip);
     }
     false
+}
+
+/// Checks DNS resolution of a redirect target host before a direct HTTP request so
+/// rebinding/wildcard domains like `127.0.0.1.nip.io` cannot bypass the literal IP check.
+fn check_redirect_dns_not_private(from: &Url, target: &Url) -> Result<(), String> {
+    if from.host_str().is_some_and(is_local_or_private_host) {
+        return Ok(());
+    }
+    let Some(host) = target.host_str() else {
+        return Ok(());
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let port = target.port_or_known_default().unwrap_or(443);
+    if let Ok(addrs) = (bare, port).to_socket_addrs() {
+        for addr in addrs {
+            if is_local_or_private_ip(addr.ip()) {
+                return Err(
+                    "Редирект подписки ведёт на домен, указывающий на локальный/частный IP-адрес (защита от SSRF)."
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_subscription_userinfo(
@@ -962,29 +1064,85 @@ pub fn parse_subscription_userinfo(
     (upload, download, total, expire)
 }
 
+/// Validates a redirect hop BEFORE issuing the HTTP request:
+/// blocks non-HTTP(S) schemes, HTTPS->HTTP downgrades, and redirects from public hosts to loopback/LAN.
+fn validate_redirect_target(from: &Url, raw_location: &str) -> Result<Url, String> {
+    let next = from
+        .join(raw_location.trim())
+        .map_err(|e| format!("Некорректный адрес редиректа подписки: {e}"))?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(format!(
+            "Редирект подписки на неподдерживаемую схему «{}://» заблокирован.",
+            next.scheme()
+        ));
+    }
+    if from.scheme() == "https" && next.scheme() == "http" {
+        return Err("Редирект подписки с HTTPS на незашифрованный HTTP заблокирован.".to_string());
+    }
+    let from_local = from.host_str().is_some_and(is_local_or_private_host);
+    let next_local = next.host_str().is_some_and(is_local_or_private_host);
+    if !from_local && next_local {
+        return Err(
+            "Редирект подписки на локальный или частный IP-адрес заблокирован (защита от SSRF)."
+                .to_string(),
+        );
+    }
+    Ok(next)
+}
+
 pub fn fetch_subscription(
     raw_url: &str,
-    socks_proxy_port: Option<u16>,
+    socks_proxy_url: Option<&str>,
 ) -> Result<SubscriptionFetchResult, String> {
     let initial_warning = subscription_url_warning(raw_url)?;
+    let mut current_url =
+        Url::parse(raw_url.trim()).map_err(|e| format!("Некорректный URL подписки: {e}"))?;
 
     let mut cfg = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)));
+        .timeout_global(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)))
+        .max_redirects(0)
+        .http_status_as_error(false);
 
-    if let Some(port) = socks_proxy_port {
-        let proxy = ureq::Proxy::new(&format!("socks5h://127.0.0.1:{port}"))
+    if let Some(proxy_url) = socks_proxy_url {
+        let proxy = ureq::Proxy::new(proxy_url)
             .map_err(|e| format!("Не удалось настроить SOCKS5 для подписки: {e}"))?;
         cfg = cfg.proxy(Some(proxy));
     }
 
     let agent: ureq::Agent = cfg.build().into();
-    let mut response = agent
-        .get(raw_url.trim())
-        .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
+    let mut hops = 0usize;
+    let mut response = loop {
+        let resp = agent
+            .get(current_url.as_str())
+            .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
+            .call()
+            .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hops >= MAX_SUBSCRIPTION_REDIRECTS {
+                return Err("Превышено допустимое число редиректов подписки (5).".to_string());
+            }
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    "Сервер подписки вернул редирект без заголовка Location.".to_string()
+                })?;
+            let next_url = validate_redirect_target(&current_url, loc)?;
+            if socks_proxy_url.is_none() {
+                check_redirect_dns_not_private(&current_url, &next_url)?;
+            }
+            current_url = next_url;
+            hops += 1;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("Сервер подписки вернул HTTP {status}."));
+        }
+        break resp;
+    };
 
-    // Check final URL after any HTTP redirects so HTTPS -> HTTP or LAN redirects never pass silently.
     let final_url = response.get_uri().to_string();
     let final_warning = subscription_url_warning(&final_url).ok().flatten();
     let warning = match (initial_warning, final_warning) {
@@ -1177,6 +1335,49 @@ mod tests {
             .is_some());
         assert!(subscription_url_warning("https://sub.example.com/v1")
             .unwrap()
+            .is_none());
+
+        // Redirect safety checks: block HTTPS->HTTP downgrade and SSRF into localhost/LAN/CGNAT/IPv4-mapped IPv6.
+        let origin = Url::parse("https://sub.example.com/v1").unwrap();
+        assert!(validate_redirect_target(&origin, "http://sub.example.com/v2").is_err());
+        assert!(validate_redirect_target(&origin, "https://127.0.0.1:8080/debug/vars").is_err());
+        assert!(validate_redirect_target(&origin, "https://[::ffff:127.0.0.1]/").is_err());
+        assert!(validate_redirect_target(&origin, "https://100.64.0.1/sub").is_err());
+        assert!(validate_redirect_target(&origin, "https://0.1.2.3/sub").is_err());
+        assert!(validate_redirect_target(&origin, "https://[fe80::1]/sub").is_err());
+        assert!(validate_redirect_target(&origin, "https://192.168.1.1/admin").is_err());
+        assert!(validate_redirect_target(&origin, "https://cdn.example.com/list").is_ok());
+
+        // Raw JSON import must strip unsafe local-file/interface/masterKeyLog fields (incl. nested) while keeping inline PEM.
+        let risky = r#"{"protocol":"vless","sendThrough":"0.0.0.0","settings":{"vnext":[{"address":"1.1.1.1","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111","encryption":"none"}]}]},"streamSettings":{"network":"xhttp","security":"tls","tlsSettings":{"allowInsecure":true,"masterKeyLog":"C:/evil.log","certificates":[{"usage":"verify","certificate":["-----BEGIN CERTIFICATE-----"],"certificateFile":"C:/Windows/win.ini","keyFile":"C:/Windows/win.ini"}]},"xhttpSettings":{"extra":{"downloadSettings":{"realitySettings":{"MasterKeyLog":"C:/evil2.log"}}}}}}"#;
+        let parsed_risky = parse_import_text(risky);
+        assert_eq!(parsed_risky.servers.len(), 1);
+        assert!(parsed_risky.servers[0].allow_insecure);
+        assert!(parsed_risky.servers[0]
+            .outbound
+            .pointer("/sendThrough")
+            .is_none());
+        assert!(parsed_risky.servers[0]
+            .outbound
+            .pointer("/streamSettings/tlsSettings/masterKeyLog")
+            .is_none());
+        assert!(parsed_risky.servers[0]
+            .outbound
+            .pointer("/streamSettings/tlsSettings/certificates/0/certificateFile")
+            .is_none());
+        assert!(parsed_risky.servers[0]
+            .outbound
+            .pointer("/streamSettings/tlsSettings/certificates/0/keyFile")
+            .is_none());
+        assert!(parsed_risky.servers[0]
+            .outbound
+            .pointer("/streamSettings/tlsSettings/certificates/0/certificate")
+            .is_some());
+        assert!(parsed_risky.servers[0]
+            .outbound
+            .pointer(
+                "/streamSettings/xhttpSettings/extra/downloadSettings/realitySettings/MasterKeyLog"
+            )
             .is_none());
     }
 }

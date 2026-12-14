@@ -15,6 +15,7 @@ export interface ServerView {
   /** Real Delay in ms; -1 means probe failed/timed out, null means not tested. */
   pingMs: number | null
   subscriptionId: string | null
+  allowInsecure: boolean
 }
 
 export interface SubscriptionView {

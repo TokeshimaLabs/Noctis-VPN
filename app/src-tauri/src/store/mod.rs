@@ -23,6 +23,7 @@ pub struct ServerProfile {
     /// Last Real Delay in ms; -1 = probe failed, None = not tested.
     pub ping_ms: Option<i32>,
     pub subscription_id: Option<String>,
+    pub allow_insecure: bool,
     pub outbound: serde_json::Value,
 }
 
@@ -38,10 +39,16 @@ pub struct ServerView {
     pub port: u16,
     pub ping_ms: Option<i32>,
     pub subscription_id: Option<String>,
+    pub allow_insecure: bool,
 }
 
 impl From<&ServerProfile> for ServerView {
     fn from(s: &ServerProfile) -> Self {
+        let insecure = s.allow_insecure
+            || s.outbound
+                .pointer("/streamSettings/tlsSettings/allowInsecure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         Self {
             id: s.id.clone(),
             name: s.name.clone(),
@@ -52,6 +59,7 @@ impl From<&ServerProfile> for ServerView {
             port: s.port,
             ping_ms: s.ping_ms,
             subscription_id: s.subscription_id.clone(),
+            allow_insecure: insecure,
         }
     }
 }
@@ -239,6 +247,17 @@ impl Preferences {
             .or_else(|| self.presets.first())
     }
 
+    pub fn has_lan_auth(&self) -> bool {
+        self.allow_lan && !self.lan_user.trim().is_empty() && !self.lan_pass.is_empty()
+    }
+
+    pub fn local_socks5_proxy_url(&self) -> String {
+        let auth = self
+            .has_lan_auth()
+            .then_some((self.lan_user.trim(), self.lan_pass.as_str()));
+        crate::system::format_local_socks5_url(self.socks_port, auth)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.socks_port == 0 {
             return Err("SOCKS5 порт должен быть в диапазоне 1–65535.".to_string());
@@ -269,6 +288,12 @@ impl Preferences {
         }
         if !matches!(self.proxy_mode.as_str(), "system" | "tun" | "manual") {
             return Err("Некорректный режим прокси.".to_string());
+        }
+        if !matches!(self.geo_source.as_str(), "v2fly" | "ru-blocked") {
+            return Err("Некорректный источник geo-баз.".to_string());
+        }
+        if self.presets.is_empty() {
+            return Err("Список пресетов маршрутизации не может быть пустым.".to_string());
         }
         let has_user = !self.lan_user.trim().is_empty();
         let has_pass = !self.lan_pass.is_empty();
@@ -701,6 +726,17 @@ mod tests {
 
         s.tun_name = "noctis0".to_string();
         s.dns.remote_dns = "   ".to_string();
+        assert!(s.validate().is_err());
+
+        s.dns.remote_dns = "http://1.1.1.1/dns-query".to_string();
+        assert!(s.validate().is_err());
+
+        s.dns.remote_dns = "https://1.1.1.1/dns-query".to_string();
+        s.geo_source = "unknown-source".to_string();
+        assert!(s.validate().is_err());
+
+        s.geo_source = "v2fly".to_string();
+        s.presets.clear();
         assert!(s.validate().is_err());
     }
 
