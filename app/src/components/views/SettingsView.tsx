@@ -1,4 +1,4 @@
-import { RefreshCw, ShieldCheck } from 'lucide-react'
+import { KeyRound, RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react'
 import { SettingRow } from '@/components/SettingRow'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -28,9 +28,11 @@ interface SettingsViewProps {
   fieldErrors: Record<string, string>
   updatingGeo: boolean
   checkingUpdate: boolean
+  resettingNetwork: boolean
   updateResult: UpdateCheckResult | null
   onUpdatePrefs: (updater: (prev: Preferences) => Preferences) => void
   onUpdateGeo: () => void
+  onResetNetwork: () => void
   onSocksDraftChange: (v: string) => void
   onHttpDraftChange: (v: string) => void
   onCommitPort: (field: 'socksPort' | 'httpPort', raw: string) => void
@@ -47,6 +49,7 @@ interface SettingsViewProps {
   onRevertMtu: () => void
   onRequestAdmin: () => void
   onCheckUpdates: () => void
+  onOpenBackup: () => void
 }
 
 export function SettingsView({
@@ -63,9 +66,11 @@ export function SettingsView({
   fieldErrors,
   updatingGeo,
   checkingUpdate,
+  resettingNetwork,
   updateResult,
   onUpdatePrefs,
   onUpdateGeo,
+  onResetNetwork,
   onSocksDraftChange,
   onHttpDraftChange,
   onCommitPort,
@@ -82,6 +87,7 @@ export function SettingsView({
   onRevertMtu,
   onRequestAdmin,
   onCheckUpdates,
+  onOpenBackup,
 }: SettingsViewProps) {
   return (
     <section className="flex flex-1 flex-col gap-5 overflow-y-auto p-6">
@@ -130,6 +136,13 @@ export function SettingsView({
               </Button>
             </div>
           </div>
+
+          <SettingRow
+            title="Автообновление geo-баз раз в неделю"
+            desc="Фоново проверяет и обновляет geoip.dat / geosite.dat с проверкой SHA-256"
+            checked={prefs.autoUpdateGeo}
+            onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoUpdateGeo: v }))}
+          />
 
           <div className="grid grid-cols-2 gap-3">
             <div className="flex flex-col gap-1.5">
@@ -343,6 +356,30 @@ export function SettingsView({
             onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autostart: v }))}
           />
           <SettingRow
+            title="Автоподключение при запуске"
+            desc="Сразу подключается к выбранному серверу при открытии Noctis"
+            checked={prefs.autoConnectOnStart}
+            onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoConnectOnStart: v }))}
+          />
+          <SettingRow
+            title="Переподключаться после сна и смены сети (TUN)"
+            desc="Перезапускает Xray в TUN при выходе ПК из сна или смене основного маршрута сети"
+            checked={prefs.autoReconnectNetwork}
+            onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoReconnectNetwork: v }))}
+          />
+          <SettingRow
+            title="Автопереключение при отказе сервера"
+            desc="Проверяет соединение каждые 45 с и после 3 сбоев переключается на быстрый сервер той же подписки"
+            checked={prefs.autoFailover}
+            onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoFailover: v }))}
+          />
+          <SettingRow
+            title="Автообновление подписок по расписанию"
+            desc="Фоново обновляет подписки по интервалу от провайдера"
+            checked={prefs.autoUpdateSubscriptions}
+            onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoUpdateSubscriptions: v }))}
+          />
+          <SettingRow
             title="Сворачивать в трей при закрытии"
             desc="Откат прокси происходит только при выходе из приложения"
             checked={prefs.minimizeToTray}
@@ -358,21 +395,44 @@ export function SettingsView({
             checked={prefs.autoCheckUpdates}
             onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoCheckUpdates: v }))}
           />
-          <div className="flex items-center justify-between gap-2 pt-1">
-            {updateResult?.updateAvailable && updateResult.latestVersion ? (
-              <Badge variant="default">Доступна v{updateResult.latestVersion}</Badge>
-            ) : (
-              <span className="text-xs text-muted-foreground">{updateResult?.message ?? ''}</span>
-            )}
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={checkingUpdate}
-              onClick={onCheckUpdates}
-            >
-              <RefreshCw className={cn(checkingUpdate && 'animate-spin')} />
-              {checkingUpdate ? 'Проверка…' : 'Проверить обновления'}
-            </Button>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={onOpenBackup}
+                title="Экспорт и импорт настроек, серверов и подписок с шифрованием по паролю"
+              >
+                <KeyRound />
+                Резервная копия
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={resettingNetwork}
+                onClick={onResetNetwork}
+                title="Остановить ядро, вернуть системный прокси Windows и очистить DNS-кэш"
+              >
+                <RotateCcw className={cn(resettingNetwork && 'animate-spin')} />
+                {resettingNetwork ? 'Сброс…' : 'Сбросить сеть'}
+              </Button>
+            </div>
+            <div className="flex items-center gap-2">
+              {updateResult?.updateAvailable && updateResult.latestVersion ? (
+                <Badge variant="default">Доступна v{updateResult.latestVersion}</Badge>
+              ) : updateResult?.message ? (
+                <span className="text-xs text-muted-foreground">{updateResult.message}</span>
+              ) : null}
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={checkingUpdate}
+                onClick={onCheckUpdates}
+              >
+                <RefreshCw className={cn(checkingUpdate && 'animate-spin')} />
+                {checkingUpdate ? 'Проверка…' : 'Проверить обновления'}
+              </Button>
+            </div>
           </div>
         </div>
       </div>

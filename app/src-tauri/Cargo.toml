@@ -1,6 +1,6 @@
 [package]
 name = "noctis"
-version = "0.3.4"
+version = "0.4.1"
 description = "Noctis — Windows desktop VPN client powered by Xray-core"
 authors = ["Tokeshima"]
 license = "MIT"
@@ -25,6 +25,9 @@ base64 = "0.23"
 percent-encoding = "2"
 sha2 = "0.11"
 getrandom = "0.4"
+argon2 = "0.5"
+chacha20poly1305 = "0.10"
+zeroize = "1"
 ureq = { version = "3", features = ["socks-proxy"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -35,6 +38,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
@@ -43,6 +47,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_System_Rpc",
     "Win32_System_Services",
     "Win32_System_SystemInformation",

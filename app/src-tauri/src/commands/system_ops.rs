@@ -2,21 +2,28 @@ use std::{sync::Arc, time::Duration};
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
-    commands::{GeoUpdateResponse, PresetGeoReport},
+    commands::{
+        ensure_writable, get_bootstrap_state, BootstrapState, GeoUpdateResponse, PresetGeoReport,
+    },
     routing::{get_or_load_geo_index, update_geo_databases, validate_preset_geo_tags, GeoTagIssue},
     system::{
         autostart::remove_elevated_task_with_uac,
+        backup::{
+            export_encrypted_backup_to_file, import_encrypted_backup as parse_encrypted_backup,
+            preserve_machine_local_prefs, BackupExportResult,
+        },
         diagnostics::{
             export_diagnostics_zip, preview_diagnostics, reveal_diagnostics_file,
             DiagnosticsContext, DiagnosticsExportResult, DiagnosticsPreview,
         },
-        is_elevated,
+        flush_dns_cache, is_elevated,
         processes::{scan_processes_and_services, ProcessCandidate},
-        request_uac_relaunch,
+        request_uac_relaunch, restore_system_proxy,
         updater::{
             check_updates, install_signed_update, open_verified_release_url, UpdateCheckResult,
         },
     },
+    xray::runner::ConnectionStatus,
     AppState,
 };
 
@@ -323,12 +330,106 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
     );
     let xray = Arc::clone(&state.xray);
     let app_for_stop = app.clone();
-    // Download & verify first (using active tunnel if connected), then stop Xray right before installer runs.
+    // Download & verify first (using active tunnel if connected), then stop Xray cleanly on a
+    // dedicated OS thread right before the NSIS installer takes over.
     install_signed_update(&app, is_portable, socks_proxy_url, move || {
-        let _ = xray.stop(Some(&app_for_stop));
+        let _ = std::thread::spawn(move || {
+            let _ = xray.stop(Some(&app_for_stop));
+        })
+        .join();
     })
     .await?;
     app.restart();
+}
+
+#[tauri::command]
+pub async fn reset_network_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ConnectionStatus, String> {
+    let xray = Arc::clone(&state.xray);
+    let data_dir = state.store.data_dir().to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = xray.stop(Some(&app))?;
+        let _ = restore_system_proxy(&data_dir);
+        flush_dns_cache();
+        xray.push_log(
+            Some(&app),
+            "INFO",
+            "Сеть сброшена: системный прокси Windows восстановлен и DNS-кэш очищен.".to_string(),
+        );
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("Ошибка сброса сети: {e}"))?
+}
+
+#[tauri::command]
+pub async fn export_encrypted_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<BackupExportResult, String> {
+    let settings = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?
+        .clone();
+    let data_dir = state.store.data_dir().to_path_buf();
+    let xray = Arc::clone(&state.xray);
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = export_encrypted_backup_to_file(&settings, &password, &data_dir)?;
+        xray.push_log(
+            Some(&app),
+            "INFO",
+            format!(
+                "Сохранена зашифрованная резервная копия ({} Б): {}",
+                res.size_bytes, res.path
+            ),
+        );
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Ошибка создания резервной копии: {e}"))?
+}
+
+#[tauri::command]
+pub async fn import_encrypted_backup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    raw: String,
+    password: String,
+) -> Result<BootstrapState, String> {
+    ensure_writable(state.read_only)?;
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
+    let app_clone = app.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut restored = parse_encrypted_backup(&raw, &password)?;
+        let _ = xray.stop(Some(&app_clone));
+        {
+            let mut guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            preserve_machine_local_prefs(&mut restored, &guard);
+            store.save(&restored)?;
+            *guard = restored;
+        }
+        xray.push_log(
+            Some(&app_clone),
+            "INFO",
+            "Настройки, серверы и подписки восстановлены из зашифрованной резервной копии (локальные настройки автозапуска и LAN сохранены)."
+                .to_string(),
+        );
+        crate::system::tray::refresh_tray_status(&app_clone, false, None, false);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| format!("Ошибка импорта резервной копии: {e}"))??;
+
+    get_bootstrap_state(state)
 }
 
 #[tauri::command]

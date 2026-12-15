@@ -72,6 +72,7 @@ const SENSITIVE_JSON_KEYS: &[&str] = &[
     "sid",
     "uuid",
     "url",
+    "rawUri",
     "address",
     "host",
     "authority",
@@ -620,7 +621,8 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
         .and_then(|id| ctx.settings.servers.iter().find(|s| s.id == id))
         .or_else(|| ctx.settings.servers.first());
     if let (Some(srv), Some(preset)) = (active_srv, ctx.settings.prefs.active_preset()) {
-        if let Ok(mut cfg) = build_xray_config(&ctx.settings.prefs, srv, preset, 10888, None) {
+        if let Ok(mut cfg) = build_xray_config(&ctx.settings.prefs, srv, preset, 10888, None, None)
+        {
             redact_json_value(&mut cfg, &secrets, &path_replacements, false);
             parts.push(ArchivePart {
                 name: "xray-config-redacted.json".to_string(),
@@ -645,12 +647,44 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     }
     parts.push(ArchivePart {
         name: "noctis.log".to_string(),
-        description: "Журнал работы Noctis и Xray-core (секреты, локальные IP и MAC скрыты)"
-            .to_string(),
+        description:
+            "Журнал текущей сессии Noctis и Xray-core (секреты, локальные IP и MAC скрыты)"
+                .to_string(),
         bytes: log_buf.into_bytes(),
     });
 
+    // 5. noctis-history.log (persisted rotating disk logs across crashes/restarts, redacted)
+    let persisted = crate::system::logfile::read_persisted_logs(ctx.data_dir);
+    if !persisted.trim().is_empty() {
+        let scrubbed = mask_historical_server_endpoints(&persisted);
+        let clean_persisted = redact_text_with_paths(&scrubbed, &secrets, &path_replacements);
+        parts.push(ArchivePart {
+            name: "noctis-history.log".to_string(),
+            description: "Сохранённый журнал прошлых запусков с диска (включая отчёты о сбоях)"
+                .to_string(),
+            bytes: clean_persisted.into_bytes(),
+        });
+    }
+
     parts
+}
+
+/// Masks legacy `(<host>:<port>, режим:` fragments in historical disk logs so addresses of
+/// previously deleted or renamed servers never leak into `noctis-history.log`.
+fn mask_historical_server_endpoints(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        if let (Some(open), Some(mode_pos)) = (line.find("» ("), line.find(", режим:")) {
+            if open + "» (".len() < mode_pos {
+                out.push_str(&line[..open + "» (".len()]);
+                out.push_str("[REDACTED_HOST]");
+                out.push_str(&line[mode_pos..]);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -752,19 +786,22 @@ pub fn export_diagnostics_zip(
     })
 }
 
-/// Reveals an exported diagnostics `.zip` in Windows Explorer, restricted strictly to allowed export dirs.
+/// Reveals an exported diagnostics `.zip` or encrypted `.noctis` backup in Windows Explorer,
+/// restricted strictly to allowed export directories.
 pub fn reveal_diagnostics_file(path: &Path, data_dir: &Path) -> Result<(), String> {
     let canon =
-        fs::canonicalize(path).map_err(|_| "Файл архива диагностики не найден.".to_string())?;
-    if !canon
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("noctis-diagnostics-") && n.ends_with(".zip"))
-    {
-        return Err("Разрешено открывать только архивы диагностики Noctis.".to_string());
+        fs::canonicalize(path).map_err(|_| "Экспортированный файл не найден.".to_string())?;
+    let allowed_name = canon.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        (n.starts_with("noctis-diagnostics-") && n.ends_with(".zip"))
+            || (n.starts_with("noctis-backup-") && n.ends_with(".noctis"))
+    });
+    if !allowed_name {
+        return Err(
+            "Разрешено открывать только архивы диагностики и резервные копии Noctis.".to_string(),
+        );
     }
 
-    let mut allowed = vec![data_dir.join("diagnostics")];
+    let mut allowed = vec![data_dir.join("diagnostics"), data_dir.join("backups")];
     let def = default_export_dir(data_dir);
     if !allowed.contains(&def) {
         allowed.push(def);
@@ -888,6 +925,7 @@ mod tests {
             ping_ms: Some(42),
             subscription_id: Some("sub-1".to_string()),
             allow_insecure: false,
+            raw_uri: Some("vless://11111111-2222-3333-4444-555555555555@secret-node.example.net:443?pbk=MyRealityPubKeyValue123456".to_string()),
             outbound: json!({
                 "protocol": "vless",
                 "settings": {

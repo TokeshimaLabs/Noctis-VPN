@@ -1,8 +1,8 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
-use std::time::Duration;
-use tauri::AppHandle;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
 use url::Url;
 
@@ -13,6 +13,13 @@ pub const UPDATER_LATEST_JSON_URL: &str =
     "https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest/download/latest.json";
 const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/TokeshimaLabs/Noctis-VPN/";
 const MAX_API_BODY_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -301,9 +308,20 @@ where
     };
 
     let mut hook = Some(before_install);
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    let app_progress = app.clone();
     update
         .download_and_install(
-            |_, _| {},
+            move |chunk_len, total| {
+                downloaded = downloaded.saturating_add(chunk_len as u64);
+                let finished = total.is_some_and(|t| downloaded >= t);
+                if finished || last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = Instant::now();
+                    let _ =
+                        app_progress.emit("update-progress", UpdateProgress { downloaded, total });
+                }
+            },
             move || {
                 if let Some(f) = hook.take() {
                     f();

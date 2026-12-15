@@ -23,6 +23,7 @@ export interface SubscriptionView {
   name: string
   host: string
   viaTunnel: boolean
+  userAgent: string
   upload: number | null
   download: number | null
   total: number | null
@@ -73,6 +74,11 @@ export interface Preferences {
   tunAutoElevate: boolean
   killSwitch: boolean
   autostart: boolean
+  autoConnectOnStart: boolean
+  autoReconnectNetwork: boolean
+  autoFailover: boolean
+  autoUpdateSubscriptions: boolean
+  autoUpdateGeo: boolean
   minimizeToTray: boolean
   autoCheckUpdates: boolean
   debugMode: boolean
@@ -100,6 +106,7 @@ export interface ConnectionStatus {
   proxyMode: string
   startedAt: number | null
   killSwitchActive: boolean
+  degraded?: boolean
   needsElevatedTaskRemoval?: boolean
   error: string | null
 }
@@ -203,6 +210,27 @@ export interface DiagnosticsExportResult {
   path: string
   sizeBytes: number
   fileCount: number
+}
+
+export interface BackupExportResult {
+  path: string
+  sizeBytes: number
+}
+
+export interface ExportedServerUri {
+  uri: string
+  warning: string | null
+}
+
+export interface UpdateProgress {
+  downloaded: number
+  total: number | null
+}
+
+export interface SubscriptionsUpdatedPayload {
+  subscriptions: SubscriptionView[]
+  servers: ServerView[]
+  activeServerId: string | null
 }
 
 export interface UpdateCheckResult {

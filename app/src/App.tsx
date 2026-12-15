@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -11,7 +11,12 @@ import {
   Sun,
   Terminal,
 } from 'lucide-react'
-import { AppDialogs, type ProcKindFilter } from '@/components/AppDialogs'
+import {
+  AppDialogs,
+  type BackupTab,
+  type ProcKindFilter,
+  type SubUaPreset,
+} from '@/components/AppDialogs'
 import { NoctisLogo } from '@/components/NoctisLogo'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -23,7 +28,6 @@ import { SettingsView } from '@/components/views/SettingsView'
 import {
   DEFAULT_PREFS,
   EMPTY_CONNECTION,
-  EMPTY_TRAFFIC,
   addSubscription,
   checkForUpdates,
   clearCoreLogs,
@@ -32,8 +36,11 @@ import {
   deleteSubscription,
   disconnectCore,
   exportDiagnosticsArchive,
+  exportEncryptedBackup,
+  exportServerUri,
   getBootstrapState,
   importConfigs,
+  importEncryptedBackup,
   installAppUpdate,
   listProcesses,
   openReleasePage,
@@ -41,23 +48,34 @@ import {
   refreshSubscription,
   relaunchAsAdmin,
   removeElevatedAutostartTask,
+  resetNetworkState,
   revealDiagnosticsArchive,
   savePreferences,
   selectServer,
+  setSubscriptionUserAgent,
   setSubscriptionViaTunnel,
   subscribeCoreEvents,
   testAllDelays,
   updateGeoFiles,
   validatePresetGeo,
 } from '@/lib/ipc'
+import {
+  clearLogsStore,
+  pushLogEntry,
+  pushTrafficSample,
+  resetTrafficStore,
+  seedLogsStore,
+  seedTrafficStore,
+} from '@/lib/liveStore'
+import { decodeQrFromImageBlob, generateQrDataUrl } from '@/lib/qr'
 import type {
   AppInfo,
+  BackupExportResult,
   ConnectionStatus,
   DiagnosticsExportResult,
   DiagnosticsPreview,
   DomainStrategy,
   GeoTagIssue,
-  LogEntry,
   Preferences,
   ProcessCandidate,
   ProxyMode,
@@ -65,10 +83,22 @@ import type {
   ServerView,
   SubscriptionView,
   ThemeMode,
-  TrafficStats,
   UpdateCheckResult,
+  UpdateProgress,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import {
+  COMPAT_SUBSCRIPTION_UA,
+  filterAndSortServers,
+  formatVer,
+  pickFastestServer,
+  splitUniqueTokens,
+  validateDnsValue,
+  validateLanAuth,
+  validateMtu,
+  validatePort,
+  validateTunName,
+} from '@/lib/validators'
 
 type TabId = 'connect' | 'servers' | 'routing' | 'settings' | 'logs'
 
@@ -79,8 +109,6 @@ const NAV_ITEMS: { id: TabId; label: string; icon: typeof Activity }[] = [
   { id: 'settings', label: 'Настройки', icon: Settings },
   { id: 'logs', label: 'Логи', icon: Terminal },
 ]
-
-const SPARKLINE_POINTS = 28
 
 function extractErr(err: unknown): string {
   if (typeof err === 'string') return err
@@ -101,14 +129,9 @@ export default function App() {
   const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([])
   const [activeServerId, setActiveServerId] = useState<string | null>(null)
   const [connection, setConnection] = useState<ConnectionStatus>(EMPTY_CONNECTION)
-  const [traffic, setTraffic] = useState<TrafficStats>(EMPTY_TRAFFIC)
-  const [speedHistory, setSpeedHistory] = useState<number[]>(() =>
-    Array.from({ length: SPARKLINE_POINTS }, () => 0),
-  )
-  const [logs, setLogs] = useState<LogEntry[]>([])
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: '0.3.4',
+    version: '0.4.1',
     xrayVersion: 'v26.11.9',
     isPortable: false,
     isElevated: false,
@@ -125,12 +148,16 @@ export default function App() {
   const [connecting, setConnecting] = useState(false)
   const [testingDelays, setTestingDelays] = useState(false)
   const [updatingGeo, setUpdatingGeo] = useState(false)
+  const [resettingNetwork, setResettingNetwork] = useState(false)
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null)
   const [serverFilter, setServerFilter] = useState<string>('all')
+  const [serverSearch, setServerSearch] = useState<string>('')
+  const [sortByPing, setSortByPing] = useState<boolean>(false)
   const [geoIssues, setGeoIssues] = useState<GeoTagIssue[]>([])
 
   const dirtyRef = useRef(false)
   const saveSeqRef = useRef(0)
+  const saveTimerRef = useRef<number | null>(null)
   const latestPrefsRef = useRef(prefs)
 
   // String drafts for validated inputs (commit onBlur/Enter, revert on Escape)
@@ -154,8 +181,20 @@ export default function App() {
   const [subName, setSubName] = useState('')
   const [subUrl, setSubUrl] = useState('')
   const [subViaTunnel, setSubViaTunnel] = useState(false)
+  const [subUaPreset, setSubUaPreset] = useState<SubUaPreset>('default')
+  const [subCustomUa, setSubCustomUa] = useState('')
   const [subSubmitting, setSubSubmitting] = useState(false)
   const [subFeedback, setSubFeedback] = useState<string | null>(null)
+
+  const [backupOpen, setBackupOpen] = useState(false)
+  const [backupTab, setBackupTab] = useState<BackupTab>('export')
+  const [backupPassword, setBackupPassword] = useState('')
+  const [backupPasswordConfirm, setBackupPasswordConfirm] = useState('')
+  const [backupImportFileName, setBackupImportFileName] = useState<string | null>(null)
+  const [backupImportRaw, setBackupImportRaw] = useState('')
+  const [backupBusy, setBackupBusy] = useState(false)
+  const [backupExportResult, setBackupExportResult] = useState<BackupExportResult | null>(null)
+  const [backupFeedback, setBackupFeedback] = useState<string | null>(null)
 
   const [uacOpen, setUacOpen] = useState(false)
   const [uacActivateTun, setUacActivateTun] = useState(true)
@@ -173,10 +212,18 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [installingUpdate, setInstallingUpdate] = useState(false)
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null)
   const [updateOpen, setUpdateOpen] = useState(false)
   const autoCheckedUpdatesRef = useRef(false)
 
+  const [qrModalOpen, setQrModalOpen] = useState(false)
+  const [qrServerName, setQrServerName] = useState('')
+  const [qrUri, setQrUri] = useState('')
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
+  const [qrWarning, setQrWarning] = useState<string | null>(null)
+
   const [ruleModalOpen, setRuleModalOpen] = useState(false)
+  const [editingRuleId, setEditingRuleId] = useState<string | null>(null)
   const [draftRuleName, setDraftRuleName] = useState('')
   const [draftRuleAction, setDraftRuleAction] = useState<RuleAction>('proxy')
   const [draftDomains, setDraftDomains] = useState('')
@@ -192,8 +239,54 @@ export default function App() {
     let unlisten: (() => void) | null = null
     let cancelled = false
 
-    void getBootstrapState()
-      .then((boot) => {
+    // Subscribe to backend events BEFORE fetching bootstrap state so early auto-connect
+    // events fired during startup are never missed.
+    void (async () => {
+      try {
+        const fn = await subscribeCoreEvents({
+          onConnection: (status) => {
+            setConnection(status)
+            if (status.error) {
+              setBannerError(status.error)
+              setStatusMessage(status.error)
+            } else if (status.connected) {
+              setBannerError(null)
+              setStatusMessage(
+                `Подключено: ${status.serverName ?? ''} (${modeLabel(status.proxyMode)}).`,
+              )
+            } else {
+              resetTrafficStore()
+              setStatusMessage('Отключено.')
+            }
+          },
+          onTraffic: (sample) => {
+            pushTrafficSample(sample)
+          },
+          onLog: (entry) => {
+            pushLogEntry(entry)
+          },
+          onUpdateProgress: (progress) => {
+            setUpdateProgress(progress)
+          },
+          onSubscriptionsUpdated: (payload) => {
+            setSubscriptions(payload.subscriptions)
+            setServers(payload.servers)
+            setActiveServerId(payload.activeServerId)
+          },
+        })
+        if (cancelled) {
+          fn()
+          return
+        }
+        unlisten = fn
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setBannerError(`Ошибка подписки на события ядра: ${extractErr(err)}`)
+        }
+      }
+
+      try {
+        const boot = await getBootstrapState()
         if (cancelled) return
         setAppInfo(boot.info)
         setPrefs(boot.prefs)
@@ -201,8 +294,8 @@ export default function App() {
         setSubscriptions(boot.subscriptions)
         setActiveServerId(boot.activeServerId)
         setConnection(boot.connection)
-        setTraffic(boot.traffic)
-        setLogs(boot.logs)
+        seedTrafficStore(boot.traffic)
+        seedLogsStore(boot.logs)
         setSocksDraft(String(boot.prefs.socksPort))
         setHttpDraft(String(boot.prefs.httpPort))
         setMtuDraft(String(boot.prefs.tunMtu))
@@ -219,51 +312,12 @@ export default function App() {
           )
         }
         setReady(true)
-      })
-      .catch((err: unknown) => {
+      } catch (err: unknown) {
         if (!cancelled) {
           setBannerError(`Не удалось загрузить состояние приложения: ${extractErr(err)}`)
         }
-      })
-
-    void subscribeCoreEvents({
-      onConnection: (status) => {
-        setConnection(status)
-        if (status.error) {
-          setBannerError(status.error)
-          setStatusMessage(status.error)
-        } else if (status.connected) {
-          setBannerError(null)
-          setStatusMessage(
-            `Подключено: ${status.serverName ?? ''} (${modeLabel(status.proxyMode)}).`,
-          )
-        } else {
-          setStatusMessage('Отключено.')
-        }
-      },
-      onTraffic: (sample) => {
-        setTraffic(sample)
-        setSpeedHistory((prev) => [...prev.slice(1), sample.downBps + sample.upBps])
-      },
-      onLog: (entry) => {
-        setLogs((prev) => {
-          const next = [...prev, entry]
-          return next.length > 500 ? next.slice(next.length - 500) : next
-        })
-      },
-    })
-      .then((fn) => {
-        if (cancelled) {
-          fn()
-        } else {
-          unlisten = fn
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) {
-          setBannerError(`Ошибка подписки на события ядра: ${extractErr(err)}`)
-        }
-      })
+      }
+    })()
 
     return () => {
       cancelled = true
@@ -278,7 +332,11 @@ export default function App() {
   // Debounced preferences persistence with monotonic sequence guard against out-of-order responses
   useEffect(() => {
     if (!ready || !dirtyRef.current) return
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+    }
     const timer = window.setTimeout(() => {
+      saveTimerRef.current = null
       dirtyRef.current = false
       const seq = ++saveSeqRef.current
       void savePreferences(prefs)
@@ -292,10 +350,17 @@ export default function App() {
         })
         .catch((err: unknown) => {
           if (seq !== saveSeqRef.current) return
+          dirtyRef.current = true
           setBannerError(extractErr(err))
         })
     }, 300)
-    return () => window.clearTimeout(timer)
+    saveTimerRef.current = timer
+    return () => {
+      window.clearTimeout(timer)
+      if (saveTimerRef.current === timer) {
+        saveTimerRef.current = null
+      }
+    }
   }, [ready, prefs])
 
   useEffect(() => {
@@ -361,7 +426,9 @@ export default function App() {
         uacOpen ||
         taskDeleteOpen ||
         diagOpen ||
-        updateOpen
+        updateOpen ||
+        qrModalOpen ||
+        backupOpen
       )
         return
       const el = document.activeElement
@@ -389,7 +456,17 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [importOpen, subOpen, ruleModalOpen, uacOpen, taskDeleteOpen, diagOpen, updateOpen])
+  }, [
+    importOpen,
+    subOpen,
+    ruleModalOpen,
+    uacOpen,
+    taskDeleteOpen,
+    diagOpen,
+    updateOpen,
+    qrModalOpen,
+    backupOpen,
+  ])
 
   const activePreset = useMemo(
     () => prefs.presets.find((p) => p.id === prefs.activePresetId) ?? prefs.presets[0],
@@ -424,11 +501,10 @@ export default function App() {
     [servers, activeServerId],
   )
 
-  const filteredServers = useMemo(() => {
-    if (serverFilter === 'all') return servers
-    if (serverFilter === 'manual') return servers.filter((s) => s.subscriptionId === null)
-    return servers.filter((s) => s.subscriptionId === serverFilter)
-  }, [servers, serverFilter])
+  const filteredServers = useMemo(
+    () => filterAndSortServers(servers, serverFilter, serverSearch, sortByPing),
+    [servers, serverFilter, serverSearch, sortByPing],
+  )
 
   const filteredProcCandidates = useMemo(() => {
     const q = procSearch.trim().toLowerCase()
@@ -457,82 +533,63 @@ export default function App() {
   }
 
   function commitPort(field: 'socksPort' | 'httpPort', raw: string) {
-    const trimmed = raw.trim()
-    const parsed = Number(trimmed)
-    const valid = /^\d+$/.test(trimmed) && parsed >= 1 && parsed <= 65535
-    if (!valid) {
-      setFieldErrors((prev) => ({ ...prev, [field]: 'Порт должен быть от 1 до 65535.' }))
-      return
-    }
     const other = field === 'socksPort' ? prefs.httpPort : prefs.socksPort
-    if (parsed === other) {
-      setFieldErrors((prev) => ({ ...prev, [field]: 'SOCKS5 и HTTP порты не могут совпадать.' }))
+    const res = validatePort(raw, other)
+    if (!res.ok) {
+      setFieldErrors((prev) => ({ ...prev, [field]: res.error }))
       return
     }
     clearFieldError('socksPort', 'httpPort')
-    if (prefs[field] !== parsed) {
-      updatePrefs((prev) => ({ ...prev, [field]: parsed }))
+    if (prefs[field] !== res.value) {
+      updatePrefs((prev) => ({ ...prev, [field]: res.value }))
     }
   }
 
   function commitMtu(raw: string) {
-    const trimmed = raw.trim()
-    const parsed = Number(trimmed)
-    const valid = /^\d+$/.test(trimmed) && parsed >= 576 && parsed <= 65535
-    if (!valid) {
-      setFieldErrors((prev) => ({ ...prev, tunMtu: 'MTU должен быть от 576 до 65535.' }))
+    const res = validateMtu(raw)
+    if (!res.ok) {
+      setFieldErrors((prev) => ({ ...prev, tunMtu: res.error }))
       return
     }
     clearFieldError('tunMtu')
-    if (prefs.tunMtu !== parsed) {
-      updatePrefs((prev) => ({ ...prev, tunMtu: parsed }))
+    if (prefs.tunMtu !== res.value) {
+      updatePrefs((prev) => ({ ...prev, tunMtu: res.value }))
     }
   }
 
   function commitTunName(raw: string) {
-    const trimmed = raw.trim()
-    if (!/^[a-zA-Z0-9_-]{1,32}$/.test(trimmed)) {
-      setFieldErrors((prev) => ({
-        ...prev,
-        tunName: 'Только латиница, цифры, "-" и "_" (1–32 символа).',
-      }))
+    const res = validateTunName(raw)
+    if (!res.ok) {
+      setFieldErrors((prev) => ({ ...prev, tunName: res.error }))
       return
     }
     clearFieldError('tunName')
-    if (prefs.tunName !== trimmed) {
-      updatePrefs((prev) => ({ ...prev, tunName: trimmed }))
+    if (prefs.tunName !== res.value) {
+      updatePrefs((prev) => ({ ...prev, tunName: res.value }))
     }
   }
 
   function commitDns(field: 'remoteDns' | 'directDns', raw: string) {
-    const trimmed = raw.trim()
-    if (!trimmed || /\s/.test(trimmed)) {
-      setFieldErrors((prev) => ({
-        ...prev,
-        [field]: 'Укажите IP, хост или https://-адрес DoH без пробелов.',
-      }))
+    const res = validateDnsValue(raw)
+    if (!res.ok) {
+      setFieldErrors((prev) => ({ ...prev, [field]: res.error }))
       return
     }
     clearFieldError(field)
-    if (prefs.dns[field] !== trimmed) {
-      updatePrefs((prev) => ({ ...prev, dns: { ...prev.dns, [field]: trimmed } }))
+    if (prefs.dns[field] !== res.value) {
+      updatePrefs((prev) => ({ ...prev, dns: { ...prev.dns, [field]: res.value } }))
     }
   }
 
   function commitLanAuth(userRaw: string, passRaw: string) {
-    const user = userRaw.trim()
-    const hasUser = user.length > 0
-    const hasPass = passRaw.length > 0
-    if (hasUser !== hasPass) {
-      setFieldErrors((prev) => ({
-        ...prev,
-        lanAuth: 'Заполните и логин, и пароль LAN, либо оставьте оба поля пустыми.',
-      }))
+    const res = validateLanAuth(userRaw, passRaw)
+    if (!res.ok) {
+      setFieldErrors((prev) => ({ ...prev, lanAuth: res.error }))
       return
     }
     clearFieldError('lanAuth')
-    if (prefs.lanUser !== user || prefs.lanPass !== passRaw) {
-      updatePrefs((prev) => ({ ...prev, lanUser: user, lanPass: passRaw }))
+    if (prefs.lanUser !== res.user || prefs.lanPass !== res.pass) {
+      updatePrefs((prev) => ({ ...prev, lanUser: res.user, lanPass: res.pass }))
     }
   }
 
@@ -552,10 +609,24 @@ export default function App() {
   }
 
   async function flushDirtyPrefs() {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
     if (!dirtyRef.current) return
     dirtyRef.current = false
     saveSeqRef.current += 1
-    await savePreferences(prefs)
+    try {
+      const nextConn = await savePreferences(latestPrefsRef.current)
+      setBannerError(nextConn.error ?? null)
+      setConnection(nextConn)
+      if (nextConn.needsElevatedTaskRemoval) {
+        setTaskDeleteOpen(true)
+      }
+    } catch (err) {
+      dirtyRef.current = true
+      throw err
+    }
   }
 
   async function handleConfirmUac() {
@@ -654,14 +725,32 @@ export default function App() {
   async function handleInstallUpdate() {
     if (installingUpdate) return
     setInstallingUpdate(true)
+    setUpdateProgress(null)
     setBannerError(null)
     try {
+      await flushDirtyPrefs()
       await installAppUpdate()
     } catch (err) {
       setUpdateOpen(false)
       setBannerError(extractErr(err))
     } finally {
       setInstallingUpdate(false)
+      setUpdateProgress(null)
+    }
+  }
+
+  async function handleResetNetwork() {
+    if (resettingNetwork) return
+    setResettingNetwork(true)
+    setBannerError(null)
+    try {
+      const next = await resetNetworkState()
+      setConnection(next)
+      setStatusMessage('Сеть сброшена: прокси Windows восстановлен и DNS-кэш очищен.')
+    } catch (err) {
+      setBannerError(extractErr(err))
+    } finally {
+      setResettingNetwork(false)
     }
   }
 
@@ -696,7 +785,11 @@ export default function App() {
         )
         const next = await connectCore()
         setConnection(next)
-        setStatusMessage(`Подключено: ${next.serverName ?? ''} (${modeLabel(next.proxyMode)}).`)
+        if (next.connected) {
+          setStatusMessage(`Подключено: ${next.serverName ?? ''} (${modeLabel(next.proxyMode)}).`)
+        } else if (next.error) {
+          setStatusMessage(next.error)
+        }
       }
     } catch (err) {
       const msg = extractErr(err)
@@ -718,14 +811,16 @@ export default function App() {
     }
   }
 
-  async function handleSelectServer(id: string) {
+  async function handleSelectServer(id: string): Promise<boolean> {
     setActiveServerId(id)
     try {
       const next = await selectServer(id)
       setConnection(next)
       setBannerError(null)
+      return true
     } catch (err) {
       setBannerError(extractErr(err))
+      return false
     }
   }
 
@@ -756,6 +851,9 @@ export default function App() {
           ? `Импортировано профилей: ${res.importedCount} (подписок: ${res.subscriptionsCount}).`
           : `Импортировано профилей: ${res.importedCount}.`
       if (res.errors.length > 0) {
+        if (res.importedCount > 0 || res.subscriptionsCount > 0) {
+          setImportText('')
+        }
         setImportFeedback(`${summary} Пропущено с ошибками:\n${res.errors.join('\n')}`)
       } else {
         setImportText('')
@@ -774,12 +872,23 @@ export default function App() {
     setSubSubmitting(true)
     setSubFeedback(null)
     try {
-      const res = await addSubscription(subName, subUrl, subViaTunnel)
+      const resolvedUa =
+        subUaPreset === 'compat'
+          ? COMPAT_SUBSCRIPTION_UA
+          : subUaPreset === 'custom'
+            ? subCustomUa.trim()
+            : ''
+      const res = await addSubscription(subName, subUrl, subViaTunnel, resolvedUa)
       setSubscriptions(res.subscriptions)
       setServers(res.servers)
       setActiveServerId(res.activeServerId)
       setBannerError(res.warning)
       if (res.errors.length > 0) {
+        setSubName('')
+        setSubUrl('')
+        setSubViaTunnel(false)
+        setSubUaPreset('default')
+        setSubCustomUa('')
         setSubFeedback(
           `Подписка добавлена (${res.importedCount} серверов). Ошибки строк:\n${res.errors.join('\n')}`,
         )
@@ -787,6 +896,8 @@ export default function App() {
         setSubName('')
         setSubUrl('')
         setSubViaTunnel(false)
+        setSubUaPreset('default')
+        setSubCustomUa('')
         setSubOpen(false)
         setStatusMessage(`Подписка добавлена (${res.importedCount} серверов).`)
       }
@@ -825,6 +936,151 @@ export default function App() {
     }
   }
 
+  async function handleChangeSubUserAgent(id: string, userAgent: string) {
+    try {
+      const updated = await setSubscriptionUserAgent(id, userAgent)
+      setSubscriptions(updated)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    }
+  }
+
+  function handleOpenBackupDialog() {
+    setBackupTab('export')
+    setBackupPassword('')
+    setBackupPasswordConfirm('')
+    setBackupImportFileName(null)
+    setBackupImportRaw('')
+    setBackupExportResult(null)
+    setBackupFeedback(null)
+    setBackupOpen(true)
+  }
+
+  async function handleExportBackup() {
+    if (backupBusy) return
+    if (backupPassword.length < 8) {
+      setBackupFeedback('Пароль должен содержать минимум 8 символов.')
+      return
+    }
+    if (backupPassword !== backupPasswordConfirm) {
+      setBackupFeedback('Пароли не совпадают.')
+      return
+    }
+    setBackupBusy(true)
+    setBackupFeedback(null)
+    setBackupExportResult(null)
+    try {
+      await flushDirtyPrefs()
+      const res = await exportEncryptedBackup(backupPassword)
+      setBackupExportResult(res)
+      setBackupPassword('')
+      setBackupPasswordConfirm('')
+      setStatusMessage(`Резервная копия сохранена: ${res.path}`)
+    } catch (err) {
+      setBackupFeedback(extractErr(err))
+    } finally {
+      setBackupBusy(false)
+    }
+  }
+
+  async function handleRevealBackup(path: string) {
+    try {
+      await revealDiagnosticsArchive(path)
+    } catch (err) {
+      setBackupFeedback(extractErr(err))
+    }
+  }
+
+  async function handleImportBackup() {
+    if (backupBusy || !backupImportRaw || !backupPassword) return
+    setBackupBusy(true)
+    setBackupFeedback(null)
+    try {
+      const boot = await importEncryptedBackup(backupImportRaw, backupPassword)
+      dirtyRef.current = false
+      setAppInfo(boot.info)
+      setPrefs(boot.prefs)
+      setServers(boot.servers)
+      setSubscriptions(boot.subscriptions)
+      setActiveServerId(boot.activeServerId)
+      setConnection(boot.connection)
+      seedTrafficStore(boot.traffic)
+      seedLogsStore(boot.logs)
+      setSocksDraft(String(boot.prefs.socksPort))
+      setHttpDraft(String(boot.prefs.httpPort))
+      setMtuDraft(String(boot.prefs.tunMtu))
+      setTunNameDraft(boot.prefs.tunName)
+      setRemoteDnsDraft(boot.prefs.dns.remoteDns)
+      setDirectDnsDraft(boot.prefs.dns.directDns)
+      setLanUserDraft(boot.prefs.lanUser)
+      setLanPassDraft(boot.prefs.lanPass)
+      setBackupPassword('')
+      setBackupImportFileName(null)
+      setBackupImportRaw('')
+      setBackupOpen(false)
+      setServerFilter('all')
+      setServerSearch('')
+      setBannerError(null)
+      setStatusMessage(
+        `Резервная копия восстановлена (серверов: ${boot.servers.length}, подписок: ${boot.subscriptions.length}).`,
+      )
+    } catch (err) {
+      setBackupFeedback(extractErr(err))
+    } finally {
+      setBackupBusy(false)
+    }
+  }
+
+  const handleAddDomainFromLog = useCallback(
+    (domain: string, action: 'proxy' | 'direct') => {
+      const token = `domain:${domain}`
+      const ruleName = action === 'proxy' ? 'Из логов (Proxy)' : 'Из логов (Direct)'
+      const cur = latestPrefsRef.current
+      const presetName =
+        (cur.presets.find((p) => p.id === cur.activePresetId) ?? cur.presets[0])?.name ??
+        'текущий пресет'
+      dirtyRef.current = true
+      setPrefs((prev) => {
+        const curPreset = prev.presets.find((p) => p.id === prev.activePresetId) ?? prev.presets[0]
+        if (!curPreset) return prev
+        return {
+          ...prev,
+          presets: prev.presets.map((p) => {
+            if (p.id !== curPreset.id) return p
+            const idx = p.rules.findIndex((r) => r.name === ruleName && r.action === action)
+            if (idx >= 0) {
+              const existing = p.rules[idx]
+              if (existing.domains.includes(token)) return p
+              const nextRules = p.rules.map((r, i) =>
+                i === idx ? { ...r, enabled: true, domains: [...r.domains, token] } : r,
+              )
+              return { ...p, rules: nextRules }
+            }
+            return {
+              ...p,
+              rules: [
+                {
+                  id: `rule-log-${action}-${Date.now()}`,
+                  name: ruleName,
+                  action,
+                  enabled: true,
+                  domains: [token],
+                  ips: [],
+                  processes: [],
+                },
+                ...p.rules,
+              ],
+            }
+          }),
+        }
+      })
+      setStatusMessage(
+        `Домен ${domain} добавлен в «${presetName}» (${action === 'proxy' ? 'Proxy' : 'Direct'}).`,
+      )
+    },
+    [],
+  )
+
   async function handleDeleteSubscription(id: string) {
     try {
       const res = await deleteSubscription(id)
@@ -835,6 +1091,83 @@ export default function App() {
       if (serverFilter === id) setServerFilter('all')
     } catch (err) {
       setBannerError(extractErr(err))
+    }
+  }
+
+  async function handleImportQrFile(blob: Blob) {
+    setImportFeedback(null)
+    try {
+      const decoded = await decodeQrFromImageBlob(blob)
+      setImportText((prev) => (prev.trim() ? `${prev.trim()}\n${decoded}` : decoded))
+    } catch (err) {
+      setImportFeedback(extractErr(err))
+    }
+  }
+
+  async function handleCopyServerUri(srv: ServerView) {
+    try {
+      const exported = await exportServerUri(srv.id)
+      await navigator.clipboard.writeText(exported.uri)
+      setBannerError(exported.warning)
+      setStatusMessage(`Ссылка профиля «${srv.name}» скопирована в буфер обмена.`)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    }
+  }
+
+  async function handleShowServerQr(srv: ServerView) {
+    setQrServerName(srv.name)
+    setQrUri('')
+    setQrDataUrl(null)
+    setQrWarning(null)
+    setQrModalOpen(true)
+    try {
+      const exported = await exportServerUri(srv.id)
+      setQrUri(exported.uri)
+      setQrWarning(exported.warning)
+      const dataUrl = await generateQrDataUrl(exported.uri)
+      setQrDataUrl(dataUrl)
+    } catch (err) {
+      setQrModalOpen(false)
+      setBannerError(extractErr(err))
+    }
+  }
+
+  async function handleCopyQrUri() {
+    if (!qrUri) return
+    try {
+      await navigator.clipboard.writeText(qrUri)
+      setStatusMessage(`Ссылка профиля «${qrServerName}» скопирована в буфер обмена.`)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    }
+  }
+
+  async function handleSelectFastest() {
+    if (testingDelays || filteredServers.length === 0) return
+    let candidate = pickFastestServer(filteredServers)
+    if (!candidate) {
+      setTestingDelays(true)
+      setBannerError(null)
+      try {
+        const updated = await testAllDelays()
+        setServers(updated)
+        const nextFiltered = filterAndSortServers(updated, serverFilter, serverSearch, sortByPing)
+        candidate = pickFastestServer(nextFiltered)
+      } catch (err) {
+        setBannerError(extractErr(err))
+        return
+      } finally {
+        setTestingDelays(false)
+      }
+    }
+    if (!candidate) {
+      setBannerError('Ни один сервер не ответил на замер Real Delay.')
+      return
+    }
+    const ok = await handleSelectServer(candidate.id)
+    if (ok) {
+      setStatusMessage(`Выбран самый быстрый сервер: ${candidate.name} (${candidate.pingMs} ms).`)
     }
   }
 
@@ -896,10 +1229,42 @@ export default function App() {
   }
 
   function openRuleModal() {
+    setEditingRuleId(null)
+    setDraftRuleName('')
+    setDraftRuleAction('proxy')
+    setDraftDomains('')
+    setDraftIps('')
+    setDraftProcesses([])
+    setDraftProcInput('')
     setProcSearch('')
     setProcKindFilter('all')
     setRuleModalOpen(true)
     void refreshProcessList()
+  }
+
+  function openEditRuleModal(ruleId: string) {
+    const rule = activePreset.rules.find((r) => r.id === ruleId)
+    if (!rule) return
+    setEditingRuleId(rule.id)
+    setDraftRuleName(rule.name)
+    setDraftRuleAction(rule.action)
+    setDraftDomains(rule.domains.join(', '))
+    setDraftIps(rule.ips.join(', '))
+    setDraftProcesses([...rule.processes])
+    setDraftProcInput('')
+    setProcSearch('')
+    setProcKindFilter('all')
+    setRuleModalOpen(true)
+    void refreshProcessList()
+  }
+
+  function renameActivePreset(name: string) {
+    const trimmed = name.trim()
+    if (!activePreset || activePreset.builtin || !trimmed) return
+    updatePrefs((prev) => ({
+      ...prev,
+      presets: prev.presets.map((p) => (p.id === activePreset.id ? { ...p, name: trimmed } : p)),
+    }))
   }
 
   function toggleProcessToken(token: string) {
@@ -937,34 +1302,52 @@ export default function App() {
   }
 
   function saveDraftRule() {
-    const splitUnique = (raw: string) =>
-      Array.from(
-        new Set(
-          raw
-            .split(/[\n,;]+/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-        ),
-      )
-    const domains = splitUnique(draftDomains)
-    const ips = splitUnique(draftIps)
+    const domains = splitUniqueTokens(draftDomains)
+    const ips = splitUniqueTokens(draftIps)
     if (domains.length === 0 && ips.length === 0 && draftProcesses.length === 0) return
 
-    const newRule = {
-      id: `rule-${crypto.randomUUID()}`,
-      name: draftRuleName.trim() || domains[0] || ips[0] || draftProcesses[0],
-      action: draftRuleAction,
-      enabled: true,
-      domains,
-      ips,
-      processes: draftProcesses,
+    const resolvedName = draftRuleName.trim() || domains[0] || ips[0] || draftProcesses[0]
+    if (editingRuleId) {
+      updatePrefs((prev) => ({
+        ...prev,
+        presets: prev.presets.map((p) =>
+          p.id === activePreset.id
+            ? {
+                ...p,
+                rules: p.rules.map((r) =>
+                  r.id === editingRuleId
+                    ? {
+                        ...r,
+                        name: resolvedName,
+                        action: draftRuleAction,
+                        domains,
+                        ips,
+                        processes: draftProcesses,
+                      }
+                    : r,
+                ),
+              }
+            : p,
+        ),
+      }))
+    } else {
+      const newRule = {
+        id: `rule-${crypto.randomUUID()}`,
+        name: resolvedName,
+        action: draftRuleAction,
+        enabled: true,
+        domains,
+        ips,
+        processes: draftProcesses,
+      }
+      updatePrefs((prev) => ({
+        ...prev,
+        presets: prev.presets.map((p) =>
+          p.id === activePreset.id ? { ...p, rules: [...p.rules, newRule] } : p,
+        ),
+      }))
     }
-    updatePrefs((prev) => ({
-      ...prev,
-      presets: prev.presets.map((p) =>
-        p.id === activePreset.id ? { ...p, rules: [...p.rules, newRule] } : p,
-      ),
-    }))
+    setEditingRuleId(null)
     setDraftRuleName('')
     setDraftDomains('')
     setDraftIps('')
@@ -1010,7 +1393,6 @@ export default function App() {
   }
 
   const ThemeIcon = prefs.theme === 'dark' ? Moon : prefs.theme === 'light' ? Sun : Monitor
-  const formatVer = (v: string) => (v.startsWith('0.') ? `v${v} Beta` : `v${v}`)
   const isBeta = appInfo.version.startsWith('0.')
   const displayVersion = formatVer(appInfo.version)
 
@@ -1104,7 +1486,9 @@ export default function App() {
               className={cn(
                 'size-2.5 shrink-0 rounded-full transition-colors',
                 connection.connected
-                  ? 'bg-primary'
+                  ? connection.degraded
+                    ? 'bg-warn'
+                    : 'bg-primary'
                   : connection.killSwitchActive
                     ? 'bg-destructive'
                     : 'bg-muted-foreground',
@@ -1117,6 +1501,11 @@ export default function App() {
                   ? 'Kill Switch активен'
                   : 'Отключено'}
             </span>
+            {connection.connected && connection.degraded ? (
+              <Badge variant="warn" className="hidden sm:inline-flex">
+                Нет ответа
+              </Badge>
+            ) : null}
             <Badge variant="muted" className="hidden sm:inline-flex">
               {displayVersion}
               {appInfo.isPortable ? ' · Portable' : ''}
@@ -1193,8 +1582,6 @@ export default function App() {
             statusMessage={statusMessage}
             activeServer={activeServer}
             activePreset={activePreset}
-            traffic={traffic}
-            speedHistory={speedHistory}
             onToggleConnection={() => void handleToggleConnection()}
             onReleaseKillSwitch={() => void handleReleaseKillSwitch()}
             onGoServers={() => setTab('servers')}
@@ -1213,9 +1600,14 @@ export default function App() {
             subscriptions={subscriptions}
             activeServerId={activeServer?.id ?? null}
             serverFilter={serverFilter}
+            serverSearch={serverSearch}
+            sortByPing={sortByPing}
             testingDelays={testingDelays}
             refreshingSubId={refreshingSubId}
             onSetServerFilter={setServerFilter}
+            onSetServerSearch={setServerSearch}
+            onToggleSortByPing={() => setSortByPing((v) => !v)}
+            onSelectFastest={() => void handleSelectFastest()}
             onTestDelays={() => void handleTestDelays()}
             onOpenSubModal={() => {
               setSubFeedback(null)
@@ -1226,9 +1618,12 @@ export default function App() {
               setImportOpen(true)
             }}
             onToggleSubViaTunnel={(id, v) => void handleToggleSubViaTunnel(id, v)}
+            onChangeSubUserAgent={(id, ua) => void handleChangeSubUserAgent(id, ua)}
             onRefreshSubscription={(id) => void handleRefreshSubscription(id)}
             onDeleteSubscription={(id) => void handleDeleteSubscription(id)}
             onSelectServer={(id) => void handleSelectServer(id)}
+            onCopyServerUri={(srv) => void handleCopyServerUri(srv)}
+            onShowServerQr={(srv) => void handleShowServerQr(srv)}
             onDeleteServer={(id) => void handleDeleteServer(id)}
           />
         ) : null}
@@ -1244,8 +1639,10 @@ export default function App() {
             fieldErrors={fieldErrors}
             onAddPreset={addPreset}
             onSelectPreset={(id) => updatePrefs((prev) => ({ ...prev, activePresetId: id }))}
+            onRenameActivePreset={renameActivePreset}
             onDeleteActivePreset={deleteActivePreset}
             onOpenRuleModal={openRuleModal}
+            onEditRule={openEditRuleModal}
             onChangeDomainStrategy={(val: DomainStrategy) =>
               updatePrefs((prev) => ({
                 ...prev,
@@ -1294,9 +1691,11 @@ export default function App() {
             fieldErrors={fieldErrors}
             updatingGeo={updatingGeo}
             checkingUpdate={checkingUpdate}
+            resettingNetwork={resettingNetwork}
             updateResult={updateResult}
             onUpdatePrefs={updatePrefs}
             onUpdateGeo={() => void handleUpdateGeo()}
+            onResetNetwork={() => void handleResetNetwork()}
             onSocksDraftChange={setSocksDraft}
             onHttpDraftChange={setHttpDraft}
             onCommitPort={commitPort}
@@ -1330,19 +1729,20 @@ export default function App() {
               setUacOpen(true)
             }}
             onCheckUpdates={() => void handleCheckUpdates()}
+            onOpenBackup={handleOpenBackupDialog}
           />
         ) : null}
 
         {tab === 'logs' ? (
           <LogsView
-            logs={logs}
             debugMode={prefs.debugMode}
             onToggleDebugMode={(v) => updatePrefs((prev) => ({ ...prev, debugMode: v }))}
             onClearLogs={() => {
               void clearCoreLogs().catch((err: unknown) => setBannerError(extractErr(err)))
-              setLogs([])
+              clearLogsStore()
             }}
             onOpenDiagnostics={() => void handleOpenDiagnostics()}
+            onAddDomainRule={handleAddDomainFromLog}
           />
         ) : null}
       </main>
@@ -1370,6 +1770,7 @@ export default function App() {
         onRevealDiagnostics={(p) => void handleRevealDiagnostics(p)}
         updateOpen={updateOpen}
         updateResult={updateResult}
+        updateProgress={updateProgress}
         installingUpdate={installingUpdate}
         onUpdateOpenChange={setUpdateOpen}
         onOpenReleasePage={(url) => void handleOpenReleasePage(url)}
@@ -1380,19 +1781,57 @@ export default function App() {
         importing={importing}
         onImportOpenChange={setImportOpen}
         onImportTextChange={setImportText}
+        onImportQrFile={(blob) => void handleImportQrFile(blob)}
         onImportSubmit={() => void handleImportSubmit()}
+        qrModalOpen={qrModalOpen}
+        qrServerName={qrServerName}
+        qrUri={qrUri}
+        qrDataUrl={qrDataUrl}
+        qrWarning={qrWarning}
+        onQrModalOpenChange={setQrModalOpen}
+        onCopyQrUri={() => void handleCopyQrUri()}
         subOpen={subOpen}
         subName={subName}
         subUrl={subUrl}
         subViaTunnel={subViaTunnel}
+        subUaPreset={subUaPreset}
+        subCustomUa={subCustomUa}
         subSubmitting={subSubmitting}
         subFeedback={subFeedback}
         onSubOpenChange={setSubOpen}
         onSubNameChange={setSubName}
         onSubUrlChange={setSubUrl}
         onSubViaTunnelChange={setSubViaTunnel}
+        onSubUaPresetChange={setSubUaPreset}
+        onSubCustomUaChange={setSubCustomUa}
         onAddSubscription={() => void handleAddSubscription()}
+        backupOpen={backupOpen}
+        backupTab={backupTab}
+        backupPassword={backupPassword}
+        backupPasswordConfirm={backupPasswordConfirm}
+        backupImportFileName={backupImportFileName}
+        backupImportRaw={backupImportRaw}
+        backupBusy={backupBusy}
+        backupExportResult={backupExportResult}
+        backupFeedback={backupFeedback}
+        onBackupOpenChange={setBackupOpen}
+        onBackupTabChange={(t) => {
+          setBackupTab(t)
+          setBackupFeedback(null)
+          setBackupExportResult(null)
+        }}
+        onBackupPasswordChange={setBackupPassword}
+        onBackupPasswordConfirmChange={setBackupPasswordConfirm}
+        onBackupSelectFile={(name, content) => {
+          setBackupImportFileName(name)
+          setBackupImportRaw(content)
+          setBackupFeedback(null)
+        }}
+        onBackupExport={() => void handleExportBackup()}
+        onBackupImport={() => void handleImportBackup()}
+        onRevealBackup={(p) => void handleRevealBackup(p)}
         ruleModalOpen={ruleModalOpen}
+        editingRuleId={editingRuleId}
         draftRuleName={draftRuleName}
         draftRuleAction={draftRuleAction}
         draftDomains={draftDomains}

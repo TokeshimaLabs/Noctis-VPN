@@ -99,7 +99,9 @@ fn has_inline_cert_bytes(obj: &Map<String, Value>) -> bool {
 fn strip_forbidden_recursive(val: &mut Value) {
     match val {
         Value::Object(map) => {
-            map.retain(|k, _| !is_forbidden_outbound_key(k));
+            // Go's `encoding/json` uses Unicode simple case folding (e.g. U+017F 'ſ' -> 's',
+            // U+212A 'K' -> 'k'), so drop any non-ASCII key along with forbidden ASCII keys.
+            map.retain(|k, _| k.is_ascii() && !is_forbidden_outbound_key(k));
             for (k, v) in map.iter_mut() {
                 strip_forbidden_recursive(v);
                 if k.eq_ignore_ascii_case("certificates") {
@@ -156,14 +158,18 @@ fn has_any_flow(outbound: &Map<String, Value>) -> bool {
 }
 
 /// Builds a complete Xray-core v26.11.9 JSON config for System Proxy / TUN / Manual mode.
-/// When `local_sys_http_port` is `Some(port)`, adds a loopback-only unauthenticated HTTP inbound
-/// for Windows System Proxy so LAN proxy credentials never break local Windows apps with 407.
+/// - When `local_sys_http_port` is `Some(port)`, adds a loopback-only unauthenticated HTTP inbound
+///   for Windows System Proxy so LAN proxy credentials never break local Windows apps with 407.
+/// - When `health_probe` is `Some((port, pass))`, adds a loopback-only authenticated `health-in`
+///   SOCKS5 inbound routed unconditionally to `proxy` as the first rule so liveness probes always
+///   traverse the active VPN server regardless of preset `defaultOutbound` or block rules.
 pub fn build_xray_config(
     prefs: &Preferences,
     server: &ServerProfile,
     preset: &RoutingPreset,
     metrics_port: u16,
     local_sys_http_port: Option<u16>,
+    health_probe: Option<(u16, &str)>,
 ) -> Result<Value, String> {
     prefs.validate()?;
 
@@ -303,6 +309,20 @@ pub fn build_xray_config(
         }));
     }
 
+    if let Some((health_port, health_pass)) = health_probe {
+        inbounds.push(json!({
+            "tag": "health-in",
+            "listen": "127.0.0.1",
+            "port": health_port,
+            "protocol": "socks",
+            "settings": {
+                "auth": "password",
+                "accounts": [{ "user": "health", "pass": health_pass }],
+                "udp": false
+            }
+        }));
+    }
+
     if is_tun {
         // Use fd00:6e6f:6374::/64 ULA for TUN gateway so it never overlaps Xray's fc00::/18 FakeIPv6 pool.
         let mut tun_settings = json!({
@@ -362,6 +382,14 @@ pub fn build_xray_config(
     });
 
     let mut rules: Vec<Value> = Vec::new();
+    if health_probe.is_some() {
+        // Dedicated liveness probe inbound must always route through the active VPN server,
+        // bypassing preset `defaultOutbound: "direct"`, Cloudflare exceptions, or block rules.
+        rules.push(json!({
+            "inboundTag": ["health-in"],
+            "outboundTag": "proxy"
+        }));
+    }
     if is_tun {
         // Loop guard for Xray itself and isolated Real Delay probe processes (`self/`, `xray/`),
         // plus strict TUN DNS port-53 hijack scoped to `tun-in` so Direct DNS 77.88.8.8:53 never loops.
@@ -578,7 +606,7 @@ mod tests {
             ..Default::default()
         };
         let preset = prefs.active_preset().unwrap().clone();
-        let cfg = build_xray_config(&prefs, &sample_vless(), &preset, 18999, None).unwrap();
+        let cfg = build_xray_config(&prefs, &sample_vless(), &preset, 18999, None, None).unwrap();
 
         // Exact top-level keys (catches typos Xray would silently ignore).
         let keys: Vec<&str> = cfg
@@ -665,18 +693,22 @@ mod tests {
             "vless://11111111-1111-1111-1111-111111111111@cdn.example.com:443?type=xhttp&security=tls&path=%2Fx#XHTTP",
         )
         .unwrap();
-        // Inject dangerous fields (top-level, mixed-case, and nested downloadSettings) as an untrusted JSON could contain.
+        // Inject dangerous fields (top-level, mixed-case, Unicode case-folding, and nested downloadSettings) as an untrusted JSON could contain.
         srv_xhttp.outbound["sendThrough"] = json!("0.0.0.0");
+        srv_xhttp.outbound["\u{017f}endThrough"] = json!("1.2.3.4");
         srv_xhttp.outbound["streamSettings"]["sockopt"] =
             json!({ "dialerProxy": "missing-tag", "interface": "eth0" });
         srv_xhttp.outbound["streamSettings"]["tlsSettings"]["certificates"] = json!([{
             "usage": "verify",
             "certificate": ["-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----"],
             "certificateFile": "C:/Windows/win.ini",
-            "keyFile": "C:/Windows/win.ini"
+            "keyFile": "C:/Windows/win.ini",
+            "\u{212a}eyFile": "C:/Windows/win.ini"
         }]);
         srv_xhttp.outbound["streamSettings"]["tlsSettings"]["MasterKeyLog"] =
             json!("C:/Windows/Temp/leaked-keys.log");
+        srv_xhttp.outbound["streamSettings"]["tlsSettings"]["ma\u{017f}terKeyLog"] =
+            json!("C:/Windows/System32/unicode-bypass.log");
         srv_xhttp.outbound["streamSettings"]["xhttpSettings"]["extra"] = json!({
             "downloadSettings": {
                 "address": "cdn.example.com",
@@ -700,11 +732,28 @@ mod tests {
             ..Default::default()
         };
 
-        let main_cfg =
-            build_xray_config(&prefs_default, &srv_vision, &preset, 19001, None).unwrap();
+        let main_cfg = build_xray_config(
+            &prefs_default,
+            &srv_vision,
+            &preset,
+            19001,
+            None,
+            Some((19010, "hp-secret")),
+        )
+        .unwrap();
+        assert_eq!(
+            main_cfg.pointer("/routing/rules/0"),
+            Some(&json!({
+                "inboundTag": ["health-in"],
+                "outboundTag": "proxy"
+            }))
+        );
         let frag_mux_cfg =
-            build_xray_config(&prefs_frag_mux, &srv_xhttp, &preset, 19003, None).unwrap();
+            build_xray_config(&prefs_frag_mux, &srv_xhttp, &preset, 19003, None, None).unwrap();
         assert!(frag_mux_cfg.pointer("/outbounds/0/sendThrough").is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/\u{017f}endThrough")
+            .is_none());
         assert!(frag_mux_cfg
             .pointer("/outbounds/0/streamSettings/tlsSettings/certificates/0/certificateFile")
             .is_none());
@@ -712,10 +761,16 @@ mod tests {
             .pointer("/outbounds/0/streamSettings/tlsSettings/certificates/0/keyFile")
             .is_none());
         assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/tlsSettings/certificates/0/\u{212a}eyFile")
+            .is_none());
+        assert!(frag_mux_cfg
             .pointer("/outbounds/0/streamSettings/tlsSettings/certificates/0/certificate")
             .is_some());
         assert!(frag_mux_cfg
             .pointer("/outbounds/0/streamSettings/tlsSettings/MasterKeyLog")
+            .is_none());
+        assert!(frag_mux_cfg
+            .pointer("/outbounds/0/streamSettings/tlsSettings/ma\u{017f}terKeyLog")
             .is_none());
         assert!(frag_mux_cfg
             .pointer("/outbounds/0/streamSettings/sockopt/interface")
@@ -746,6 +801,7 @@ mod tests {
             &preset,
             19005,
             Some(19006),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -777,8 +833,15 @@ mod tests {
             ips: vec![],
             processes: vec!["Discord.exe".to_string(), "C:\\Games\\Steam\\".to_string()],
         });
-        let tun_cfg =
-            build_xray_config(&prefs_tun, &srv_vision, &preset_with_proc, 19004, None).unwrap();
+        let tun_cfg = build_xray_config(
+            &prefs_tun,
+            &srv_vision,
+            &preset_with_proc,
+            19004,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(tun_cfg.pointer("/inbounds/2/protocol"), Some(&json!("tun")));
         assert_eq!(
             tun_cfg.pointer("/inbounds/2/settings/autoSystemWfpBlockLeak"),
@@ -838,5 +901,236 @@ mod tests {
                 "xray -test emitted deprecation warning for {name}:\nstdout: {stdout}\nstderr: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn xray_e2e_vless_client_to_server_roundtrip() {
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        let xray = crate::xray::runner::resolve_xray_binary()
+            .expect("xray.exe must be present for e2e test");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "noctis-xray-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (geo_dir, _) = crate::routing::ensure_geo_files(&tmp_dir, None)
+            .expect("geo files must be present for e2e test");
+
+        struct ChildCleanup(Option<Child>, Option<Child>, std::path::PathBuf);
+        impl Drop for ChildCleanup {
+            fn drop(&mut self) {
+                for slot in [&mut self.0, &mut self.1] {
+                    if let Some(mut c) = slot.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.2);
+            }
+        }
+
+        fn free_port() -> u16 {
+            TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        }
+
+        // Local target HTTP server that must be reached through the VLESS tunnel.
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let hit_flag = Arc::new(AtomicBool::new(false));
+        let hit_clone = Arc::clone(&hit_flag);
+        let http_thread = std::thread::spawn(move || {
+            let _ = target_listener.set_nonblocking(false);
+            if let Ok((mut stream, _)) = target_listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                hit_clone.store(true, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\nNOCTIS_E2E_OK",
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let vless_port = free_port();
+        let socks_port = free_port();
+        let http_port = free_port();
+        let metrics_port = free_port();
+        let test_uuid = "11111111-2222-3333-4444-555555555555";
+
+        let server_cfg = json!({
+            "log": { "loglevel": "info" },
+            "inbounds": [{
+                "listen": "127.0.0.1",
+                "port": vless_port,
+                "protocol": "vless",
+                "settings": {
+                    "clients": [{ "id": test_uuid }],
+                    "decryption": "none"
+                }
+            }],
+            "outbounds": [{
+                "tag": "freedom",
+                "protocol": "freedom",
+                "settings": {
+                    "finalRules": [{ "action": "allow" }]
+                }
+            }]
+        });
+
+        let client_prefs = Preferences {
+            proxy_mode: "manual".to_string(),
+            socks_port,
+            http_port,
+            debug_mode: true,
+            ..Default::default()
+        };
+        let client_preset = RoutingPreset {
+            id: "e2e".to_string(),
+            name: "E2E Proxy All".to_string(),
+            description: "Local E2E test preset".to_string(),
+            builtin: false,
+            default_outbound: "proxy".to_string(),
+            domain_strategy: "AsIs".to_string(),
+            rules: Vec::new(),
+        };
+        let client_server = ServerProfile {
+            id: "e2e-vless".to_string(),
+            name: "Local VLESS".to_string(),
+            protocol: "VLESS".to_string(),
+            security: "NONE".to_string(),
+            transport: "TCP".to_string(),
+            address: "127.0.0.1".to_string(),
+            port: vless_port,
+            outbound: json!({
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "127.0.0.1",
+                        "port": vless_port,
+                        "users": [{
+                            "id": test_uuid,
+                            "encryption": "none"
+                        }]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "tcp",
+                    "security": "none"
+                }
+            }),
+            ..Default::default()
+        };
+        let client_cfg = build_xray_config(
+            &client_prefs,
+            &client_server,
+            &client_preset,
+            metrics_port,
+            None,
+            None,
+        )
+        .expect("build_xray_config must succeed for E2E VLESS client");
+
+        let spawn_xray = |cfg: &Value, log_path: &std::path::Path| -> Child {
+            let log_file = std::fs::File::create(log_path).unwrap();
+            let log_err = log_file.try_clone().unwrap();
+            let mut child = Command::new(&xray)
+                .args(["run", "-c", "stdin:"])
+                .env("XRAY_LOCATION_ASSET", &geo_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err))
+                .spawn()
+                .expect("failed to spawn xray for e2e");
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                stdin
+                    .write_all(serde_json::to_string(cfg).unwrap().as_bytes())
+                    .unwrap();
+            }
+            child
+        };
+
+        let srv_log = tmp_dir.join("srv.log");
+        let cli_log = tmp_dir.join("cli.log");
+        let mut cleanup = ChildCleanup(None, None, tmp_dir);
+        cleanup.0 = Some(spawn_xray(&server_cfg, &srv_log));
+        cleanup.1 = Some(spawn_xray(&client_cfg, &cli_log));
+
+        let wait_port = |port: u16| {
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            false
+        };
+        assert!(wait_port(vless_port), "VLESS server did not open port");
+        assert!(
+            wait_port(socks_port),
+            "Noctis client SOCKS5 did not open port"
+        );
+
+        let socks_addr: SocketAddr = format!("127.0.0.1:{socks_port}").parse().unwrap();
+        let mut s = TcpStream::connect_timeout(&socks_addr, Duration::from_secs(2)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        // SOCKS5 greeting (no auth)
+        s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut greeting = [0u8; 2];
+        s.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting, [0x05, 0x00]);
+
+        // SOCKS5 CONNECT to 127.0.0.1:<target_port>
+        let mut connect_req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        connect_req.extend_from_slice(&target_port.to_be_bytes());
+        s.write_all(&connect_req).unwrap();
+        let mut reply = [0u8; 10];
+        s.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0], 0x05);
+        assert_eq!(reply[1], 0x00, "SOCKS5 CONNECT failed: {:?}", reply);
+
+        // Send HTTP request through the VLESS tunnel
+        let req = format!(
+            "GET /e2e HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut body = String::new();
+        if let Err(err) = s.read_to_string(&mut body) {
+            let srv_out = std::fs::read_to_string(&srv_log).unwrap_or_default();
+            let cli_out = std::fs::read_to_string(&cli_log).unwrap_or_default();
+            panic!(
+                "E2E read failed: {err}\nbody so far: {body:?}\n--- SERVER ---\n{srv_out}\n--- CLIENT ---\n{cli_out}"
+            );
+        }
+
+        assert!(
+            body.contains("200 OK") && body.contains("NOCTIS_E2E_OK"),
+            "unexpected E2E response through VLESS tunnel: {body:?}"
+        );
+        assert!(
+            hit_flag.load(Ordering::SeqCst),
+            "local HTTP target was not reached through VLESS tunnel"
+        );
+        let _ = http_thread.join();
     }
 }

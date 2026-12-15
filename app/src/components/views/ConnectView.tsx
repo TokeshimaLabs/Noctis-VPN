@@ -3,8 +3,12 @@ import { Loader2, Power, ShieldAlert } from 'lucide-react'
 import { ProtocolBadges } from '@/components/ProtocolBadges'
 import { Button } from '@/components/ui/button'
 import { formatBytes, formatDuration, formatSpeed } from '@/lib/format'
-import type { ConnectionStatus, RoutingPreset, ServerView, TrafficStats } from '@/lib/types'
+import { EMPTY_TRAFFIC } from '@/lib/ipc'
+import { SPARKLINE_POINTS, useTrafficStore } from '@/lib/liveStore'
+import type { ConnectionStatus, RoutingPreset, ServerView } from '@/lib/types'
 import { cn } from '@/lib/utils'
+
+const EMPTY_SPARKLINE = Array.from({ length: SPARKLINE_POINTS }, () => 0)
 
 interface ConnectViewProps {
   connection: ConnectionStatus
@@ -12,8 +16,6 @@ interface ConnectViewProps {
   statusMessage: string
   activeServer: ServerView | null
   activePreset: RoutingPreset
-  traffic: TrafficStats
-  speedHistory: number[]
   onToggleConnection: () => void
   onReleaseKillSwitch: () => void
   onGoServers: () => void
@@ -27,16 +29,16 @@ export function ConnectView({
   statusMessage,
   activeServer,
   activePreset,
-  traffic,
-  speedHistory,
   onToggleConnection,
   onReleaseKillSwitch,
   onGoServers,
   onGoRouting,
   onOpenImport,
 }: ConnectViewProps) {
-  // Keep 1-second session duration clock local so parent App does not re-render every second.
+  // Keep 1-second session clock local and subscribe directly to the external traffic store
+  // so traffic ticks preserve history across tab switches without re-rendering parent App.
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  const live = useTrafficStore()
 
   useEffect(() => {
     if (!connection.connected) return
@@ -46,17 +48,20 @@ export function ConnectView({
     return () => window.clearInterval(id)
   }, [connection.connected])
 
+  const traffic = connection.connected ? live.traffic : EMPTY_TRAFFIC
+  const visibleHistory = connection.connected ? live.speedHistory : EMPTY_SPARKLINE
+
   const sparklinePoints = useMemo(() => {
-    const max = Math.max(...speedHistory, 1024)
-    const denom = Math.max(speedHistory.length - 1, 1)
-    return speedHistory
+    const max = Math.max(...visibleHistory, 1024)
+    const denom = Math.max(visibleHistory.length - 1, 1)
+    return visibleHistory
       .map((val, idx) => {
         const x = (idx / denom) * 100
         const y = 26 - (val / max) * 22
         return `${x.toFixed(1)},${y.toFixed(1)}`
       })
       .join(' ')
-  }, [speedHistory])
+  }, [visibleHistory])
 
   return (
     <section className="flex flex-1 flex-col justify-between gap-6 overflow-y-auto p-6">

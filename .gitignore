@@ -3,6 +3,8 @@ node_modules/
 dist/
 app/src-tauri/target/
 app/src-tauri/gen/schemas/
+app/test-results/
+app/playwright-report/
 
 # Core binary, wintun & geodata (downloaded via setup script, not committed to git)
 app/src-tauri/binaries/*.exe

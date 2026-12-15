@@ -1,9 +1,11 @@
 import type {
+  BackupExportResult,
   BootstrapState,
   ConnectionStatus,
   DeleteServerResponse,
   DiagnosticsExportResult,
   DiagnosticsPreview,
+  ExportedServerUri,
   GeoTagIssue,
   GeoUpdateResponse,
   ImportResponse,
@@ -12,9 +14,11 @@ import type {
   ProcessCandidate,
   ServerView,
   SubscriptionMutationResponse,
+  SubscriptionsUpdatedPayload,
   SubscriptionView,
   TrafficStats,
   UpdateCheckResult,
+  UpdateProgress,
 } from '@/lib/types'
 
 export const DEFAULT_PREFS: Preferences = {
@@ -33,6 +37,11 @@ export const DEFAULT_PREFS: Preferences = {
   tunAutoElevate: false,
   killSwitch: false,
   autostart: false,
+  autoConnectOnStart: false,
+  autoReconnectNetwork: true,
+  autoFailover: false,
+  autoUpdateSubscriptions: true,
+  autoUpdateGeo: true,
   minimizeToTray: true,
   autoCheckUpdates: true,
   debugMode: false,
@@ -133,7 +142,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.3.4',
+        version: '0.4.1',
         xrayVersion: 'v26.11.9',
         isPortable: false,
         isElevated: false,
@@ -164,6 +173,18 @@ export async function selectServer(id: string): Promise<ConnectionStatus> {
   return call<ConnectionStatus>('select_server', { id })
 }
 
+export async function exportServerUri(id: string): Promise<ExportedServerUri> {
+  if (!isTauriRuntime()) {
+    throw new Error('Экспорт профиля доступен только в десктопном приложении Noctis.')
+  }
+  return call<ExportedServerUri>('export_server_uri', { id })
+}
+
+export async function resetNetworkState(): Promise<ConnectionStatus> {
+  if (!isTauriRuntime()) return EMPTY_CONNECTION
+  return call<ConnectionStatus>('reset_network_state')
+}
+
 export async function importConfigs(raw: string): Promise<ImportResponse> {
   if (!isTauriRuntime()) {
     throw new Error('Импорт доступен только в десктопном приложении Noctis.')
@@ -182,11 +203,17 @@ export async function addSubscription(
   name: string,
   url: string,
   viaTunnel: boolean,
+  userAgent?: string,
 ): Promise<SubscriptionMutationResponse> {
   if (!isTauriRuntime()) {
     throw new Error('Подписки доступны только в десктопном приложении Noctis.')
   }
-  return call<SubscriptionMutationResponse>('add_subscription', { name, url, viaTunnel })
+  return call<SubscriptionMutationResponse>('add_subscription', {
+    name,
+    url,
+    viaTunnel,
+    userAgent: userAgent?.trim() ? userAgent.trim() : null,
+  })
 }
 
 export async function refreshSubscription(id: string): Promise<SubscriptionMutationResponse> {
@@ -202,6 +229,14 @@ export async function setSubscriptionViaTunnel(
 ): Promise<SubscriptionView[]> {
   if (!isTauriRuntime()) return []
   return call<SubscriptionView[]>('set_subscription_via_tunnel', { id, viaTunnel })
+}
+
+export async function setSubscriptionUserAgent(
+  id: string,
+  userAgent: string,
+): Promise<SubscriptionView[]> {
+  if (!isTauriRuntime()) return []
+  return call<SubscriptionView[]>('set_subscription_user_agent', { id, userAgent })
 }
 
 export async function deleteSubscription(id: string): Promise<SubscriptionMutationResponse> {
@@ -310,11 +345,25 @@ export async function revealDiagnosticsArchive(path: string): Promise<void> {
   await call<void>('reveal_diagnostics_archive', { path })
 }
 
+export async function exportEncryptedBackup(password: string): Promise<BackupExportResult> {
+  if (!isTauriRuntime()) {
+    throw new Error('Резервное копирование доступно только в десктопном приложении Noctis.')
+  }
+  return call<BackupExportResult>('export_encrypted_backup', { password })
+}
+
+export async function importEncryptedBackup(raw: string, password: string): Promise<BootstrapState> {
+  if (!isTauriRuntime()) {
+    throw new Error('Восстановление резервной копии доступно только в десктопном приложении Noctis.')
+  }
+  return call<BootstrapState>('import_encrypted_backup', { raw, password })
+}
+
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: '0.3.4',
-      latestVersion: '0.3.4',
+      currentVersion: '0.4.1',
+      latestVersion: '0.4.1',
       updateAvailable: false,
       isPortable: false,
       canAutoInstall: false,
@@ -341,6 +390,8 @@ export async function subscribeCoreEvents(handlers: {
   onConnection: (status: ConnectionStatus) => void
   onTraffic: (stats: TrafficStats) => void
   onLog: (entry: LogEntry) => void
+  onUpdateProgress: (progress: UpdateProgress) => void
+  onSubscriptionsUpdated: (payload: SubscriptionsUpdatedPayload) => void
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {}
   const { listen } = await import('@tauri-apps/api/event')
@@ -351,9 +402,17 @@ export async function subscribeCoreEvents(handlers: {
     handlers.onTraffic(e.payload),
   )
   const unlistenLog = await listen<LogEntry>('xray-log', (e) => handlers.onLog(e.payload))
+  const unlistenProgress = await listen<UpdateProgress>('update-progress', (e) =>
+    handlers.onUpdateProgress(e.payload),
+  )
+  const unlistenSubs = await listen<SubscriptionsUpdatedPayload>('subscriptions-updated', (e) =>
+    handlers.onSubscriptionsUpdated(e.payload),
+  )
   return () => {
     unlistenConn()
     unlistenTraffic()
     unlistenLog()
+    unlistenProgress()
+    unlistenSubs()
   }
 }

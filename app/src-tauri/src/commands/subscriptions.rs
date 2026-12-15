@@ -1,10 +1,15 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 use tauri::{AppHandle, State};
 
 use crate::{
     commands::{ensure_writable, now_unix_secs, SubscriptionMutationResponse},
-    store::{ServerProfile, ServerView, Subscription, SubscriptionView},
-    xray::parser::{fetch_subscription, next_id, subscription_name_from_url},
+    store::{NoctisSettings, ServerProfile, ServerView, Subscription, SubscriptionView},
+    xray::parser::{
+        fetch_subscription, next_id, subscription_name_from_url, SubscriptionFetchResult,
+    },
     AppState,
 };
 
@@ -14,21 +19,85 @@ pub(crate) fn preserve_subscription_server_ids(
     old_sub_servers: &[ServerProfile],
     new_servers: &mut [ServerProfile],
 ) {
-    let mut old_ids: HashMap<(String, String, u16), Vec<String>> = HashMap::new();
+    let mut old_ids: HashMap<(String, String, u16), VecDeque<String>> = HashMap::new();
     for srv in old_sub_servers {
         old_ids
             .entry((srv.name.clone(), srv.address.clone(), srv.port))
             .or_default()
-            .push(srv.id.clone());
+            .push_back(srv.id.clone());
     }
     for srv in new_servers {
         let key = (srv.name.clone(), srv.address.clone(), srv.port);
         if let Some(bucket) = old_ids.get_mut(&key) {
-            if let Some(existing_id) = bucket.pop() {
+            if let Some(existing_id) = bucket.pop_front() {
                 srv.id = existing_id;
             }
         }
     }
+}
+
+/// Applies a fetched subscription payload to `updated.subscriptions[sub_idx]` in-place:
+/// preserves matching server IDs, updates metadata/timestamps, and recovers `active_server_id`.
+/// Returns `(subscription_name, imported_server_count)`.
+pub(crate) fn apply_subscription_refresh(
+    updated: &mut NoctisSettings,
+    sub_idx: usize,
+    fetched: SubscriptionFetchResult,
+) -> (String, usize) {
+    let sub_id = updated.subscriptions[sub_idx].id.clone();
+    let sub_name = updated.subscriptions[sub_idx].name.clone();
+
+    let mut new_servers = fetched.servers;
+    for srv in &mut new_servers {
+        srv.subscription_id = Some(sub_id.clone());
+    }
+    let imported_count = new_servers.len();
+
+    let old_sub_servers: Vec<ServerProfile> = updated
+        .servers
+        .iter()
+        .filter(|s| s.subscription_id.as_deref() == Some(sub_id.as_str()))
+        .cloned()
+        .collect();
+    preserve_subscription_server_ids(&old_sub_servers, &mut new_servers);
+
+    let prev_active_name = updated
+        .active_server_id
+        .as_deref()
+        .and_then(|aid| old_sub_servers.iter().find(|s| s.id == aid))
+        .map(|s| s.name.clone());
+
+    updated
+        .servers
+        .retain(|s| s.subscription_id.as_deref() != Some(sub_id.as_str()));
+    updated.servers.extend(new_servers);
+
+    let sub = &mut updated.subscriptions[sub_idx];
+    sub.upload = fetched.upload;
+    sub.download = fetched.download;
+    sub.total = fetched.total;
+    sub.expire = fetched.expire;
+    sub.update_interval_hours = fetched.update_interval_hours;
+    sub.updated_at = Some(now_unix_secs());
+
+    let active_still_exists = updated
+        .active_server_id
+        .as_ref()
+        .is_some_and(|aid| updated.servers.iter().any(|s| &s.id == aid));
+    if !active_still_exists {
+        if let Some(name) = prev_active_name {
+            updated.active_server_id = updated
+                .servers
+                .iter()
+                .find(|s| s.subscription_id.as_deref() == Some(sub_id.as_str()) && s.name == name)
+                .or_else(|| updated.servers.first())
+                .map(|s| s.id.clone());
+        } else {
+            updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
+        }
+    }
+
+    (sub_name, imported_count)
 }
 
 #[tauri::command]
@@ -38,6 +107,7 @@ pub async fn add_subscription(
     name: String,
     url: String,
     via_tunnel: bool,
+    user_agent: Option<String>,
 ) -> Result<SubscriptionMutationResponse, String> {
     ensure_writable(state.read_only)?;
 
@@ -57,9 +127,24 @@ pub async fn add_subscription(
         None
     };
 
+    let clean_ua = user_agent
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string();
     let url_trimmed = url.trim().to_string();
+    let ua_for_fetch = clean_ua.clone();
+    let allow_fakeip = state.xray.is_tun_fakeip_active();
     let fetched = tauri::async_runtime::spawn_blocking(move || {
-        fetch_subscription(&url_trimmed, socks_proxy_url.as_deref())
+        fetch_subscription(
+            &url_trimmed,
+            socks_proxy_url.as_deref(),
+            (!ua_for_fetch.is_empty()).then_some(ua_for_fetch.as_str()),
+            allow_fakeip,
+        )
     })
     .await
     .map_err(|e| format!("Ошибка фоновой задачи подписки: {e}"))??;
@@ -82,6 +167,7 @@ pub async fn add_subscription(
         name: resolved_name.clone(),
         url: url.trim().to_string(),
         via_tunnel,
+        user_agent: clean_ua,
         upload: fetched.upload,
         download: fetched.download,
         total: fetched.total,
@@ -114,6 +200,13 @@ pub async fn add_subscription(
         )
     };
 
+    let st = state.xray.status();
+    crate::system::tray::refresh_tray_status(
+        &app,
+        st.connected,
+        st.server_name.as_deref(),
+        st.degraded,
+    );
     state.xray.push_log(
         Some(&app),
         "INFO",
@@ -139,7 +232,7 @@ pub async fn refresh_subscription(
 ) -> Result<SubscriptionMutationResponse, String> {
     ensure_writable(state.read_only)?;
 
-    let (sub_url, via_tunnel, socks_proxy_url, sub_name) = {
+    let (sub_url, via_tunnel, sub_ua, socks_proxy_url, sub_name) = {
         let guard = state
             .settings
             .lock()
@@ -152,6 +245,7 @@ pub async fn refresh_subscription(
         (
             sub.url.clone(),
             sub.via_tunnel,
+            sub.user_agent.clone(),
             guard.prefs.local_socks5_proxy_url(),
             sub.name.clone(),
         )
@@ -169,70 +263,34 @@ pub async fn refresh_subscription(
         None
     };
 
+    let allow_fakeip = state.xray.is_tun_fakeip_active();
     let fetched = tauri::async_runtime::spawn_blocking(move || {
-        fetch_subscription(&sub_url, proxy_url.as_deref())
+        fetch_subscription(
+            &sub_url,
+            proxy_url.as_deref(),
+            (!sub_ua.is_empty()).then_some(sub_ua.as_str()),
+            allow_fakeip,
+        )
     })
     .await
     .map_err(|e| format!("Ошибка обновления подписки: {e}"))??;
 
-    let mut new_servers = fetched.servers;
-    for srv in &mut new_servers {
-        srv.subscription_id = Some(id.clone());
-    }
-    let imported_count = new_servers.len();
+    let warning = fetched.warning.clone();
+    let errors = fetched.errors.clone();
 
-    let (subs_view, servers_view, active_server_id, should_stop) = {
+    let (subs_view, servers_view, active_server_id, imported_count, should_stop) = {
         let mut guard = state
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
         let status = state.xray.status();
         let mut updated = guard.clone();
-
-        let old_sub_servers: Vec<ServerProfile> = updated
-            .servers
+        let sub_idx = updated
+            .subscriptions
             .iter()
-            .filter(|s| s.subscription_id.as_deref() == Some(id.as_str()))
-            .cloned()
-            .collect();
-        preserve_subscription_server_ids(&old_sub_servers, &mut new_servers);
-
-        let prev_active_name = updated
-            .active_server_id
-            .as_deref()
-            .and_then(|aid| old_sub_servers.iter().find(|s| s.id == aid))
-            .map(|s| s.name.clone());
-
-        updated
-            .servers
-            .retain(|s| s.subscription_id.as_deref() != Some(id.as_str()));
-        updated.servers.extend(new_servers);
-
-        if let Some(sub) = updated.subscriptions.iter_mut().find(|s| s.id == id) {
-            sub.upload = fetched.upload;
-            sub.download = fetched.download;
-            sub.total = fetched.total;
-            sub.expire = fetched.expire;
-            sub.update_interval_hours = fetched.update_interval_hours;
-            sub.updated_at = Some(now_unix_secs());
-        }
-
-        let active_still_exists = updated
-            .active_server_id
-            .as_ref()
-            .is_some_and(|aid| updated.servers.iter().any(|s| &s.id == aid));
-        if !active_still_exists {
-            if let Some(name) = prev_active_name {
-                updated.active_server_id = updated
-                    .servers
-                    .iter()
-                    .find(|s| s.subscription_id.as_deref() == Some(id.as_str()) && s.name == name)
-                    .or_else(|| updated.servers.first())
-                    .map(|s| s.id.clone());
-            } else {
-                updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
-            }
-        }
+            .position(|s| s.id == id)
+            .ok_or_else(|| "Подписка не найдена.".to_string())?;
+        let (_, imported_count) = apply_subscription_refresh(&mut updated, sub_idx, fetched);
 
         state.store.save(&updated)?;
         *guard = updated;
@@ -250,6 +308,7 @@ pub async fn refresh_subscription(
                 .collect(),
             guard.servers.iter().map(ServerView::from).collect(),
             guard.active_server_id.clone(),
+            imported_count,
             orphaned,
         )
     };
@@ -269,13 +328,20 @@ pub async fn refresh_subscription(
         (None, None)
     };
 
-    let combined_warning = match (stop_notice, fetched.warning) {
+    let combined_warning = match (stop_notice, warning) {
         (Some(a), Some(b)) => Some(format!("{a} {b}")),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
 
+    let st = state.xray.status();
+    crate::system::tray::refresh_tray_status(
+        &app,
+        st.connected,
+        st.server_name.as_deref(),
+        st.degraded,
+    );
     state.xray.push_log(
         Some(&app),
         "INFO",
@@ -288,7 +354,7 @@ pub async fn refresh_subscription(
         active_server_id,
         imported_count,
         warning: combined_warning,
-        errors: fetched.errors,
+        errors,
         connection,
     })
 }
@@ -324,6 +390,46 @@ pub async fn set_subscription_via_tunnel(
     })
     .await
     .map_err(|e| format!("Ошибка обновления подписки: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_subscription_user_agent(
+    state: State<'_, AppState>,
+    id: String,
+    user_agent: String,
+) -> Result<Vec<SubscriptionView>, String> {
+    ensure_writable(state.read_only)?;
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let clean_ua = user_agent
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = settings_arc
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let mut updated = guard.clone();
+        let sub = updated
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "Подписка не найдена.".to_string())?;
+        sub.user_agent = clean_ua;
+        store.save(&updated)?;
+        *guard = updated;
+        Ok(guard
+            .subscriptions
+            .iter()
+            .map(SubscriptionView::from)
+            .collect())
+    })
+    .await
+    .map_err(|e| format!("Ошибка обновления User-Agent подписки: {e}"))?
 }
 
 #[tauri::command]
@@ -379,6 +485,13 @@ pub async fn delete_subscription(
         let connection = if should_stop {
             Some(xray.stop(Some(&app))?)
         } else {
+            let st = xray.status();
+            crate::system::tray::refresh_tray_status(
+                &app,
+                st.connected,
+                st.server_name.as_deref(),
+                st.degraded,
+            );
             None
         };
 

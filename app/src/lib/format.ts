@@ -28,9 +28,15 @@ export function formatDuration(startedAtSec: number | null, nowSec: number): str
   return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':')
 }
 
+const LOG_TIME_FORMATTER = new Intl.DateTimeFormat('ru-RU', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+})
+
 export function formatLogTime(tsSec: number): string {
-  const d = new Date(tsSec * 1000)
-  return d.toLocaleTimeString('ru-RU', { hour12: false })
+  return LOG_TIME_FORMATTER.format(tsSec * 1000)
 }
 
 export function formatExpireDate(tsSec: number | null): string | null {

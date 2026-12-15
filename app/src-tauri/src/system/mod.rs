@@ -1,6 +1,10 @@
 pub mod autostart;
+pub mod backup;
 pub mod diagnostics;
 pub mod dpapi;
+pub mod health;
+pub mod logfile;
+pub mod netwatch;
 pub mod processes;
 pub mod tray;
 pub mod updater;

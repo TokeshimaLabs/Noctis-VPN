@@ -205,10 +205,10 @@ pub async fn save_preferences(
             updated.prefs = prefs.clone();
             store.save(&updated)?;
             *guard = updated;
-            let gen_val = xray.bump_generation();
 
-            let connected = xray.status().connected;
-            if connected && changed {
+            let active_or_connecting = xray.status().connected || xray.is_connecting();
+            if active_or_connecting && changed {
+                let gen_val = xray.bump_generation();
                 let srv = guard
                     .active_server_id
                     .as_deref()
@@ -218,7 +218,7 @@ pub async fn save_preferences(
                 let preset = guard.prefs.active_preset().cloned();
                 (true, auto_changed, fakeip_disabled, srv, preset, gen_val)
             } else {
-                (false, auto_changed, fakeip_disabled, None, None, gen_val)
+                (false, auto_changed, fakeip_disabled, None, None, 0)
             }
         };
 

@@ -1,0 +1,73 @@
+name: Check Xray-core Release
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  check-xray:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check upstream XTLS/Xray-core latest release
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const fs = require('node:fs')
+            const libRs = fs.readFileSync('app/src-tauri/src/lib.rs', 'utf8')
+            const m = libRs.match(/XRAY_PINNED_VERSION\s*:\s*&str\s*=\s*"([^"]+)"/)
+            if (!m) {
+              core.setFailed('Could not find XRAY_PINNED_VERSION in app/src-tauri/src/lib.rs')
+              return
+            }
+            const pinned = m[1]
+            const { data: latest } = await github.rest.repos.getLatestRelease({
+              owner: 'XTLS',
+              repo: 'Xray-core',
+            })
+            const latestTag = latest.tag_name
+            core.info(`Pinned Xray-core: ${pinned}, latest upstream: ${latestTag}`)
+            if (pinned === latestTag) {
+              core.info('Xray-core is already up to date.')
+              return
+            }
+
+            const title = `Update Xray-core from ${pinned} to ${latestTag}`
+            const existing = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'all',
+              per_page: 100,
+            })
+            if (existing.some((issue) => !issue.pull_request && issue.title === title)) {
+              core.info(`Issue "${title}" already exists.`)
+              return
+            }
+
+            const body = [
+              `A new upstream **Xray-core** release is available: **${latestTag}** (Noctis currently pins **${pinned}**).`,
+              '',
+              `- Upstream release: ${latest.html_url}`,
+              '- Update checklist:',
+              '  1. Verify SHA-256 checksums from `Xray-windows-64.zip.dgst` and update `app/scripts/fetch-xray.ps1`.',
+              '  2. Bump `XRAY_PINNED_VERSION` in `app/src-tauri/src/lib.rs` and UI stubs in `app/src/lib/ipc.ts` / `app/src/App.tsx`.',
+              '  3. Run `cargo test` (including `xray run -test` and live VLESS E2E roundtrip) and manual TUN QA from `docs/TESTING.md`.',
+            ].join('\n')
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+            })
+            core.info(`Created issue: ${title}`)

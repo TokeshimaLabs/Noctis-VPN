@@ -3,15 +3,16 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::{
     commands::{
-        ensure_writable, now_unix_secs, subscriptions::preserve_subscription_server_ids,
+        ensure_writable, now_unix_secs, subscriptions::apply_subscription_refresh,
         DeleteServerResponse, ImportResponse,
     },
     routing::{get_or_load_geo_index, validate_preset_geo_tags},
-    store::{ServerProfile, ServerView, Subscription, SubscriptionView},
+    store::{ServerView, Subscription, SubscriptionView},
     xray::{
         parser::{
-            fetch_subscription, next_id, parse_import_text, split_import_input,
-            subscription_display_host, subscription_name_from_url, MAX_IMPORT_SUBSCRIPTIONS,
+            export_server_uri as build_server_uri, fetch_subscription, next_id, parse_import_text,
+            split_import_input, subscription_display_host, subscription_name_from_url,
+            ExportedServerUri, MAX_IMPORT_SUBSCRIPTIONS,
         },
         runner::{probe_real_delays, ConnectionStatus},
     },
@@ -22,6 +23,10 @@ pub(crate) fn connect_blocking(
     app: &AppHandle,
     state: &AppState,
 ) -> Result<ConnectionStatus, String> {
+    // Mark in-flight connect BEFORE locking settings so any concurrent `save_preferences` or
+    // `select_server` that runs after we read `prefs` is guaranteed to see `is_connecting() == true`
+    // and restart with the newly saved settings.
+    let _connecting = state.xray.begin_connecting();
     let (prefs, server, preset) = {
         let guard = state
             .settings
@@ -95,8 +100,7 @@ pub async fn select_server(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<ConnectionStatus, String> {
-    ensure_writable(state.read_only)?;
-
+    let read_only = state.read_only;
     let store = Arc::clone(&state.store);
     let settings_arc = Arc::clone(&state.settings);
     let xray = Arc::clone(&state.xray);
@@ -116,12 +120,16 @@ pub async fn select_server(
 
             let mut updated = guard.clone();
             updated.active_server_id = Some(id.clone());
-            store.save(&updated)?;
+            // Allow switching servers in memory even in read-only downgrade mode without touching disk.
+            if !read_only {
+                store.save(&updated)?;
+            }
             *guard = updated;
-            let gen_val = xray.bump_generation();
 
             let status = xray.status();
-            if status.connected && status.server_id.as_deref() != Some(id.as_str()) {
+            let active_or_connecting = status.connected || xray.is_connecting();
+            if active_or_connecting && status.server_id.as_deref() != Some(id.as_str()) {
+                let gen_val = xray.bump_generation();
                 (
                     Some(srv),
                     Some(guard.prefs.clone()),
@@ -129,7 +137,7 @@ pub async fn select_server(
                     gen_val,
                 )
             } else {
-                (None, None, None, gen_val)
+                (None, None, None, 0)
             }
         };
 
@@ -145,7 +153,14 @@ pub async fn select_server(
             );
         }
 
-        Ok(xray.status())
+        let st = xray.status();
+        crate::system::tray::refresh_tray_status(
+            &app,
+            st.connected,
+            st.server_name.as_deref(),
+            st.degraded,
+        );
+        Ok(st)
     })
     .await
     .map_err(|e| format!("Ошибка переключения сервера: {e}"))?
@@ -185,6 +200,16 @@ pub async fn import_configs(
             ));
         }
 
+        let existing_uas: std::collections::HashMap<String, String> = settings_arc
+            .lock()
+            .map(|g| {
+                g.subscriptions
+                    .iter()
+                    .map(|s| (s.url.clone(), s.user_agent.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let mut fetched_subs = Vec::new();
         for sub_url in split
             .subscription_urls
@@ -192,7 +217,12 @@ pub async fn import_configs(
             .take(MAX_IMPORT_SUBSCRIPTIONS)
         {
             let host = subscription_display_host(&sub_url);
-            match fetch_subscription(&sub_url, None) {
+            let ua_opt = existing_uas
+                .get(&sub_url)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            let allow_fakeip = xray.is_tun_fakeip_active();
+            match fetch_subscription(&sub_url, None, ua_opt, allow_fakeip) {
                 Ok(fetched) => {
                     if let Some(w) = fetched.warning.clone() {
                         warnings.push(w);
@@ -235,75 +265,23 @@ pub async fn import_configs(
             updated.servers.extend(direct_servers);
 
             for (sub_url, fetched) in fetched_subs {
-                let mut new_servers = fetched.servers;
-                let count = new_servers.len();
-                imported_count += count;
-
                 if let Some(existing_idx) = updated
                     .subscriptions
                     .iter()
                     .position(|s| s.url == sub_url)
                 {
-                    let sub_id = updated.subscriptions[existing_idx].id.clone();
-                    let sub_name = updated.subscriptions[existing_idx].name.clone();
-                    for srv in &mut new_servers {
-                        srv.subscription_id = Some(sub_id.clone());
-                    }
-
-                    let old_sub_servers: Vec<ServerProfile> = updated
-                        .servers
-                        .iter()
-                        .filter(|s| s.subscription_id.as_deref() == Some(sub_id.as_str()))
-                        .cloned()
-                        .collect();
-                    preserve_subscription_server_ids(&old_sub_servers, &mut new_servers);
-
-                    let prev_active_name = updated
-                        .active_server_id
-                        .as_deref()
-                        .and_then(|aid| old_sub_servers.iter().find(|s| s.id == aid))
-                        .map(|s| s.name.clone());
-
-                    updated
-                        .servers
-                        .retain(|s| s.subscription_id.as_deref() != Some(sub_id.as_str()));
-                    updated.servers.extend(new_servers);
-
-                    let sub = &mut updated.subscriptions[existing_idx];
-                    sub.upload = fetched.upload;
-                    sub.download = fetched.download;
-                    sub.total = fetched.total;
-                    sub.expire = fetched.expire;
-                    sub.update_interval_hours = fetched.update_interval_hours;
-                    sub.updated_at = Some(now_unix_secs());
-
-                    let active_still_exists = updated
-                        .active_server_id
-                        .as_ref()
-                        .is_some_and(|aid| updated.servers.iter().any(|s| &s.id == aid));
-                    if !active_still_exists {
-                        if let Some(name) = prev_active_name {
-                            updated.active_server_id = updated
-                                .servers
-                                .iter()
-                                .find(|s| {
-                                    s.subscription_id.as_deref() == Some(sub_id.as_str())
-                                        && s.name == name
-                                })
-                                .or_else(|| updated.servers.first())
-                                .map(|s| s.id.clone());
-                        } else {
-                            updated.active_server_id =
-                                updated.servers.first().map(|s| s.id.clone());
-                        }
-                    }
-
+                    let (sub_name, count) =
+                        apply_subscription_refresh(&mut updated, existing_idx, fetched);
+                    imported_count += count;
                     sub_log_lines.push(format!(
                         "Подписка «{sub_name}» обновлена через быстрый импорт ({count} серверов)."
                     ));
                 } else {
                     let sub_id = next_id("sub");
                     let resolved_name = subscription_name_from_url(&sub_url, fetched.name_hint);
+                    let mut new_servers = fetched.servers;
+                    let count = new_servers.len();
+                    imported_count += count;
                     for srv in &mut new_servers {
                         srv.subscription_id = Some(sub_id.clone());
                     }
@@ -312,6 +290,7 @@ pub async fn import_configs(
                         name: resolved_name.clone(),
                         url: sub_url,
                         via_tunnel: false,
+                        user_agent: String::new(),
                         upload: fetched.upload,
                         download: fetched.download,
                         total: fetched.total,
@@ -364,6 +343,8 @@ pub async fn import_configs(
             xray.push_log(Some(&app), "INFO", line);
         }
 
+        let st = xray.status();
+        crate::system::tray::refresh_tray_status(&app, st.connected, st.server_name.as_deref(), st.degraded);
         let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
 
         Ok(ImportResponse {
@@ -421,7 +402,14 @@ pub async fn delete_server(
         let connection = if should_stop {
             xray.stop(Some(&app))?
         } else {
-            xray.status()
+            let st = xray.status();
+            crate::system::tray::refresh_tray_status(
+                &app,
+                st.connected,
+                st.server_name.as_deref(),
+                st.degraded,
+            );
+            st
         };
 
         Ok(DeleteServerResponse {
@@ -474,11 +462,33 @@ pub async fn test_all_delays(
                 srv.ping_ms = Some(ms);
             }
         }
-        if !state.read_only {
-            let _ = state.store.save(&guard);
-        }
+        // Keep session latency in memory so probing large subscriptions never re-encrypts DPAPI on disk.
         guard.servers.iter().map(ServerView::from).collect()
     };
 
+    let st = state.xray.status();
+    crate::system::tray::refresh_tray_status(
+        &app,
+        st.connected,
+        st.server_name.as_deref(),
+        st.degraded,
+    );
     Ok(views)
+}
+
+#[tauri::command]
+pub fn export_server_uri(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ExportedServerUri, String> {
+    let guard = state
+        .settings
+        .lock()
+        .map_err(|_| "settings lock poisoned".to_string())?;
+    let srv = guard
+        .servers
+        .iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| "Профиль сервера не найден.".to_string())?;
+    build_server_uri(srv)
 }

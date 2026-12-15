@@ -166,6 +166,15 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns the unix timestamp of the last geo-database install/update from `.geo-meta.json`.
+pub fn geo_last_updated_at(data_dir: &Path) -> Option<u64> {
+    let meta_path = data_dir.join("geo").join(GEO_META_FILE);
+    fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<GeoMeta>(&s).ok())
+        .map(|m| m.updated_at)
+}
+
 /// Downloads fresh `geoip.dat` and `geosite.dat` for `geo_source` (`"v2fly"` or `"ru-blocked"`),
 /// verifies SHA-256 against upstream `.sha256sum`, writes atomically under the geo lock, marks
 /// `.geo-meta.json` as `"custom"`, and refreshes [`GeoIndex`].

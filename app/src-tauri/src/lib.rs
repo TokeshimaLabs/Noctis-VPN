@@ -7,7 +7,7 @@ pub mod xray;
 use routing::GeoIndex;
 use std::sync::{Arc, Mutex};
 use store::{NoctisSettings, Store};
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use xray::runner::XrayManager;
 
 pub const XRAY_PINNED_VERSION: &str = "v26.11.9";
@@ -55,82 +55,93 @@ pub fn run() {
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
 
-    let elevated = system::is_elevated();
-    let proxy_notice = system::recover_dirty_proxy(store.data_dir());
-    let mut loaded = store.load_with_recovery();
-    let mut extra_notices: Vec<String> = Vec::new();
-    if let Some(w) = loaded.warning.take() {
-        extra_notices.push(w);
-    }
-    if let Some(p) = proxy_notice {
-        extra_notices.push(p);
-    }
-
-    if args.iter().any(|a| a == "--activate-tun") && !loaded.read_only {
-        loaded.settings.prefs.proxy_mode = "tun".to_string();
-        let _ = store.save(&loaded.settings);
-    }
-
-    // Auto-elevate on startup if the user opted into TUN auto-elevation and we are not yet elevated.
-    if loaded.settings.prefs.proxy_mode == "tun"
-        && loaded.settings.prefs.tun_auto_elevate
-        && !elevated
-    {
-        let safety_warning = std::env::current_exe()
-            .ok()
-            .and_then(|exe| system::autostart::check_uac_elevation_safety(&exe, store.data_dir()));
-        if let Some(warn) = safety_warning {
-            // Never silently auto-elevate from a user-writable or symlinked/junctioned folder.
-            loaded.settings.prefs.proxy_mode = "system".to_string();
-            extra_notices.push(format!(
-                "Автоповышение прав для TUN пропущено — эта сессия запущена в режиме System Proxy. {warn}"
-            ));
-        } else {
-            match system::request_uac_relaunch(&[]) {
-                Ok(true) => return,
-                Ok(false) => {
-                    // Keep `tun_auto_elevate` saved on disk, but fall back this session to System Proxy.
-                    loaded.settings.prefs.proxy_mode = "system".to_string();
-                    extra_notices.push(
-                        "Окно UAC было отменено — эта сессия запущена в режиме System Proxy (настройка автоповышения для TUN сохранена)."
-                            .to_string(),
-                    );
-                }
-                Err(err) => {
-                    loaded.settings.prefs.proxy_mode = "system".to_string();
-                    extra_notices.push(err);
-                }
-            }
-        }
-    }
-
-    // Keep Portable autostart registry/task paths in sync if the user moved the Portable folder.
-    system::autostart::sync_portable_autostart_on_startup(
-        store.is_portable(),
-        loaded.settings.prefs.autostart,
-        elevated,
-    );
-    if elevated {
-        system::autostart::cleanup_stale_task_xml_files();
-    }
-
-    let startup_warning = (!extra_notices.is_empty()).then(|| extra_notices.join(" "));
-
-    let geo_index = Arc::new(Mutex::new(None));
+    let activate_tun_arg = args.iter().any(|a| a == "--activate-tun");
+    let store_for_setup = Arc::clone(&store);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             system::tray::show_main_window(app);
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState {
-            store: Arc::clone(&store),
-            settings: Arc::new(Mutex::new(loaded.settings)),
-            xray: Arc::new(XrayManager::new()),
-            geo_index: Arc::clone(&geo_index),
-            startup_warning,
-            read_only: loaded.read_only,
-        })
         .setup(move |app| {
+            // Everything below runs ONLY in the sole primary instance (after `single-instance`
+            // has already terminated any secondary launch), so a second launch can never revert
+            // an active System Proxy backup, touch autostart, or trigger a spurious UAC prompt.
+            system::logfile::init_disk_logger(store_for_setup.data_dir());
+            install_panic_hook();
+
+            let elevated = system::is_elevated();
+            let proxy_notice = system::recover_dirty_proxy(store_for_setup.data_dir());
+            let mut loaded = store_for_setup.load_with_recovery();
+            let mut extra_notices: Vec<String> = Vec::new();
+            if let Some(w) = loaded.warning.take() {
+                extra_notices.push(w);
+            }
+            if let Some(p) = proxy_notice {
+                extra_notices.push(p);
+            }
+
+            if activate_tun_arg && !loaded.read_only {
+                loaded.settings.prefs.proxy_mode = "tun".to_string();
+                let _ = store_for_setup.save(&loaded.settings);
+            }
+
+            // Auto-elevate on startup if the user opted into TUN auto-elevation and we are not yet elevated.
+            if loaded.settings.prefs.proxy_mode == "tun"
+                && loaded.settings.prefs.tun_auto_elevate
+                && !elevated
+            {
+                let safety_warning = std::env::current_exe().ok().and_then(|exe| {
+                    system::autostart::check_uac_elevation_safety(&exe, store_for_setup.data_dir())
+                });
+                if let Some(warn) = safety_warning {
+                    // Never silently auto-elevate from a user-writable or symlinked/junctioned folder.
+                    loaded.settings.prefs.proxy_mode = "system".to_string();
+                    extra_notices.push(format!(
+                        "Автоповышение прав для TUN пропущено — эта сессия запущена в режиме System Proxy. {warn}"
+                    ));
+                } else {
+                    match system::request_uac_relaunch(&[]) {
+                        Ok(true) => {
+                            app.handle().exit(0);
+                            return Ok(());
+                        }
+                        Ok(false) => {
+                            // Keep `tun_auto_elevate` saved on disk, but fall back this session to System Proxy.
+                            loaded.settings.prefs.proxy_mode = "system".to_string();
+                            extra_notices.push(
+                                "Окно UAC было отменено — эта сессия запущена в режиме System Proxy (настройка автоповышения для TUN сохранена)."
+                                    .to_string(),
+                            );
+                        }
+                        Err(err) => {
+                            loaded.settings.prefs.proxy_mode = "system".to_string();
+                            extra_notices.push(err);
+                        }
+                    }
+                }
+            }
+
+            // Keep Portable autostart registry/task paths in sync if the user moved the Portable folder.
+            system::autostart::sync_portable_autostart_on_startup(
+                store_for_setup.is_portable(),
+                loaded.settings.prefs.autostart,
+                elevated,
+            );
+            if elevated {
+                system::autostart::cleanup_stale_task_xml_files();
+            }
+
+            let startup_warning = (!extra_notices.is_empty()).then(|| extra_notices.join(" "));
+            let geo_index = Arc::new(Mutex::new(None));
+            app.manage(AppState {
+                store: Arc::clone(&store_for_setup),
+                settings: Arc::new(Mutex::new(loaded.settings)),
+                xray: Arc::new(XrayManager::new()),
+                geo_index: Arc::clone(&geo_index),
+                startup_warning,
+                read_only: loaded.read_only,
+            });
+
             let state = app.state::<AppState>();
             let data_dir = state.store.data_dir().to_path_buf();
             let res_dir = app.path().resource_dir().ok();
@@ -142,6 +153,48 @@ pub fn run() {
             std::thread::spawn(move || {
                 let _ = routing::get_or_load_geo_index(&geo_cache, &data_dir, res_dir.as_deref());
             });
+
+            // Watch Windows network interface changes and sleep/wake jumps for auto-reconnect.
+            system::netwatch::spawn_network_watcher(app.handle().clone());
+
+            // Watch active server liveness and optionally fail over to fastest sibling node.
+            system::health::spawn_health_watcher(app.handle().clone());
+
+            // Background scheduler for subscriptions and weekly geo-database updates.
+            spawn_subscription_scheduler(app.handle().clone());
+
+            // Optional auto-connect on app launch (skipped in TUN without Admin rights).
+            let should_auto_connect = state
+                .settings
+                .lock()
+                .map(|g| {
+                    g.prefs.auto_connect_on_start
+                        && !g.servers.is_empty()
+                        && (g.prefs.proxy_mode != "tun" || elevated)
+                })
+                .unwrap_or(false);
+            if should_auto_connect {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let st = handle.state::<AppState>();
+                    if let Err(err) = commands::connect_blocking(&handle, &st) {
+                        st.xray.push_log(
+                            Some(&handle),
+                            "WARN",
+                            format!("Автоподключение при запуске не удалось: {err}"),
+                        );
+                        let _ = handle.emit(
+                            "connection-state",
+                            xray::runner::ConnectionStatus {
+                                connected: false,
+                                error: Some(err),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                });
+            }
             state.xray.push_log(
                 None,
                 "INFO",
@@ -152,15 +205,18 @@ pub fn run() {
                     state.store.data_dir().display()
                 ),
             );
+            // Reveal the main window only after single-instance and UAC auto-elevation checks pass
+            // so no blank window flashes behind the UAC prompt.
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let state = window.state::<AppState>();
-                let minimize = state
-                    .settings
-                    .lock()
-                    .map(|g| g.prefs.minimize_to_tray)
+                let minimize = window
+                    .try_state::<AppState>()
+                    .and_then(|state| state.settings.lock().ok().map(|g| g.prefs.minimize_to_tray))
                     .unwrap_or(true);
                 if minimize {
                     // Hide to system tray without stopping Xray or reverting System Proxy.
@@ -173,11 +229,13 @@ pub fn run() {
             commands::get_bootstrap_state,
             commands::save_preferences,
             commands::select_server,
+            commands::export_server_uri,
             commands::import_configs,
             commands::delete_server,
             commands::add_subscription,
             commands::refresh_subscription,
             commands::set_subscription_via_tunnel,
+            commands::set_subscription_user_agent,
             commands::delete_subscription,
             commands::connect,
             commands::disconnect,
@@ -185,12 +243,15 @@ pub fn run() {
             commands::validate_preset_geo,
             commands::relaunch_as_admin,
             commands::remove_elevated_autostart_task,
+            commands::reset_network_state,
             commands::list_processes,
             commands::update_geo_files,
             commands::clear_logs,
             commands::preview_diagnostics_archive,
             commands::export_diagnostics_archive,
             commands::reveal_diagnostics_archive,
+            commands::export_encrypted_backup,
+            commands::import_encrypted_backup,
             commands::check_for_updates,
             commands::install_app_update,
             commands::open_release_page,
@@ -200,8 +261,256 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
-            let state = app_handle.state::<AppState>();
-            let _ = state.xray.stop(None);
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                let _ = state.xray.stop(None);
+            }
+            system::logfile::flush_disk_logger();
         }
     });
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let msg = xray::runner::redact_log_line(&format!(
+            "PANIC in thread '{thread_name}' at {location}: {payload}"
+        ));
+        system::logfile::log_panic(&msg);
+        prev(info);
+    }));
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubscriptionsUpdatedEvent {
+    subscriptions: Vec<store::SubscriptionView>,
+    servers: Vec<store::ServerView>,
+    active_server_id: Option<String>,
+}
+
+const GEO_AUTO_UPDATE_INTERVAL_SECS: u64 = 7 * 24 * 3600;
+const GEO_AUTO_UPDATE_RETRY_BACKOFF_SECS: u64 = 6 * 3600;
+
+fn spawn_subscription_scheduler(app: tauri::AppHandle) {
+    let _ = std::thread::Builder::new()
+        .name("noctis-scheduler".to_string())
+        .spawn(move || {
+            // Initial grace delay so startup UI and optional auto-connect finish first.
+            std::thread::sleep(std::time::Duration::from_secs(25));
+            let mut last_failed: std::collections::HashMap<String, std::time::Instant> =
+                std::collections::HashMap::new();
+            let mut last_geo_failed: Option<std::time::Instant> = None;
+            loop {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_scheduler_tick(&app, &mut last_failed, &mut last_geo_failed);
+                }));
+                if res.is_err() {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(600));
+            }
+        });
+}
+
+fn run_scheduler_tick(
+    app: &tauri::AppHandle,
+    last_failed: &mut std::collections::HashMap<String, std::time::Instant>,
+    last_geo_failed: &mut Option<std::time::Instant>,
+) {
+    let state = app.state::<AppState>();
+    if state.read_only {
+        return;
+    }
+    let due: Vec<(String, String, String, String, Option<String>)> = {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let connected = state.xray.status().connected;
+        state
+            .settings
+            .lock()
+            .map(|g| {
+                if !g.prefs.auto_update_subscriptions {
+                    return Vec::new();
+                }
+                let socks = connected.then(|| g.prefs.local_socks5_proxy_url());
+                g.subscriptions
+                    .iter()
+                    .filter_map(|sub| {
+                        let hours = sub.update_interval_hours.filter(|&h| h >= 1)?;
+                        let age = now.saturating_sub(sub.updated_at.unwrap_or(0));
+                        if age < u64::from(hours) * 3600 {
+                            return None;
+                        }
+                        if last_failed
+                            .get(&sub.id)
+                            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600))
+                        {
+                            return None;
+                        }
+                        if sub.via_tunnel && !connected {
+                            return None;
+                        }
+                        Some((
+                            sub.id.clone(),
+                            sub.name.clone(),
+                            sub.url.clone(),
+                            sub.user_agent.clone(),
+                            if sub.via_tunnel { socks.clone() } else { None },
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    for (sub_id, sub_name_hint, sub_url, sub_ua, proxy_url) in due {
+        let allow_fakeip = state.xray.is_tun_fakeip_active();
+        let fetched = match xray::parser::fetch_subscription(
+            &sub_url,
+            proxy_url.as_deref(),
+            (!sub_ua.is_empty()).then_some(sub_ua.as_str()),
+            allow_fakeip,
+        ) {
+            Ok(f) => {
+                last_failed.remove(&sub_id);
+                f
+            }
+            Err(err) => {
+                last_failed.insert(sub_id, std::time::Instant::now());
+                let host = xray::parser::subscription_display_host(&sub_url);
+                state.xray.push_log(
+                    Some(app),
+                    "WARN",
+                    format!(
+                        "Не удалось обновить подписку «{sub_name_hint}» ({host}) по расписанию: {err}"
+                    ),
+                );
+                continue;
+            }
+        };
+        let applied = {
+            let Ok(mut guard) = state.settings.lock() else {
+                continue;
+            };
+            let status = state.xray.status();
+            let mut updated = guard.clone();
+            let Some(sub_idx) = updated.subscriptions.iter().position(|s| s.id == sub_id) else {
+                continue;
+            };
+            let (sub_name, count) =
+                commands::subscriptions::apply_subscription_refresh(&mut updated, sub_idx, fetched);
+            if state.store.save(&updated).is_err() {
+                continue;
+            }
+            *guard = updated;
+            let orphaned = status.connected
+                && status
+                    .server_id
+                    .as_deref()
+                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+            let payload = SubscriptionsUpdatedEvent {
+                subscriptions: guard
+                    .subscriptions
+                    .iter()
+                    .map(store::SubscriptionView::from)
+                    .collect(),
+                servers: guard.servers.iter().map(store::ServerView::from).collect(),
+                active_server_id: guard.active_server_id.clone(),
+            };
+            Some((sub_name, count, orphaned, payload))
+        };
+
+        if let Some((sub_name, count, orphaned, payload)) = applied {
+            if orphaned {
+                let _ = state.xray.stop(Some(app));
+            } else {
+                let st = state.xray.status();
+                system::tray::refresh_tray_status(
+                    app,
+                    st.connected,
+                    st.server_name.as_deref(),
+                    st.degraded,
+                );
+            }
+            state.xray.push_log(
+                Some(app),
+                "INFO",
+                format!("Подписка «{sub_name}» обновлена по расписанию ({count} серверов)."),
+            );
+            let _ = app.emit("subscriptions-updated", payload);
+        }
+    }
+
+    // Weekly automatic geo-database refresh (if enabled and not recently failed).
+    let geo_due = {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backoff_active = last_geo_failed.is_some_and(|t| {
+            t.elapsed() < std::time::Duration::from_secs(GEO_AUTO_UPDATE_RETRY_BACKOFF_SECS)
+        });
+        if backoff_active {
+            None
+        } else {
+            let last_updated = routing::geo_last_updated_at(state.store.data_dir()).unwrap_or(0);
+            if now.saturating_sub(last_updated) < GEO_AUTO_UPDATE_INTERVAL_SECS {
+                None
+            } else {
+                let connected = state.xray.status().connected;
+                state.settings.lock().ok().and_then(|g| {
+                    if !g.prefs.auto_update_geo {
+                        return None;
+                    }
+                    let socks = connected.then(|| g.prefs.local_socks5_proxy_url());
+                    Some((g.prefs.geo_source.clone(), socks))
+                })
+            }
+        }
+    };
+
+    if let Some((geo_source, socks_proxy)) = geo_due {
+        match routing::update_geo_databases(
+            &state.geo_index,
+            state.store.data_dir(),
+            &geo_source,
+            socks_proxy.as_deref(),
+        ) {
+            Ok(idx) => {
+                *last_geo_failed = None;
+                state.xray.push_log(
+                    Some(app),
+                    "INFO",
+                    format!(
+                        "Geo-базы автоматически обновлены ({geo_source}): geosite={}, geoip={}.",
+                        idx.geosite.len(),
+                        idx.geoip.len()
+                    ),
+                );
+            }
+            Err(err) => {
+                *last_geo_failed = Some(std::time::Instant::now());
+                state.xray.push_log(
+                    Some(app),
+                    "WARN",
+                    format!("Не удалось автоматически обновить geo-базы ({geo_source}): {err}"),
+                );
+            }
+        }
+    }
 }

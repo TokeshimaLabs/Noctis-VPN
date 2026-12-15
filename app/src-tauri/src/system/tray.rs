@@ -1,17 +1,30 @@
 use std::sync::Arc;
 use tauri::{
     image::Image,
-    menu::{MenuBuilder, MenuItemBuilder},
+    menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager,
 };
 
-use crate::AppState;
+use crate::{
+    store::{ServerView, SubscriptionView},
+    AppState,
+};
 
 const TRAY_ID: &str = "noctis-tray";
 const MENU_SHOW: &str = "show";
 const MENU_TOGGLE: &str = "toggle";
 const MENU_QUIT: &str = "quit";
+const MENU_SRV_PREFIX: &str = "srv:";
+const MAX_TRAY_SERVERS: usize = 15;
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TraySyncPayload {
+    subscriptions: Vec<SubscriptionView>,
+    servers: Vec<ServerView>,
+    active_server_id: Option<String>,
+}
 
 /// Reads `SystemUsesLightTheme` from Windows registry so the tray icon contrast always matches
 /// the Windows taskbar (independent of the app's own window theme).
@@ -35,11 +48,14 @@ pub fn system_taskbar_uses_light_theme() -> bool {
     }
 }
 
-/// Renders one of the 4 simplified 32×32 RGBA tray icons (crisp at 16×16 DPI scaling):
-/// simplified Noctis crescent arc + center crystal diamond:
+/// Renders the simplified 32×32 RGBA tray icon (crisp at 16×16 DPI scaling):
 /// - `light_taskbar` selects dark (`#0B0D10`) vs light (`#F7F9FA`) crescent stroke;
-/// - `connected` selects bright turquoise (`#00DFC8` / `#008F80`) vs muted slate diamond.
-pub fn render_tray_icon_rgba(light_taskbar: bool, connected: bool) -> (Vec<u8>, u32, u32) {
+/// - `connected` + `degraded` selects turquoise (connected), amber (degraded), or muted slate (idle).
+pub fn render_tray_icon_rgba_state(
+    light_taskbar: bool,
+    connected: bool,
+    degraded: bool,
+) -> (Vec<u8>, u32, u32) {
     const SIZE: u32 = 32;
     let mut buf = vec![0u8; (SIZE * SIZE * 4) as usize];
 
@@ -48,14 +64,14 @@ pub fn render_tray_icon_rgba(light_taskbar: bool, connected: bool) -> (Vec<u8>, 
     } else {
         [0xF7, 0xF9, 0xFA]
     };
-    let diamond_rgb: [u8; 3] = match (connected, light_taskbar) {
-        (true, false) => [0x00, 0xDF, 0xC8],
-        (true, true) => [0x00, 0x8F, 0x80],
-        (false, false) => [0x6E, 0x78, 0x85],
-        (false, true) => [0x7A, 0x85, 0x94],
+    let diamond_rgb: [u8; 3] = match (connected, degraded, light_taskbar) {
+        (true, true, _) => [0xFB, 0xBF, 0x24],
+        (true, false, false) => [0x00, 0xDF, 0xC8],
+        (true, false, true) => [0x00, 0x8F, 0x80],
+        (false, _, false) => [0x6E, 0x78, 0x85],
+        (false, _, true) => [0x7A, 0x85, 0x94],
     };
 
-    // 4x4 supersampling for clean anti-aliased edges when Windows downscales to 16x16 / 20x20 / 24x24.
     for py in 0..SIZE {
         for px in 0..SIZE {
             let mut cres_hits = 0u32;
@@ -65,14 +81,12 @@ pub fn render_tray_icon_rgba(light_taskbar: bool, connected: bool) -> (Vec<u8>, 
                     let x = px as f32 + (sx as f32 + 0.5) * 0.25;
                     let y = py as f32 + (sy as f32 + 0.5) * 0.25;
 
-                    // Center crystal diamond at (17.5, 16.0), Manhattan radius 4.8
                     let md = (x - 17.5).abs() * 1.15 + (y - 16.0).abs() * 0.92;
                     if md <= 4.7 {
                         diam_hits += 1;
                         continue;
                     }
 
-                    // Bold simplified crescent: outer circle (15.5, 16.0, r=13.2) minus inner cutout (20.2, 14.8, r=10.6)
                     let d_outer = ((x - 15.5).powi(2) + (y - 16.0).powi(2)).sqrt();
                     let d_inner = ((x - 20.2).powi(2) + (y - 14.8).powi(2)).sqrt();
                     if d_outer <= 13.2 && d_inner >= 10.4 {
@@ -101,6 +115,57 @@ pub fn render_tray_icon_rgba(light_taskbar: bool, connected: bool) -> (Vec<u8>, 
     (buf, SIZE, SIZE)
 }
 
+pub fn render_tray_icon_rgba(light_taskbar: bool, connected: bool) -> (Vec<u8>, u32, u32) {
+    render_tray_icon_rgba_state(light_taskbar, connected, false)
+}
+
+type TrayServerEntry = (String, String, Option<i32>);
+
+fn collect_tray_servers(app: &AppHandle) -> (Option<String>, Vec<TrayServerEntry>) {
+    let state = app.state::<AppState>();
+    let Ok(guard) = state.settings.lock() else {
+        return (None, Vec::new());
+    };
+    let active_id = guard.active_server_id.clone();
+    let active_sub = active_id.as_deref().and_then(|aid| {
+        guard
+            .servers
+            .iter()
+            .find(|s| s.id == aid)
+            .and_then(|s| s.subscription_id.clone())
+    });
+    let mut items: Vec<TrayServerEntry> = guard
+        .servers
+        .iter()
+        .filter(|s| s.subscription_id == active_sub)
+        .map(|s| (s.id.clone(), s.name.clone(), s.ping_ms))
+        .collect();
+    if items.is_empty() {
+        items = guard
+            .servers
+            .iter()
+            .map(|s| (s.id.clone(), s.name.clone(), s.ping_ms))
+            .collect();
+    }
+    // Put lowest measured ping first, then untested, then timed-out servers.
+    items.sort_by_key(|(_, _, ping)| match ping {
+        Some(ms) if *ms > 0 => (0u8, *ms),
+        None => (1u8, i32::MAX),
+        Some(_) => (2u8, i32::MAX),
+    });
+    // Ensure the active server always stays visible in the top MAX_TRAY_SERVERS entries.
+    if let Some(ref aid) = active_id {
+        if let Some(pos) = items.iter().position(|(id, _, _)| id == aid) {
+            if pos >= MAX_TRAY_SERVERS {
+                let active_entry = items.remove(pos);
+                items.insert(0, active_entry);
+            }
+        }
+    }
+    items.truncate(MAX_TRAY_SERVERS);
+    (active_id, items)
+}
+
 fn build_tray_menu(
     app: &AppHandle,
     connected: bool,
@@ -113,6 +178,32 @@ fn build_tray_menu(
     };
     let toggle = MenuItemBuilder::with_id(MENU_TOGGLE, toggle_label).build(app)?;
     let quit = MenuItemBuilder::with_id(MENU_QUIT, "Выход").build(app)?;
+
+    let (active_id, servers) = collect_tray_servers(app);
+    if !servers.is_empty() {
+        let mut sub_builder = SubmenuBuilder::new(app, "Серверы");
+        for (id, name, ping) in servers {
+            let prefix = if active_id.as_deref() == Some(id.as_str()) {
+                "✓ "
+            } else {
+                ""
+            };
+            let suffix = match ping {
+                Some(ms) if ms > 0 => format!(" ({ms} ms)"),
+                Some(_) => " (таймаут)".to_string(),
+                None => String::new(),
+            };
+            let label = format!("{prefix}{name}{suffix}");
+            let item =
+                MenuItemBuilder::with_id(format!("{MENU_SRV_PREFIX}{id}"), label).build(app)?;
+            sub_builder = sub_builder.item(&item);
+        }
+        let servers_submenu = sub_builder.build()?;
+        return MenuBuilder::new(app)
+            .items(&[&show, &toggle, &servers_submenu, &quit])
+            .build();
+    }
+
     MenuBuilder::new(app)
         .items(&[&show, &toggle, &quit])
         .build()
@@ -120,7 +211,7 @@ fn build_tray_menu(
 
 pub fn init_tray(app: &AppHandle) -> Result<(), String> {
     let light = system_taskbar_uses_light_theme();
-    let (rgba, w, h) = render_tray_icon_rgba(light, false);
+    let (rgba, w, h) = render_tray_icon_rgba_state(light, false, false);
     let icon = Image::new_owned(rgba, w, h);
     let menu = build_tray_menu(app, false).map_err(|e| e.to_string())?;
 
@@ -139,17 +230,38 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                 show_main_window(tray.app_handle());
             }
         })
-        .on_menu_event(|app_handle, event| match event.id().as_ref() {
-            MENU_SHOW => show_main_window(app_handle),
-            MENU_TOGGLE => {
+        .on_menu_event(|app_handle, event| {
+            let id_str = event.id().as_ref();
+            if let Some(srv_id) = id_str.strip_prefix(MENU_SRV_PREFIX) {
+                let target_id = srv_id.to_string();
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     let state = handle.state::<AppState>();
-                    if state.xray.status().connected {
-                        let _ = state.xray.stop(Some(&handle));
-                    } else {
-                        let result = crate::commands::connect_blocking(&handle, &state);
-                        if let Err(err) = result {
+                    let was_connected = state.xray.status().connected;
+                    let synced = {
+                        let Ok(mut guard) = state.settings.lock() else {
+                            return;
+                        };
+                        if !guard.servers.iter().any(|s| s.id == target_id) {
+                            return;
+                        }
+                        guard.active_server_id = Some(target_id.clone());
+                        if !state.read_only {
+                            let _ = state.store.save(&guard);
+                        }
+                        TraySyncPayload {
+                            subscriptions: guard
+                                .subscriptions
+                                .iter()
+                                .map(SubscriptionView::from)
+                                .collect(),
+                            servers: guard.servers.iter().map(ServerView::from).collect(),
+                            active_server_id: guard.active_server_id.clone(),
+                        }
+                    };
+                    let _ = handle.emit("subscriptions-updated", synced);
+                    if was_connected {
+                        if let Err(err) = crate::commands::connect_blocking(&handle, &state) {
                             let _ = handle.emit(
                                 "connection-state",
                                 crate::xray::runner::ConnectionStatus {
@@ -159,19 +271,45 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                                 },
                             );
                         }
+                    } else {
+                        refresh_tray_status(&handle, false, None, false);
                     }
                 });
+                return;
             }
-            MENU_QUIT => {
-                let handle = app_handle.clone();
-                // Stop Xray / restore proxy / flush FakeIP DNS on a worker thread, then exit cleanly.
-                let xray = Arc::clone(&handle.state::<AppState>().xray);
-                std::thread::spawn(move || {
-                    let _ = xray.stop(None);
-                    handle.exit(0);
-                });
+            match id_str {
+                MENU_SHOW => show_main_window(app_handle),
+                MENU_TOGGLE => {
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let state = handle.state::<AppState>();
+                        if state.xray.status().connected {
+                            let _ = state.xray.stop(Some(&handle));
+                        } else {
+                            let result = crate::commands::connect_blocking(&handle, &state);
+                            if let Err(err) = result {
+                                let _ = handle.emit(
+                                    "connection-state",
+                                    crate::xray::runner::ConnectionStatus {
+                                        connected: false,
+                                        error: Some(err),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                    });
+                }
+                MENU_QUIT => {
+                    let handle = app_handle.clone();
+                    let xray = Arc::clone(&handle.state::<AppState>().xray);
+                    std::thread::spawn(move || {
+                        let _ = xray.stop(None);
+                        handle.exit(0);
+                    });
+                }
+                _ => {}
             }
-            _ => {}
         })
         .build(app)
         .map_err(|e| format!("Не удалось создать иконку в трее: {e}"))?;
@@ -179,22 +317,39 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub fn refresh_tray_status(app: &AppHandle, connected: bool, server_name: Option<&str>) {
-    let Some(tray) = app.tray_by_id(TRAY_ID) else {
-        return;
-    };
-    let light = system_taskbar_uses_light_theme();
-    let (rgba, w, h) = render_tray_icon_rgba(light, connected);
-    let _ = tray.set_icon(Some(Image::new_owned(rgba, w, h)));
-    let tooltip = match (connected, server_name) {
-        (true, Some(name)) if !name.is_empty() => format!("Noctis — Подключено ({name})"),
-        (true, _) => "Noctis — Подключено".to_string(),
-        (false, _) => "Noctis — Отключено".to_string(),
-    };
-    let _ = tray.set_tooltip(Some(&tooltip));
-    if let Ok(menu) = build_tray_menu(app, connected) {
-        let _ = tray.set_menu(Some(menu));
-    }
+pub fn refresh_tray_status(
+    app: &AppHandle,
+    connected: bool,
+    server_name: Option<&str>,
+    degraded: bool,
+) {
+    // Dispatch asynchronously to the main UI thread so calling `refresh_tray_status` from
+    // worker threads holding `XrayManager::lifecycle` can never deadlock with `RunEvent::Exit`.
+    let app_handle = app.clone();
+    let srv_owned = server_name.map(str::to_string);
+    let _ = app.run_on_main_thread(move || {
+        let Some(tray) = app_handle.tray_by_id(TRAY_ID) else {
+            return;
+        };
+        let light = system_taskbar_uses_light_theme();
+        let (rgba, w, h) = render_tray_icon_rgba_state(light, connected, degraded);
+        let _ = tray.set_icon(Some(Image::new_owned(rgba, w, h)));
+        let tooltip = match (connected, degraded, srv_owned.as_deref()) {
+            (true, true, Some(name)) if !name.is_empty() => {
+                format!("Noctis — Нет ответа ({name})")
+            }
+            (true, true, _) => "Noctis — Сервер не отвечает".to_string(),
+            (true, false, Some(name)) if !name.is_empty() => {
+                format!("Noctis — Подключено ({name})")
+            }
+            (true, false, _) => "Noctis — Подключено".to_string(),
+            (false, _, _) => "Noctis — Отключено".to_string(),
+        };
+        let _ = tray.set_tooltip(Some(&tooltip));
+        if let Ok(menu) = build_tray_menu(&app_handle, connected) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    });
 }
 
 pub fn show_main_window(app: &AppHandle) {
@@ -215,6 +370,7 @@ mod tests {
         let (dark_on, _, _) = render_tray_icon_rgba(false, true);
         let (light_off, _, _) = render_tray_icon_rgba(true, false);
         let (light_on, _, _) = render_tray_icon_rgba(true, true);
+        let (degraded, _, _) = render_tray_icon_rgba_state(false, true, true);
 
         assert_eq!((w, h), (32, 32));
         assert_eq!(dark_off.len(), 32 * 32 * 4);
@@ -222,5 +378,6 @@ mod tests {
         assert_ne!(light_off, light_on);
         assert_ne!(dark_on, light_on);
         assert_ne!(dark_off, light_off);
+        assert_ne!(dark_on, degraded);
     }
 }

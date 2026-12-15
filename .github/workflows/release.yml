@@ -67,6 +67,7 @@ jobs:
         working-directory: app
         run: |
           npm run lint
+          npm test
           npm run build
 
       - name: Run Rust format, clippy, and tests (including xray -test)

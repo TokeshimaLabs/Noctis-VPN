@@ -1,14 +1,19 @@
+import { useRef } from 'react'
 import {
   AlertTriangle,
   Archive,
   Check,
+  Copy,
   Download,
   ExternalLink,
   Folder,
   FolderOpen,
+  KeyRound,
   Loader2,
   Plus,
+  QrCode,
   RefreshCw,
+  Upload,
 } from 'lucide-react'
 import { ProcessChipList } from '@/components/ProcessChipList'
 import { SettingRow } from '@/components/SettingRow'
@@ -32,16 +37,20 @@ import {
 import { formatBytes } from '@/lib/format'
 import type {
   AppInfo,
+  BackupExportResult,
   DiagnosticsExportResult,
   DiagnosticsPreview,
   ProcessCandidate,
   ProxyMode,
   RuleAction,
   UpdateCheckResult,
+  UpdateProgress,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 export type ProcKindFilter = 'all' | 'app' | 'service'
+export type SubUaPreset = 'default' | 'compat' | 'custom'
+export type BackupTab = 'export' | 'import'
 
 export interface AppDialogsProps {
   appInfo: AppInfo
@@ -70,6 +79,7 @@ export interface AppDialogsProps {
 
   updateOpen: boolean
   updateResult: UpdateCheckResult | null
+  updateProgress: UpdateProgress | null
   installingUpdate: boolean
   onUpdateOpenChange: (open: boolean) => void
   onOpenReleasePage: (url: string) => void
@@ -81,21 +91,53 @@ export interface AppDialogsProps {
   importing: boolean
   onImportOpenChange: (open: boolean) => void
   onImportTextChange: (v: string) => void
+  onImportQrFile: (blob: Blob) => void
   onImportSubmit: () => void
+
+  qrModalOpen: boolean
+  qrServerName: string
+  qrUri: string
+  qrDataUrl: string | null
+  qrWarning: string | null
+  onQrModalOpenChange: (open: boolean) => void
+  onCopyQrUri: () => void
 
   subOpen: boolean
   subName: string
   subUrl: string
   subViaTunnel: boolean
+  subUaPreset: SubUaPreset
+  subCustomUa: string
   subSubmitting: boolean
   subFeedback: string | null
   onSubOpenChange: (open: boolean) => void
   onSubNameChange: (v: string) => void
   onSubUrlChange: (v: string) => void
   onSubViaTunnelChange: (v: boolean) => void
+  onSubUaPresetChange: (v: SubUaPreset) => void
+  onSubCustomUaChange: (v: string) => void
   onAddSubscription: () => void
 
+  backupOpen: boolean
+  backupTab: BackupTab
+  backupPassword: string
+  backupPasswordConfirm: string
+  backupImportFileName: string | null
+  backupImportRaw: string
+  backupBusy: boolean
+  backupExportResult: BackupExportResult | null
+  backupFeedback: string | null
+  onBackupOpenChange: (open: boolean) => void
+  onBackupTabChange: (tab: BackupTab) => void
+  onBackupPasswordChange: (v: string) => void
+  onBackupPasswordConfirmChange: (v: string) => void
+  onBackupSelectFile: (name: string, content: string) => void
+  onBackupExport: () => void
+  onBackupImport: () => void
+  onRevealBackup: (path: string) => void
+
   ruleModalOpen: boolean
+  editingRuleId: string | null
   draftRuleName: string
   draftRuleAction: RuleAction
   draftDomains: string
@@ -123,6 +165,16 @@ export interface AppDialogsProps {
 
 export function AppDialogs(props: AppDialogsProps) {
   const { appInfo, proxyMode, formatVer } = props
+  const qrFileInputRef = useRef<HTMLInputElement | null>(null)
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null)
+
+  const updatePct =
+    props.updateProgress?.total && props.updateProgress.total > 0
+      ? Math.min(
+          100,
+          Math.round((props.updateProgress.downloaded / props.updateProgress.total) * 100),
+        )
+      : null
 
   return (
     <>
@@ -314,6 +366,29 @@ export function AppDialogs(props: AppDialogsProps) {
             </p>
           )}
 
+          {props.installingUpdate ? (
+            <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-elevated p-3">
+              <div className="flex items-center justify-between font-mono-num text-xs">
+                <span className="text-muted-foreground">
+                  {props.updateProgress
+                    ? `Загрузка обновления: ${formatBytes(props.updateProgress.downloaded)}${
+                        props.updateProgress.total
+                          ? ` / ${formatBytes(props.updateProgress.total)}`
+                          : ''
+                      }`
+                    : 'Подготовка и проверка подписи Ed25519…'}
+                </span>
+                {updatePct !== null ? <span className="text-turq-text">{updatePct}%</span> : null}
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-background">
+                <div
+                  className="h-full rounded-full bg-primary transition-all duration-150"
+                  style={{ width: `${updatePct ?? 15}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
+
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => props.onUpdateOpenChange(false)}>
               Закрыть
@@ -352,9 +427,9 @@ export function AppDialogs(props: AppDialogsProps) {
             <DialogTitle>Вставить конфиг или подписку</DialogTitle>
             <DialogDescription>
               Поддерживаются ссылки vless://, vmess://, trojan://, ss://, URL подписок
-              (https://...), base64 и сырой Xray JSON — можно по одной ссылке на строку.
+              (https://...), base64, сырой Xray JSON и QR-коды (файл или скриншот через Ctrl+V).
               {appInfo.isElevated
-                ? ' При запуске от администратора перетаскивание файлов из Проводника блокируется Windows (UIPI) — используйте Ctrl+V.'
+                ? ' При запуске от администратора перетаскивание файлов из Проводника блокируется Windows (UIPI) — используйте Ctrl+V или кнопку QR.'
                 : ''}
             </DialogDescription>
           </DialogHeader>
@@ -366,6 +441,31 @@ export function AppDialogs(props: AppDialogsProps) {
             }
             value={props.importText}
             onChange={(e) => props.onImportTextChange(e.target.value)}
+            onPaste={(e) => {
+              const items = e.clipboardData?.items
+              if (!items) return
+              for (const item of items) {
+                if (item.type.startsWith('image/')) {
+                  const file = item.getAsFile()
+                  if (file) {
+                    e.preventDefault()
+                    props.onImportQrFile(file)
+                    return
+                  }
+                }
+              }
+            }}
+          />
+          <input
+            ref={qrFileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              if (file) props.onImportQrFile(file)
+              e.target.value = ''
+            }}
           />
           {props.importFeedback ? (
             <div
@@ -375,15 +475,75 @@ export function AppDialogs(props: AppDialogsProps) {
               {props.importFeedback}
             </div>
           ) : null}
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => props.onImportOpenChange(false)}>
-              Отмена
-            </Button>
+          <div className="flex items-center justify-between gap-2">
             <Button
-              disabled={props.importing || !props.importText.trim()}
-              onClick={props.onImportSubmit}
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={props.importing}
+              onClick={() => qrFileInputRef.current?.click()}
             >
-              {props.importing ? 'Импорт...' : 'Импортировать'}
+              <QrCode />
+              Из QR-картинки
+            </Button>
+            <div className="flex items-center gap-2">
+              <Button variant="outline" onClick={() => props.onImportOpenChange(false)}>
+                Отмена
+              </Button>
+              <Button
+                disabled={props.importing || !props.importText.trim()}
+                onClick={props.onImportSubmit}
+              >
+                {props.importing ? 'Импорт...' : 'Импортировать'}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Server Share / QR Code Dialog */}
+      <Dialog open={props.qrModalOpen} onOpenChange={props.onQrModalOpenChange}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="truncate">{props.qrServerName || 'QR-код профиля'}</DialogTitle>
+            <DialogDescription>
+              Отсканируйте QR-код на телефоне или скопируйте ссылку профиля.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col items-center gap-3">
+            {props.qrDataUrl ? (
+              <div className="rounded-xl border border-border bg-white p-3">
+                <img
+                  src={props.qrDataUrl}
+                  alt={`QR-код ${props.qrServerName}`}
+                  className="size-56"
+                />
+              </div>
+            ) : (
+              <div className="flex size-56 items-center justify-center rounded-xl border border-border bg-elevated text-xs text-muted-foreground">
+                Генерация QR…
+              </div>
+            )}
+            <div className="w-full truncate rounded-lg border border-border bg-elevated px-2.5 py-2 font-mono-num text-[11px] text-muted-foreground">
+              {props.qrUri}
+            </div>
+            {props.qrWarning ? (
+              <div
+                role="alert"
+                className="flex w-full items-start gap-2 rounded-lg border border-[rgba(251,191,36,0.38)] bg-elevated p-2.5 text-xs text-warn"
+              >
+                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                <span>{props.qrWarning}</span>
+              </div>
+            ) : null}
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => props.onQrModalOpenChange(false)}>
+              Закрыть
+            </Button>
+            <Button onClick={props.onCopyQrUri}>
+              <Copy />
+              Скопировать ссылку
             </Button>
           </div>
         </DialogContent>
@@ -422,6 +582,32 @@ export function AppDialogs(props: AppDialogsProps) {
                 onChange={(e) => props.onSubUrlChange(e.target.value)}
               />
             </div>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-xs text-muted-foreground">User-Agent запроса</span>
+              <Select
+                value={props.subUaPreset}
+                onValueChange={(v) => props.onSubUaPresetChange(v as SubUaPreset)}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    <SelectItem value="default">Noctis (по умолчанию)</SelectItem>
+                    <SelectItem value="compat">Совместимый (URI / base64)</SelectItem>
+                    <SelectItem value="custom">Свой…</SelectItem>
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+              {props.subUaPreset === 'custom' ? (
+                <Input
+                  className="font-mono-num"
+                  placeholder="Например: MyClient/1.0"
+                  value={props.subCustomUa}
+                  onChange={(e) => props.onSubCustomUaChange(e.target.value)}
+                />
+              ) : null}
+            </div>
             <SettingRow
               title="Обновлять через туннель"
               desc="Использовать активный SOCKS5 прокси Noctis при загрузке"
@@ -455,7 +641,11 @@ export function AppDialogs(props: AppDialogsProps) {
       <Dialog open={props.ruleModalOpen} onOpenChange={props.onRuleModalOpenChange}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Новое правило маршрутизации</DialogTitle>
+            <DialogTitle>
+              {props.editingRuleId
+                ? 'Редактировать правило маршрутизации'
+                : 'Новое правило маршрутизации'}
+            </DialogTitle>
             <DialogDescription>
               Комбинируйте домены, IP/CIDR и процессы ПК (по имени без .exe или по папке с / на
               конце для автообновляемых приложений).
@@ -693,6 +883,184 @@ export function AppDialogs(props: AppDialogsProps) {
               Отмена
             </Button>
             <Button onClick={props.onSaveDraftRule}>Сохранить правило</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Encrypted Backup Export / Import Dialog */}
+      <Dialog open={props.backupOpen} onOpenChange={props.onBackupOpenChange}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <KeyRound className="size-4 text-turq-text" />
+              Зашифрованная резервная копия
+            </DialogTitle>
+            <DialogDescription>
+              Сохраняет серверы, подписки, DNS и маршруты в файл .noctis с шифрованием Argon2id +
+              ChaCha20-Poly1305.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div
+            className="grid grid-cols-2 rounded-lg border border-border bg-elevated p-0.5 text-xs"
+            role="tablist"
+          >
+            {(
+              [
+                ['export', 'Экспорт'],
+                ['import', 'Импорт'],
+              ] as const
+            ).map(([t, label]) => (
+              <button
+                key={t}
+                type="button"
+                role="tab"
+                aria-selected={props.backupTab === t}
+                onClick={() => props.onBackupTabChange(t)}
+                className={cn(
+                  'h-7 rounded-md font-medium transition-colors cursor-pointer',
+                  props.backupTab === t
+                    ? 'bg-primary text-primary-foreground'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {props.backupTab === 'export' ? (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="backup-pass-exp" className="text-xs text-muted-foreground">
+                  Пароль шифрования (минимум 8 символов)
+                </label>
+                <Input
+                  id="backup-pass-exp"
+                  type="password"
+                  value={props.backupPassword}
+                  onChange={(e) => props.onBackupPasswordChange(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="backup-pass-confirm" className="text-xs text-muted-foreground">
+                  Повторите пароль
+                </label>
+                <Input
+                  id="backup-pass-confirm"
+                  type="password"
+                  value={props.backupPasswordConfirm}
+                  onChange={(e) => props.onBackupPasswordConfirmChange(e.target.value)}
+                />
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Файл сохраняется на Рабочий стол (или в папку данных Noctis). Пароль нигде не
+                сохраняется — без него копию невозможно расшифровать.
+              </p>
+              {props.backupExportResult ? (
+                <div className="flex flex-col gap-2 rounded-lg border border-turq-border bg-turq-soft px-3 py-2 text-xs text-turq-text">
+                  <div className="flex items-center justify-between gap-2">
+                    <span>Сохранено ({formatBytes(props.backupExportResult.sizeBytes)})</span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => props.onRevealBackup(props.backupExportResult!.path)}
+                    >
+                      <FolderOpen />
+                      Показать в Проводнике
+                    </Button>
+                  </div>
+                  <span className="truncate font-mono-num text-[11px] opacity-85">
+                    {props.backupExportResult.path}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3">
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept=".noctis,.json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0]
+                  if (file) {
+                    void file.text().then((txt) => props.onBackupSelectFile(file.name, txt))
+                  }
+                  e.target.value = ''
+                }}
+              />
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-elevated px-3 py-2 text-xs">
+                <span className="truncate font-mono-num text-muted-foreground">
+                  {props.backupImportFileName ?? 'Файл .noctis не выбран'}
+                </span>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => backupFileInputRef.current?.click()}
+                >
+                  <Upload />
+                  Выбрать файл
+                </Button>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="backup-pass-imp" className="text-xs text-muted-foreground">
+                  Пароль от резервной копии
+                </label>
+                <Input
+                  id="backup-pass-imp"
+                  type="password"
+                  value={props.backupPassword}
+                  onChange={(e) => props.onBackupPasswordChange(e.target.value)}
+                />
+              </div>
+              <div className="flex items-start gap-2 rounded-lg border border-[rgba(251,191,36,0.3)] bg-elevated p-2.5 text-xs text-muted-foreground">
+                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+                <span>
+                  Импорт остановит активное подключение и заменит серверы, подписки, DNS и маршруты.
+                  Настройки конкретного ПК (автозапуск, автоповышение TUN и доступ из LAN) останутся
+                  текущими.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {props.backupFeedback ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+            >
+              {props.backupFeedback}
+            </div>
+          ) : null}
+
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => props.onBackupOpenChange(false)}>
+              Закрыть
+            </Button>
+            {props.backupTab === 'export' ? (
+              <Button
+                disabled={
+                  props.backupBusy ||
+                  props.backupPassword.length < 8 ||
+                  props.backupPassword !== props.backupPasswordConfirm
+                }
+                onClick={props.onBackupExport}
+              >
+                <Download />
+                {props.backupBusy ? 'Шифрование…' : 'Сохранить .noctis'}
+              </Button>
+            ) : (
+              <Button
+                disabled={props.backupBusy || !props.backupImportRaw || !props.backupPassword}
+                onClick={props.onBackupImport}
+              >
+                <Upload />
+                {props.backupBusy ? 'Расшифровка…' : 'Восстановить'}
+              </Button>
+            )}
           </div>
         </DialogContent>
       </Dialog>

@@ -8,8 +8,9 @@ use std::{
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
-/// Stored server. `outbound` holds the ready Xray outbound JSON (with secrets) and never
-/// leaves the Rust side; the WebView only receives [`ServerView`].
+/// Stored server. `outbound` and `raw_uri` hold credentials and stay on the Rust side during
+/// normal UI rendering (the WebView receives [`ServerView`]); `raw_uri` / reconstructed URI is
+/// returned to the WebView only on explicit user action (Copy link / QR-code export).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ServerProfile {
@@ -20,10 +21,15 @@ pub struct ServerProfile {
     pub transport: String,
     pub address: String,
     pub port: u16,
-    /// Last Real Delay in ms; -1 = probe failed, None = not tested.
+    /// Last Real Delay in ms (session-only, never persisted to avoid DPAPI re-encryption on ping).
+    #[serde(default, skip_serializing)]
     pub ping_ms: Option<i32>,
     pub subscription_id: Option<String>,
     pub allow_insecure: bool,
+    /// Original imported URI (`vless://`, `vmess://`, `trojan://`, `ss://`) for lossless export;
+    /// encrypted with DPAPI in Installer mode alongside `outbound`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_uri: Option<String>,
     pub outbound: serde_json::Value,
 }
 
@@ -72,6 +78,9 @@ pub struct Subscription {
     /// Contains the access token, so it stays on the Rust side (see [`SubscriptionView`]).
     pub url: String,
     pub via_tunnel: bool,
+    /// Optional custom HTTP User-Agent for fetching this subscription (empty = default `Noctis/<version>`).
+    #[serde(default)]
+    pub user_agent: String,
     pub upload: Option<u64>,
     pub download: Option<u64>,
     pub total: Option<u64>,
@@ -87,6 +96,7 @@ pub struct SubscriptionView {
     pub name: String,
     pub host: String,
     pub via_tunnel: bool,
+    pub user_agent: String,
     pub upload: Option<u64>,
     pub download: Option<u64>,
     pub total: Option<u64>,
@@ -106,6 +116,7 @@ impl From<&Subscription> for SubscriptionView {
             name: s.name.clone(),
             host,
             via_tunnel: s.via_tunnel,
+            user_agent: s.user_agent.clone(),
             upload: s.upload,
             download: s.download,
             total: s.total,
@@ -178,6 +189,11 @@ pub struct Preferences {
     pub tun_auto_elevate: bool,
     pub kill_switch: bool,
     pub autostart: bool,
+    pub auto_connect_on_start: bool,
+    pub auto_reconnect_network: bool,
+    pub auto_failover: bool,
+    pub auto_update_subscriptions: bool,
+    pub auto_update_geo: bool,
     pub minimize_to_tray: bool,
     pub auto_check_updates: bool,
     pub debug_mode: bool,
@@ -228,6 +244,11 @@ impl Default for Preferences {
             tun_auto_elevate: false,
             kill_switch: false,
             autostart: false,
+            auto_connect_on_start: false,
+            auto_reconnect_network: true,
+            auto_failover: false,
+            auto_update_subscriptions: true,
+            auto_update_geo: true,
             minimize_to_tray: true,
             auto_check_updates: true,
             debug_mode: false,
@@ -615,10 +636,13 @@ fn has_unencrypted_secrets(settings: &NoctisSettings) -> bool {
     {
         return true;
     }
-    settings
-        .servers
-        .iter()
-        .any(|srv| !srv.outbound.is_null() && !srv.outbound.as_str().is_some_and(is_encrypted))
+    settings.servers.iter().any(|srv| {
+        (!srv.outbound.is_null() && !srv.outbound.as_str().is_some_and(is_encrypted))
+            || srv
+                .raw_uri
+                .as_deref()
+                .is_some_and(|u| !u.is_empty() && !is_encrypted(u))
+    })
 }
 
 fn encrypt_settings_secrets(settings: &mut NoctisSettings) -> Result<(), String> {
@@ -633,6 +657,11 @@ fn encrypt_settings_secrets(settings: &mut NoctisSettings) -> Result<(), String>
         }
     }
     for srv in &mut settings.servers {
+        if let Some(ref mut uri) = srv.raw_uri {
+            if !uri.is_empty() && !is_encrypted(uri) {
+                *uri = encrypt_string(uri)?;
+            }
+        }
         if srv.outbound.is_null() {
             continue;
         }
@@ -657,6 +686,11 @@ fn decrypt_settings_secrets(settings: &mut NoctisSettings) -> Result<(), String>
         }
     }
     for srv in &mut settings.servers {
+        if let Some(ref mut uri) = srv.raw_uri {
+            if is_encrypted(uri) {
+                *uri = decrypt_string(uri)?;
+            }
+        }
         if let Some(enc) = srv.outbound.as_str().filter(|s| is_encrypted(s)) {
             let plain = decrypt_string(enc)?;
             srv.outbound = serde_json::from_str(&plain)
@@ -734,12 +768,7 @@ fn sanitize_legacy_prefs(prefs: &mut Preferences) {
     }
 }
 
-fn migrate(mut settings: NoctisSettings) -> NoctisSettings {
-    // v1 servers were UI placeholders without an Xray outbound, so they cannot connect.
-    if settings.schema_version < 2 {
-        settings.servers.retain(|s| !s.outbound.is_null());
-    }
-    settings.schema_version = CURRENT_SCHEMA_VERSION;
+pub(crate) fn sanitize_loaded_settings(settings: &mut NoctisSettings) {
     sanitize_legacy_prefs(&mut settings.prefs);
     if settings
         .active_server_id
@@ -748,6 +777,15 @@ fn migrate(mut settings: NoctisSettings) -> NoctisSettings {
     {
         settings.active_server_id = settings.servers.first().map(|s| s.id.clone());
     }
+}
+
+fn migrate(mut settings: NoctisSettings) -> NoctisSettings {
+    // v1 servers were UI placeholders without an Xray outbound, so they cannot connect.
+    if settings.schema_version < 2 {
+        settings.servers.retain(|s| !s.outbound.is_null());
+    }
+    settings.schema_version = CURRENT_SCHEMA_VERSION;
+    sanitize_loaded_settings(&mut settings);
     settings
 }
 

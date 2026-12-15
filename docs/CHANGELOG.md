@@ -2,6 +2,33 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.4.1] - 2026-12-16
+
+### Added
+- **Active server liveness monitor & optional auto-failover:** polls a dedicated authenticated loopback `health-in` SOCKS5 inbound routed unconditionally to `proxy` every 45 s; after 3 consecutive failures marks the connection as degraded in the UI header («Нет ответа») and tray icon (amber diamond), and — when «Автопереключение при отказе сервера» (off by default) is enabled and a physical upstream route exists — probes sibling servers in the same subscription and switches to the fastest reachable node.
+- **Persistent buffered disk log & panic recovery:** installs a global `std::panic::set_hook` and wraps background watchers/schedulers in `catch_unwind`; persists redacted non-`DEBUG` logs via a buffered writer to `<data_dir>/noctis.log` + `noctis.log.1` (2 × 1 MB, flushed on `WARN`/`ERROR`/`PANIC`, every 2 s, and on exit), included as `noctis-history.log` inside Diagnostics `.zip` archives.
+- **Per-subscription custom `User-Agent`:** defaults to `Noctis/<version>` with quick presets (`Noctis (по умолчанию)`, `Совместимый (URI / base64)`, `Свой…`) when adding a subscription and quick switching on existing subscription cards.
+- **Password-encrypted backup Export / Import (`.noctis`):** full settings, presets, servers, and subscriptions backup encrypted with `Argon2id` + `ChaCha20-Poly1305` (OS CSPRNG salt/nonce, `zeroize` key/plaintext wiping, atomic Rust-side file save with Reveal in Explorer, full outbound sanitization and preservation of machine-local autostart/LAN/auto-elevate settings on restore).
+- **Quick server switcher in system tray:** adds a «Серверы» submenu to the tray icon (up to 15 fastest-sorted nodes of the active group with checkmark and ping) for switching servers without opening the main window.
+- **One-click domain routing from Logs:** adds inline `+ Proxy` and `+ Direct` actions on log lines containing routable domains to append them straight into the active routing preset.
+- **Weekly automatic geo-database refresh:** optional background `autoUpdateGeo` toggle (enabled by default) keeping `geoip.dat`/`geosite.dat` fresh every 7 days with SHA-256 verification.
+- **Routing rule editing & custom preset renaming:** edit existing routing rules in-place (preserving order and tags) and rename custom presets directly in «Маршруты и DNS».
+- **Server search, latency sorting, and «Лучший» fastest-server picker:** filter servers by name/address/protocol, sort live nodes by lowest `Real Delay`, and pick the fastest available server in one click.
+- **QR-code import & lossless profile sharing:** decode QR codes from image files or pasted clipboard screenshots (`Ctrl+V`) inside «Вставить конфиг», plus one-click Copy URI and QR-code sharing modal preserving the original imported URI (encrypted via DPAPI in Installer mode) with an explicit warning when reconstructing URIs from raw Xray JSON profiles.
+- **Auto-reconnect on sleep & network change (TUN):** listens to Windows suspend/resume (`PowerRegisterSuspendResumeNotification`) and IP interface changes (`NotifyIpInterfaceChange`), excludes Noctis's own Wintun LUID and unrelated virtual NICs by tracking the physical default route (`GetIpForwardTable2`), and cleanly reconnects active TUN sessions without looping.
+- **Scheduled subscription auto-refresh & auto-connect on startup:** refreshes subscriptions automatically according to their `profile-update-interval` header (emitting live updates to the UI and logging warnings with 1 h backoff on failure), plus optional auto-connect on app launch.
+- **In-app «Сбросить сеть» & update download progress bar:** one-click network reset button in Settings (stops Xray, restores Windows System Proxy, flushes DNS cache) and live download progress bar (`update-progress` event) for signed Ed25519 in-app updates.
+- **End-to-end Xray VLESS test, Playwright UI checks, Xray release watcher & QA checklist:** added live local `xray.exe` VLESS client→server HTTP roundtrip test in `cargo test`, `vitest` frontend unit tests, Playwright `800×600` / `1040×680` layout & screenshot checks in CI, weekly `.github/workflows/check-xray-release.yml`, and manual Windows release checklist in `docs/TESTING.md`.
+
+### Performance & Fixed
+- **Faster connection startup (~500–600 ms saved):** delayed initial `/debug/vars` TCP probe in `XrayManager::start` by 350 ms so Windows loopback SYN retries never stall fast startups.
+- **Zero DPAPI rewrites on latency probe:** kept session `pingMs` in memory (`skip_serializing`) so `Real Delay` probing on large subscriptions never triggers hundreds of `CryptProtectData` disk rewrites.
+- **External `useSyncExternalStore` for live traffic & logs:** moved both `xray-traffic` (preserving speed graph across tab switches) and `xray-log` out of root `App` state so 1-second traffic ticks and Debug log bursts never re-render `App` or inactive tabs.
+- **Fixed `LogsView` sticky auto-scroll:** tracks last entry `id` instead of `logs.length` (fixing frozen scroll at 500 lines) and pauses auto-scroll while the user reads earlier entries.
+- **Allowed server switching in `read_only` mode:** `select_server` updates `active_server_id` in memory when `read_only` is active instead of failing.
+- **Hardened security, lifecycle & SSRF defenses:** stripped all non-ASCII keys in outbound JSON (blocking Go `encoding/json` Unicode case-folding bypasses like `maſterKeyLog` / `KeyFile`), moved `recover_dirty_proxy` and `tun_auto_elevate` into `.setup()` after `single-instance`, made tray refreshes async via `run_on_main_thread` (preventing `RunEvent::Exit` deadlock), preserved active Kill Switch when TUN restart fails, enforced connect-time SSRF IP checks (`SsrfSafeResolver` + `198.18.0.0/15`), validated `.noctis` backup protocols and `dpapi:` prefixes, and optimized `LogsView` with `React.memo`, shared `Intl.DateTimeFormat`, and `requestAnimationFrame` coalescing.
+- **Hardened live log redaction & updater handoff:** made `redact_log_line` case-insensitive with `token=`/`secret=`/`auth=`, flushed pending preferences before `installAppUpdate`, stopped Xray cleanly inside `before_install` prior to NSIS launch, deduplicated `apply_subscription_refresh`, and removed unused `@radix-ui/react-slot`.
+
 ## [0.3.4] - 2026-12-15
 
 ### Added

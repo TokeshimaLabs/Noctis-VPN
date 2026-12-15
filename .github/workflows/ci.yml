@@ -46,9 +46,30 @@ jobs:
         working-directory: app
         run: npm run lint
 
+      - name: Frontend unit tests
+        working-directory: app
+        run: npm test
+
       - name: Frontend typecheck and build
         working-directory: app
         run: npm run build
+
+      - name: Install Playwright Chromium
+        working-directory: app
+        run: npx playwright install chromium
+
+      - name: UI layout & screenshot tests
+        working-directory: app
+        run: npm run test:ui
+
+      - name: Upload UI screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-screenshots
+          path: app/test-results/screenshots
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Rust format check
         working-directory: app/src-tauri

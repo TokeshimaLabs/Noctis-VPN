@@ -1,4 +1,5 @@
-import { AlertTriangle, ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react'
+import { useState } from 'react'
+import { AlertTriangle, ArrowDown, ArrowUp, Check, Pencil, Plus, Trash2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -24,8 +25,10 @@ interface RoutingViewProps {
   fieldErrors: Record<string, string>
   onAddPreset: () => void
   onSelectPreset: (id: string) => void
+  onRenameActivePreset: (name: string) => void
   onDeleteActivePreset: () => void
   onOpenRuleModal: () => void
+  onEditRule: (ruleId: string) => void
   onChangeDomainStrategy: (val: DomainStrategy) => void
   onChangeDefaultOutbound: (val: 'proxy' | 'direct') => void
   onToggleRule: (ruleId: string, enabled: boolean) => void
@@ -48,8 +51,10 @@ export function RoutingView({
   fieldErrors,
   onAddPreset,
   onSelectPreset,
+  onRenameActivePreset,
   onDeleteActivePreset,
   onOpenRuleModal,
+  onEditRule,
   onChangeDomainStrategy,
   onChangeDefaultOutbound,
   onToggleRule,
@@ -61,6 +66,18 @@ export function RoutingView({
   onRevertDns,
   onToggleFakeIp,
 }: RoutingViewProps) {
+  const [renamingPresetId, setRenamingPresetId] = useState<string | null>(null)
+  const [presetNameDraft, setPresetNameDraft] = useState('')
+  const isRenamingPreset = renamingPresetId === activePreset.id && !activePreset.builtin
+
+  function commitPresetRename() {
+    const trimmed = presetNameDraft.trim()
+    if (trimmed && trimmed !== activePreset.name) {
+      onRenameActivePreset(trimmed)
+    }
+    setRenamingPresetId(null)
+  }
+
   return (
     <section className="flex flex-1 flex-col gap-5 overflow-y-auto p-6">
       <div className="flex items-center justify-between gap-3">
@@ -109,14 +126,57 @@ export function RoutingView({
 
         <div className="col-span-8 flex flex-col gap-4 rounded-xl border border-border bg-card p-4">
           <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
-            <div className="flex min-w-0 flex-col gap-0.5">
+            <div className="flex min-w-0 flex-1 flex-col gap-0.5">
               <div className="flex items-center gap-2">
-                <h3 className="truncate text-sm font-semibold">{activePreset.name}</h3>
-                <Badge variant="default">Активен</Badge>
+                {isRenamingPreset ? (
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <Input
+                      autoFocus
+                      className="h-7 text-sm font-semibold"
+                      value={presetNameDraft}
+                      onChange={(e) => setPresetNameDraft(e.target.value)}
+                      onBlur={commitPresetRename}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') commitPresetRename()
+                        if (e.key === 'Escape') {
+                          setRenamingPresetId(null)
+                        }
+                      }}
+                    />
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      aria-label="Сохранить имя пресета"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={commitPresetRename}
+                    >
+                      <Check />
+                    </Button>
+                  </div>
+                ) : (
+                  <>
+                    <h3 className="truncate text-sm font-semibold">{activePreset.name}</h3>
+                    {!activePreset.builtin ? (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="size-6 shrink-0"
+                        aria-label="Переименовать пресет"
+                        onClick={() => {
+                          setPresetNameDraft(activePreset.name)
+                          setRenamingPresetId(activePreset.id)
+                        }}
+                      >
+                        <Pencil className="size-3.5" />
+                      </Button>
+                    ) : null}
+                    <Badge variant="default">Активен</Badge>
+                  </>
+                )}
               </div>
               <p className="text-xs text-muted-foreground">{activePreset.description}</p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex shrink-0 items-center gap-2">
               {!activePreset.builtin ? (
                 <Button variant="destructive" size="sm" onClick={onDeleteActivePreset}>
                   Удалить
@@ -220,6 +280,14 @@ export function RoutingView({
                       </Badge>
                     </div>
                     <div className="flex items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        onClick={() => onEditRule(rule.id)}
+                        aria-label="Редактировать правило"
+                      >
+                        <Pencil />
+                      </Button>
                       <Button
                         variant="ghost"
                         size="icon"

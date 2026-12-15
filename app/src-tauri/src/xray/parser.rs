@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose, Engine as _};
-use percent_encoding::percent_decode_str;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
@@ -210,7 +210,7 @@ pub fn parse_single_uri(uri: &str) -> Result<ServerProfile, String> {
         );
     };
     let scheme = scheme_raw.to_ascii_lowercase();
-    match scheme.as_str() {
+    let mut profile = match scheme.as_str() {
         "vless" => parse_vless(uri),
         "vmess" => parse_vmess(uri),
         "trojan" => parse_trojan(uri),
@@ -219,6 +219,402 @@ pub fn parse_single_uri(uri: &str) -> Result<ServerProfile, String> {
             "Протокол {scheme}:// не поддерживается ядром Xray-core."
         )),
         other => Err(format!("Неподдерживаемая схема «{other}://».")),
+    }?;
+    profile.raw_uri = Some(uri.to_string());
+    Ok(profile)
+}
+
+fn encode_percent(s: &str) -> String {
+    utf8_percent_encode(s, NON_ALPHANUMERIC).to_string()
+}
+
+fn format_uri_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+fn append_stream_query_params(stream: &Value, params: &mut Vec<(String, String)>) {
+    let network = stream
+        .get("network")
+        .and_then(Value::as_str)
+        .unwrap_or("tcp");
+    let security = stream
+        .get("security")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
+
+    params.push(("type".to_string(), network.to_string()));
+    params.push(("security".to_string(), security.to_string()));
+
+    match security {
+        "tls" => {
+            if let Some(tls) = stream.get("tlsSettings") {
+                if let Some(sni) = tls
+                    .get("serverName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("sni".to_string(), sni.to_string()));
+                }
+                if let Some(fp) = tls
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("fp".to_string(), fp.to_string()));
+                }
+                if let Some(alpn) = tls.get("alpn").and_then(Value::as_array) {
+                    let vals: Vec<&str> = alpn.iter().filter_map(Value::as_str).collect();
+                    if !vals.is_empty() {
+                        params.push(("alpn".to_string(), vals.join(",")));
+                    }
+                }
+                if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
+                    params.push(("allowInsecure".to_string(), "1".to_string()));
+                }
+            }
+        }
+        "reality" => {
+            if let Some(r) = stream.get("realitySettings") {
+                if let Some(sni) = r
+                    .get("serverName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("sni".to_string(), sni.to_string()));
+                }
+                if let Some(fp) = r
+                    .get("fingerprint")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("fp".to_string(), fp.to_string()));
+                }
+                if let Some(pbk) = r
+                    .get("publicKey")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("pbk".to_string(), pbk.to_string()));
+                }
+                if let Some(sid) = r
+                    .get("shortId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("sid".to_string(), sid.to_string()));
+                }
+                if let Some(spx) = r
+                    .get("spiderX")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("spx".to_string(), spx.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    match network {
+        "ws" => {
+            if let Some(ws) = stream.get("wsSettings") {
+                if let Some(path) = ws
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("path".to_string(), path.to_string()));
+                }
+                if let Some(host) = ws
+                    .pointer("/headers/Host")
+                    .or_else(|| ws.get("host"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("host".to_string(), host.to_string()));
+                }
+            }
+        }
+        "grpc" => {
+            if let Some(grpc) = stream.get("grpcSettings") {
+                if let Some(sn) = grpc
+                    .get("serviceName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("serviceName".to_string(), sn.to_string()));
+                }
+                if let Some(auth) = grpc
+                    .get("authority")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("authority".to_string(), auth.to_string()));
+                }
+                if grpc.get("multiMode").and_then(Value::as_bool) == Some(true) {
+                    params.push(("mode".to_string(), "multi".to_string()));
+                }
+            }
+        }
+        "xhttp" => {
+            if let Some(xh) = stream.get("xhttpSettings") {
+                if let Some(path) = xh
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("path".to_string(), path.to_string()));
+                }
+                if let Some(host) = xh
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("host".to_string(), host.to_string()));
+                }
+                if let Some(mode) = xh
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("mode".to_string(), mode.to_string()));
+                }
+            }
+        }
+        "httpupgrade" => {
+            if let Some(hu) = stream.get("httpupgradeSettings") {
+                if let Some(path) = hu
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("path".to_string(), path.to_string()));
+                }
+                if let Some(host) = hu
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("host".to_string(), host.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedServerUri {
+    pub uri: String,
+    pub warning: Option<String>,
+}
+
+/// Returns the original imported URI when available (lossless), or reconstructs a shareable
+/// proxy URI (`vless://`, `vmess://`, `trojan://`, `ss://`) from `outbound` with a warning
+/// that custom JSON-only fields may not be represented in the URI.
+pub fn export_server_uri(profile: &ServerProfile) -> Result<ExportedServerUri, String> {
+    if let Some(orig) = profile
+        .raw_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(ExportedServerUri {
+            uri: orig.to_string(),
+            warning: None,
+        });
+    }
+    let uri = reconstruct_server_uri(profile)?;
+    Ok(ExportedServerUri {
+        uri,
+        warning: Some(
+            "Профиль был импортирован из Xray JSON (или старой версии) — в ссылку вошли основные параметры; нестандартные поля (xhttpSettings.extra, ECH, встроенные сертификаты, кастомные заголовки) могли не сохраниться."
+                .to_string(),
+        ),
+    })
+}
+
+fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
+    let outbound = &profile.outbound;
+    let proto = outbound
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let stream = outbound
+        .get("streamSettings")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let frag = encode_percent(&profile.name);
+
+    match proto.as_str() {
+        "vless" => {
+            let vnext = outbound
+                .pointer("/settings/vnext/0")
+                .ok_or("missing vnext")?;
+            let user = vnext.pointer("/users/0").ok_or("missing user")?;
+            let id = user.get("id").and_then(Value::as_str).unwrap_or("");
+            let addr = vnext
+                .get("address")
+                .and_then(Value::as_str)
+                .unwrap_or(&profile.address);
+            let port = vnext
+                .get("port")
+                .and_then(Value::as_u64)
+                .map(|p| p as u16)
+                .unwrap_or(profile.port);
+            let mut params = Vec::new();
+            let enc = user
+                .get("encryption")
+                .and_then(Value::as_str)
+                .unwrap_or("none");
+            params.push(("encryption".to_string(), enc.to_string()));
+            if let Some(flow) = user
+                .get("flow")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                params.push(("flow".to_string(), flow.to_string()));
+            }
+            append_stream_query_params(&stream, &mut params);
+            let query: String = params
+                .iter()
+                .map(|(k, v)| format!("{k}={}", encode_percent(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+            Ok(format!(
+                "vless://{}@{}:{port}?{query}#{frag}",
+                encode_percent(id),
+                format_uri_host(addr)
+            ))
+        }
+        "trojan" => {
+            let srv = outbound
+                .pointer("/settings/servers/0")
+                .ok_or("missing server")?;
+            let pass = srv.get("password").and_then(Value::as_str).unwrap_or("");
+            let addr = srv
+                .get("address")
+                .and_then(Value::as_str)
+                .unwrap_or(&profile.address);
+            let port = srv
+                .get("port")
+                .and_then(Value::as_u64)
+                .map(|p| p as u16)
+                .unwrap_or(profile.port);
+            let mut params = Vec::new();
+            append_stream_query_params(&stream, &mut params);
+            let query: String = params
+                .iter()
+                .map(|(k, v)| format!("{k}={}", encode_percent(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+            Ok(format!(
+                "trojan://{}@{}:{port}?{query}#{frag}",
+                encode_percent(pass),
+                format_uri_host(addr)
+            ))
+        }
+        "vmess" => {
+            let vnext = outbound
+                .pointer("/settings/vnext/0")
+                .ok_or("missing vnext")?;
+            let user = vnext.pointer("/users/0").ok_or("missing user")?;
+            let addr = vnext
+                .get("address")
+                .and_then(Value::as_str)
+                .unwrap_or(&profile.address);
+            let port = vnext
+                .get("port")
+                .and_then(Value::as_u64)
+                .map(|p| p as u16)
+                .unwrap_or(profile.port);
+            let net = stream
+                .get("network")
+                .and_then(Value::as_str)
+                .unwrap_or("tcp");
+            let tls = stream.get("security").and_then(Value::as_str).unwrap_or("");
+            let sni = stream
+                .pointer("/tlsSettings/serverName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let fp = stream
+                .pointer("/tlsSettings/fingerprint")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (host, path) = match net {
+                "ws" => (
+                    stream
+                        .pointer("/wsSettings/headers/Host")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    stream
+                        .pointer("/wsSettings/path")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                ),
+                "grpc" => (
+                    stream
+                        .pointer("/grpcSettings/authority")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    stream
+                        .pointer("/grpcSettings/serviceName")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                ),
+                _ => ("", ""),
+            };
+            let vmess_obj = json!({
+                "v": "2",
+                "ps": profile.name,
+                "add": addr,
+                "port": port.to_string(),
+                "id": user.get("id").and_then(Value::as_str).unwrap_or(""),
+                "aid": user.get("alterId").and_then(Value::as_u64).unwrap_or(0).to_string(),
+                "scy": user.get("security").and_then(Value::as_str).unwrap_or("auto"),
+                "net": net,
+                "type": "none",
+                "host": host,
+                "path": path,
+                "tls": if tls == "tls" { "tls" } else { "" },
+                "sni": sni,
+                "fp": fp,
+            });
+            let encoded = general_purpose::STANDARD.encode(vmess_obj.to_string().as_bytes());
+            Ok(format!("vmess://{encoded}"))
+        }
+        "shadowsocks" => {
+            let srv = outbound
+                .pointer("/settings/servers/0")
+                .ok_or("missing server")?;
+            let method = srv.get("method").and_then(Value::as_str).unwrap_or("");
+            let pass = srv.get("password").and_then(Value::as_str).unwrap_or("");
+            let addr = srv
+                .get("address")
+                .and_then(Value::as_str)
+                .unwrap_or(&profile.address);
+            let port = srv
+                .get("port")
+                .and_then(Value::as_u64)
+                .map(|p| p as u16)
+                .unwrap_or(profile.port);
+            let userinfo = if method.to_ascii_lowercase().starts_with("2022-") {
+                format!("{}:{}", encode_percent(method), encode_percent(pass))
+            } else {
+                general_purpose::URL_SAFE_NO_PAD.encode(format!("{method}:{pass}").as_bytes())
+            };
+            Ok(format!(
+                "ss://{userinfo}@{}:{port}#{frag}",
+                format_uri_host(addr)
+            ))
+        }
+        _ => serde_json::to_string_pretty(outbound).map_err(|e| e.to_string()),
     }
 }
 
@@ -514,6 +910,7 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
         ping_ms: None,
         subscription_id: None,
         allow_insecure,
+        raw_uri: None,
         outbound,
     })
 }
@@ -567,6 +964,7 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
         ping_ms: None,
         subscription_id: None,
         allow_insecure,
+        raw_uri: None,
         outbound,
     })
 }
@@ -690,6 +1088,7 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             ping_ms: None,
             subscription_id: None,
             allow_insecure,
+            raw_uri: None,
             outbound,
         });
     }
@@ -756,6 +1155,7 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
         ping_ms: None,
         subscription_id: None,
         allow_insecure,
+        raw_uri: None,
         outbound,
     })
 }
@@ -854,6 +1254,7 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
         ping_ms: None,
         subscription_id: None,
         allow_insecure: false,
+        raw_uri: None,
         outbound,
     })
 }
@@ -1019,6 +1420,7 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         ping_ms: None,
         subscription_id: None,
         allow_insecure,
+        raw_uri: None,
         outbound: cleaned_outbound,
     })
 }
@@ -1048,6 +1450,11 @@ pub fn subscription_url_warning(raw_url: &str) -> Result<Option<String>, String>
     }
 }
 
+fn is_fakeip_v4(v4: Ipv4Addr) -> bool {
+    let oct = v4.octets();
+    oct[0] == 198 && (oct[1] & 0xfe) == 18 // 198.18.0.0/15 (RFC 2544 / Xray FakeIP)
+}
+
 fn is_local_or_private_ipv4(v4: Ipv4Addr) -> bool {
     let oct = v4.octets();
     let is_this_network = oct[0] == 0; // 0.0.0.0/8
@@ -1060,6 +1467,22 @@ fn is_local_or_private_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_multicast()
         || is_this_network
         || is_cgnat
+        || is_fakeip_v4(v4)
+}
+
+/// Checks whether a DNS-resolved IP must be rejected by SSRF protection.
+/// When Noctis itself is running TUN with FakeIP, system DNS legitimately returns `198.18.0.0/15`
+/// for non-Direct domains (which Xray restores via sniffing and routes via `process: self/`),
+/// while all real loopback/LAN/CGNAT/link-local/ULA ranges remain strictly blocked.
+fn is_disallowed_resolved_ip(ip: IpAddr, allow_fakeip: bool) -> bool {
+    if allow_fakeip {
+        if let IpAddr::V4(v4) = ip {
+            if is_fakeip_v4(v4) {
+                return false;
+            }
+        }
+    }
+    is_local_or_private_ip(ip)
 }
 
 fn is_local_or_private_ip(ip: IpAddr) -> bool {
@@ -1100,7 +1523,11 @@ fn is_local_or_private_host(host: &str) -> bool {
 
 /// Checks DNS resolution of a redirect target host before a direct HTTP request so
 /// rebinding/wildcard domains like `127.0.0.1.nip.io` cannot bypass the literal IP check.
-fn check_redirect_dns_not_private(from: &Url, target: &Url) -> Result<(), String> {
+fn check_redirect_dns_not_private(
+    from: &Url,
+    target: &Url,
+    allow_fakeip: bool,
+) -> Result<(), String> {
     if from.host_str().is_some_and(is_local_or_private_host) {
         return Ok(());
     }
@@ -1117,7 +1544,7 @@ fn check_redirect_dns_not_private(from: &Url, target: &Url) -> Result<(), String
     let port = target.port_or_known_default().unwrap_or(443);
     if let Ok(addrs) = (bare, port).to_socket_addrs() {
         for addr in addrs {
-            if is_local_or_private_ip(addr.ip()) {
+            if is_disallowed_resolved_ip(addr.ip(), allow_fakeip) {
                 return Err(
                     "Редирект подписки ведёт на домен, указывающий на локальный/частный IP-адрес (защита от SSRF)."
                         .to_string(),
@@ -1176,13 +1603,67 @@ fn validate_redirect_target(from: &Url, raw_location: &str) -> Result<Url, Strin
     Ok(next)
 }
 
+fn sanitize_user_agent(raw: Option<&str>) -> String {
+    let custom = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect::<String>();
+    let trimmed = custom.trim();
+    if trimmed.is_empty() {
+        concat!("Noctis/", env!("CARGO_PKG_VERSION")).to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[derive(Debug)]
+struct SsrfSafeResolver {
+    inner: ureq::unversioned::resolver::DefaultResolver,
+    allow_private: bool,
+    allow_fakeip: bool,
+}
+
+impl ureq::unversioned::resolver::Resolver for SsrfSafeResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let resolved = self.inner.resolve(uri, config, timeout)?;
+        if self.allow_private {
+            return Ok(resolved);
+        }
+        let mut filtered = self.empty();
+        for &addr in &resolved {
+            if is_disallowed_resolved_ip(addr.ip(), self.allow_fakeip) {
+                return Err(ureq::Error::Other(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "SSRF: домен подписки разрешается в локальный/частный IP-адрес",
+                ))));
+            }
+            filtered.push(addr);
+        }
+        if filtered.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(filtered)
+    }
+}
+
 pub fn fetch_subscription(
     raw_url: &str,
     socks_proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+    allow_fakeip: bool,
 ) -> Result<SubscriptionFetchResult, String> {
     let initial_warning = subscription_url_warning(raw_url)?;
     let mut current_url =
         Url::parse(raw_url.trim()).map_err(|e| format!("Некорректный URL подписки: {e}"))?;
+    let ua_header = sanitize_user_agent(user_agent);
+    let initial_is_local = current_url.host_str().is_some_and(is_local_or_private_host);
 
     let mut cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS)))
@@ -1195,12 +1676,22 @@ pub fn fetch_subscription(
         cfg = cfg.proxy(Some(proxy));
     }
 
-    let agent: ureq::Agent = cfg.build().into();
+    // Validate resolved IPs right at connection time (blocks DNS rebinding and private ranges;
+    // permits 198.18.0.0/15 only when Noctis's own TUN+FakeIP session is active).
+    let agent = ureq::Agent::with_parts(
+        cfg.build(),
+        ureq::unversioned::transport::DefaultConnector::default(),
+        SsrfSafeResolver {
+            inner: ureq::unversioned::resolver::DefaultResolver::default(),
+            allow_private: socks_proxy_url.is_some() || initial_is_local,
+            allow_fakeip,
+        },
+    );
     let mut hops = 0usize;
     let mut response = loop {
         let resp = agent
             .get(current_url.as_str())
-            .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
+            .header("User-Agent", &ua_header)
             .call()
             .map_err(|e| format!("Ошибка загрузки подписки: {e}"))?;
         let status = resp.status().as_u16();
@@ -1217,7 +1708,7 @@ pub fn fetch_subscription(
                 })?;
             let next_url = validate_redirect_target(&current_url, loc)?;
             if socks_proxy_url.is_none() {
-                check_redirect_dns_not_private(&current_url, &next_url)?;
+                check_redirect_dns_not_private(&current_url, &next_url, allow_fakeip)?;
             }
             current_url = next_url;
             hops += 1;
@@ -1516,5 +2007,71 @@ trojan://pass@5.6.7.8:443#Node2
             subscription_display_host("https://panel.example.com/sub/secret-token?k=1"),
             "panel.example.com"
         );
+    }
+
+    #[test]
+    fn roundtrips_exported_uris_for_vless_vmess_trojan_and_ss() {
+        let samples = [
+            "vless://11111111-2222-3333-4444-555555555555@node.example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=PublicKey123&sid=ab12&type=tcp#DE%20Reality",
+            "trojan://superpass@tr.example.com:443?security=tls&sni=tr.example.com&type=grpc&serviceName=grpcSvc#NL%20Trojan",
+            "ss://YWVzLTI1Ni1nY206cGFzczEyMw@ss.example.com:8388#SS%20Node",
+        ];
+        for sample in samples {
+            let mut parsed = parse_single_uri(sample).unwrap();
+            // 1. Original URI is preserved losslessly when imported from URI.
+            let direct = export_server_uri(&parsed).unwrap();
+            assert_eq!(direct.uri, sample);
+            assert!(direct.warning.is_none());
+
+            // 2. Fallback reconstruction from outbound (for raw JSON / legacy profiles) warns and still parses.
+            parsed.raw_uri = None;
+            let reconstructed = export_server_uri(&parsed).unwrap();
+            assert!(reconstructed.warning.is_some());
+            let reparsed = parse_single_uri(&reconstructed.uri).unwrap();
+            assert_eq!(reparsed.name, parsed.name);
+            assert_eq!(reparsed.protocol, parsed.protocol);
+            assert_eq!(reparsed.security, parsed.security);
+            assert_eq!(reparsed.transport, parsed.transport);
+            assert_eq!(reparsed.address, parsed.address);
+            assert_eq!(reparsed.port, parsed.port);
+        }
+    }
+
+    #[test]
+    fn ssrf_ip_filter_allows_fakeip_only_when_tun_fakeip_is_active() {
+        let always_blocked = [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.5.10",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "fe80::1",
+        ];
+        for raw in always_blocked {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                is_disallowed_resolved_ip(ip, false),
+                "{raw} must be blocked"
+            );
+            assert!(
+                is_disallowed_resolved_ip(ip, true),
+                "{raw} must stay blocked even with FakeIP active"
+            );
+        }
+
+        let fakeip: IpAddr = "198.18.0.5".parse().unwrap();
+        assert!(is_disallowed_resolved_ip(fakeip, false));
+        assert!(!is_disallowed_resolved_ip(fakeip, true));
+        // Literal FakeIP host in URL/redirect is always blocked.
+        assert!(is_local_or_private_host("198.18.0.5"));
+
+        let public: IpAddr = "1.1.1.1".parse().unwrap();
+        assert!(!is_disallowed_resolved_ip(public, false));
+        assert!(!is_disallowed_resolved_ip(public, true));
     }
 }

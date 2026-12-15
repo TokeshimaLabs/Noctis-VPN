@@ -1,11 +1,31 @@
-import { Link2, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import {
+  ArrowUpDown,
+  Copy,
+  Link2,
+  Plus,
+  QrCode,
+  RefreshCw,
+  Search,
+  Trash2,
+  Zap,
+} from 'lucide-react'
 import { ProtocolBadges } from '@/components/ProtocolBadges'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { formatBytes, formatExpireDate } from '@/lib/format'
 import type { ServerView, SubscriptionView } from '@/lib/types'
 import { cn } from '@/lib/utils'
+import { COMPAT_SUBSCRIPTION_UA } from '@/lib/validators'
 
 interface ServersViewProps {
   servers: ServerView[]
@@ -13,16 +33,24 @@ interface ServersViewProps {
   subscriptions: SubscriptionView[]
   activeServerId: string | null
   serverFilter: string
+  serverSearch: string
+  sortByPing: boolean
   testingDelays: boolean
   refreshingSubId: string | null
   onSetServerFilter: (filter: string) => void
+  onSetServerSearch: (query: string) => void
+  onToggleSortByPing: () => void
+  onSelectFastest: () => void
   onTestDelays: () => void
   onOpenSubModal: () => void
   onOpenImportModal: () => void
   onToggleSubViaTunnel: (id: string, viaTunnel: boolean) => void
+  onChangeSubUserAgent: (id: string, userAgent: string) => void
   onRefreshSubscription: (id: string) => void
   onDeleteSubscription: (id: string) => void
   onSelectServer: (id: string) => void
+  onCopyServerUri: (srv: ServerView) => void
+  onShowServerQr: (srv: ServerView) => void
   onDeleteServer: (id: string) => void
 }
 
@@ -32,16 +60,24 @@ export function ServersView({
   subscriptions,
   activeServerId,
   serverFilter,
+  serverSearch,
+  sortByPing,
   testingDelays,
   refreshingSubId,
   onSetServerFilter,
+  onSetServerSearch,
+  onToggleSortByPing,
+  onSelectFastest,
   onTestDelays,
   onOpenSubModal,
   onOpenImportModal,
   onToggleSubViaTunnel,
+  onChangeSubUserAgent,
   onRefreshSubscription,
   onDeleteSubscription,
   onSelectServer,
+  onCopyServerUri,
+  onShowServerQr,
   onDeleteServer,
 }: ServersViewProps) {
   return (
@@ -53,7 +89,17 @@ export function ServersView({
             Профили VLESS, VMess, Trojan, Shadowsocks, подписки и замер Real Delay.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={testingDelays || servers.length === 0}
+            onClick={onSelectFastest}
+            title="Выбрать сервер с минимальным Real Delay"
+          >
+            <Zap />
+            Лучший
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -73,6 +119,29 @@ export function ServersView({
           </Button>
         </div>
       </div>
+
+      {servers.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-48 flex-1">
+            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              className="pl-8"
+              placeholder="Поиск по имени, адресу или протоколу..."
+              value={serverSearch}
+              onChange={(e) => onSetServerSearch(e.target.value)}
+            />
+          </div>
+          <Button
+            variant={sortByPing ? 'subtle' : 'outline'}
+            size="sm"
+            onClick={onToggleSortByPing}
+            className={cn(sortByPing && 'border-turq-border text-turq-text')}
+          >
+            <ArrowUpDown />
+            {sortByPing ? 'Сначала быстрые' : 'По порядку'}
+          </Button>
+        </div>
+      ) : null}
 
       {subscriptions.length > 0 ? (
         <div className="flex flex-col gap-2.5">
@@ -135,6 +204,36 @@ export function ServersView({
                       {sub.updateIntervalHours ? (
                         <span>каждые {sub.updateIntervalHours}ч</span>
                       ) : null}
+                      <Select
+                        value={
+                          !sub.userAgent
+                            ? '__default__'
+                            : sub.userAgent === COMPAT_SUBSCRIPTION_UA
+                              ? '__compat__'
+                              : sub.userAgent
+                        }
+                        onValueChange={(v) => {
+                          if (v === '__default__') onChangeSubUserAgent(sub.id, '')
+                          else if (v === '__compat__')
+                            onChangeSubUserAgent(sub.id, COMPAT_SUBSCRIPTION_UA)
+                        }}
+                      >
+                        <SelectTrigger
+                          aria-label={`User-Agent для ${sub.name}`}
+                          className="h-6 w-auto gap-1 px-2 text-[11px]"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            <SelectItem value="__default__">UA: Noctis</SelectItem>
+                            <SelectItem value="__compat__">UA: Совместимый</SelectItem>
+                            {sub.userAgent && sub.userAgent !== COMPAT_SUBSCRIPTION_UA ? (
+                              <SelectItem value={sub.userAgent}>UA: {sub.userAgent}</SelectItem>
+                            ) : null}
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
@@ -175,19 +274,20 @@ export function ServersView({
         <table className="w-full table-fixed border-collapse text-left">
           <thead>
             <tr className="border-b border-border text-xs text-muted-foreground">
-              <th className="w-[32%] px-4 py-2.5 font-medium">Профиль</th>
-              <th className="w-[26%] px-3 py-2.5 font-medium">Протокол</th>
-              <th className="w-[22%] px-3 py-2.5 font-medium">Адрес</th>
+              <th className="w-[28%] px-4 py-2.5 font-medium">Профиль</th>
+              <th className="w-[24%] px-3 py-2.5 font-medium">Протокол</th>
+              <th className="w-[20%] px-3 py-2.5 font-medium">Адрес</th>
               <th className="w-[12%] px-3 py-2.5 text-right font-medium">Real Delay</th>
-              <th className="w-[8%] px-4 py-2.5 text-right font-medium">Удал.</th>
+              <th className="w-[16%] px-4 py-2.5 text-right font-medium">Действия</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border text-sm">
             {filteredServers.length === 0 ? (
               <tr>
                 <td colSpan={5} className="px-4 py-10 text-center text-xs text-muted-foreground">
-                  Список серверов пуст. Нажмите «Вставить конфиг» (или Ctrl+V), чтобы импортировать
-                  vless://, vmess://, trojan://, ss:// или Xray JSON.
+                  {servers.length === 0
+                    ? 'Список серверов пуст. Нажмите «Вставить конфиг» (или Ctrl+V), чтобы импортировать vless://, vmess://, trojan://, ss://, URL подписки, QR-код или Xray JSON.'
+                    : 'По текущему фильтру или запросу серверы не найдены.'}
                 </td>
               </tr>
             ) : (
@@ -238,18 +338,44 @@ export function ServersView({
                           : `${srv.pingMs} ms`}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        aria-label={`Удалить профиль ${srv.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          onDeleteServer(srv.id)
-                        }}
-                        className="text-muted-foreground hover:text-destructive"
-                      >
-                        <Trash2 />
-                      </Button>
+                      <div className="inline-flex items-center justify-end gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="Скопировать ссылку профиля"
+                          aria-label={`Скопировать ссылку ${srv.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onCopyServerUri(srv)
+                          }}
+                        >
+                          <Copy />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="Показать QR-код профиля"
+                          aria-label={`QR-код ${srv.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onShowServerQr(srv)
+                          }}
+                        >
+                          <QrCode />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          aria-label={`Удалить профиль ${srv.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onDeleteServer(srv.id)
+                          }}
+                          className="text-muted-foreground hover:text-destructive"
+                        >
+                          <Trash2 />
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 )

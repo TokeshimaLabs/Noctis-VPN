@@ -61,6 +61,7 @@ pub struct ConnectionStatus {
     pub proxy_mode: String,
     pub started_at: Option<u64>,
     pub kill_switch_active: bool,
+    pub degraded: bool,
     pub needs_elevated_task_removal: bool,
     pub error: Option<String>,
 }
@@ -75,6 +76,15 @@ struct ActiveSession {
     fake_ip_used: bool,
     started_at: u64,
     data_dir: PathBuf,
+    health_probe: (u16, String),
+}
+
+pub struct ConnectingGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ConnectingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub struct XrayManager {
@@ -84,6 +94,9 @@ pub struct XrayManager {
     /// Monotonic generation bumped on every connect/disconnect/settings save so stale async
     /// restarts (e.g. `save_preferences` finishing after user clicked Disconnect) are dropped.
     generation: AtomicU64,
+    in_flight_connects: AtomicUsize,
+    degraded: AtomicBool,
+    last_start: Mutex<Option<Instant>>,
     session: Arc<Mutex<Option<ActiveSession>>>,
     /// Dynamic WFP Kill Switch kept outside `ActiveSession` so it stays active if `xray.exe` crashes.
     kill_switch: Arc<Mutex<Option<WfpKillSwitch>>>,
@@ -103,6 +116,9 @@ impl XrayManager {
         Self {
             lifecycle: Mutex::new(()),
             generation: AtomicU64::new(0),
+            in_flight_connects: AtomicUsize::new(0),
+            degraded: AtomicBool::new(false),
+            last_start: Mutex::new(None),
             session: Arc::new(Mutex::new(None)),
             kill_switch: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
@@ -115,12 +131,53 @@ impl XrayManager {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    pub fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn elapsed_since_last_start(&self) -> Option<Duration> {
+        self.last_start
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed())
+    }
+
+    pub fn health_probe_endpoint(&self) -> Option<(u16, String)> {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.health_probe.clone())
+    }
+
+    pub fn set_degraded(&self, value: bool) {
+        self.degraded.store(value, Ordering::Release);
+    }
+
+    pub fn begin_connecting(&self) -> ConnectingGuard<'_> {
+        self.in_flight_connects.fetch_add(1, Ordering::AcqRel);
+        ConnectingGuard(&self.in_flight_connects)
+    }
+
+    pub fn is_connecting(&self) -> bool {
+        self.in_flight_connects.load(Ordering::Acquire) > 0
+    }
+
+    pub fn is_tun_fakeip_active(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.fake_ip_used)
+    }
+
     pub fn status(&self) -> ConnectionStatus {
         let ks_active = self
             .kill_switch
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
+        let degraded = self.degraded.load(Ordering::Acquire);
         let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
             Some(s) => ConnectionStatus {
@@ -130,6 +187,7 @@ impl XrayManager {
                 proxy_mode: s.proxy_mode.clone(),
                 started_at: Some(s.started_at),
                 kill_switch_active: ks_active,
+                degraded,
                 needs_elevated_task_removal: false,
                 error: None,
             },
@@ -140,6 +198,7 @@ impl XrayManager {
                 proxy_mode: String::new(),
                 started_at: None,
                 kill_switch_active: ks_active,
+                degraded: false,
                 needs_elevated_task_removal: false,
                 error: None,
             },
@@ -187,6 +246,7 @@ impl XrayManager {
                 return Ok(self.status());
             }
         }
+        let _conn_guard = self.begin_connecting();
 
         let is_tun = prefs.proxy_mode == "tun";
         let want_kill_switch = is_tun && prefs.kill_switch;
@@ -215,6 +275,8 @@ impl XrayManager {
         check_port_available(listen_host, prefs.socks_port)?;
         check_port_available(listen_host, prefs.http_port)?;
         let metrics_port = pick_free_local_port()?;
+        let health_port = pick_free_local_port()?;
+        let health_pass = random_hex_128();
         // When LAN auth is active in System Proxy mode, add a loopback-only HTTP inbound without
         // credentials for Windows System Proxy so local browsers don't hit 407 Proxy Auth Required.
         let local_sys_http_port = if prefs.proxy_mode == "system" && prefs.has_lan_auth() {
@@ -240,15 +302,28 @@ impl XrayManager {
             let _ = restore_system_proxy(data_dir);
         }
 
-        let config = build_xray_config(prefs, server, preset, metrics_port, local_sys_http_port)?;
+        let config = build_xray_config(
+            prefs,
+            server,
+            preset,
+            metrics_port,
+            local_sys_http_port,
+            Some((health_port, health_pass.as_str())),
+        )?;
         let config_json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
 
+        // Mark startup timestamp before spawning xray so netwatch ignores Wintun bring-up events.
+        *self.last_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.degraded.store(false, Ordering::Release);
+
+        // Omit raw server address/port from the persistent log so historical logs never leak
+        // hostnames of later-deleted servers in Diagnostics archives.
         self.push_log(
             Some(app),
             "INFO",
             format!(
-                "Запуск Xray-core для «{}» ({}:{}, режим: {})",
-                server.name, server.address, server.port, prefs.proxy_mode
+                "Запуск Xray-core для «{}» (режим: {})",
+                server.name, prefs.proxy_mode
             ),
         );
 
@@ -296,12 +371,16 @@ impl XrayManager {
         }
 
         // Wait for Xray readiness ("started" banner or live /debug/vars) or early exit.
+        // Delay the first TCP /debug/vars probe by 350ms so Windows loopback SYN retries on an
+        // unopened port never stall fast startups by 600ms.
         let wait_ms = if is_tun {
             STARTUP_WAIT_TUN_MS
         } else {
             STARTUP_WAIT_MS
         };
-        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let start_time = Instant::now();
+        let deadline = start_time + Duration::from_millis(wait_ms);
+        let mut last_probe = start_time;
         let mut ready = false;
         while Instant::now() < deadline {
             if let Ok(Some(exit_status)) = child.try_wait() {
@@ -320,11 +399,20 @@ impl XrayManager {
                     "Xray-core завершился при запуске ({exit_status}): {detail}"
                 ));
             }
-            if started_flag.load(Ordering::Relaxed) || fetch_debug_vars(metrics_port).is_ok() {
+            if started_flag.load(Ordering::Relaxed) {
                 ready = true;
                 break;
             }
-            thread::sleep(Duration::from_millis(40));
+            if start_time.elapsed() >= Duration::from_millis(350)
+                && last_probe.elapsed() >= Duration::from_millis(250)
+            {
+                last_probe = Instant::now();
+                if fetch_debug_vars_with_timeout(metrics_port, Duration::from_millis(150)).is_ok() {
+                    ready = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
         }
 
         if !ready {
@@ -337,6 +425,8 @@ impl XrayManager {
         if prefs.proxy_mode == "system" {
             let sys_port = local_sys_http_port.unwrap_or(prefs.http_port);
             if let Err(err) = enable_system_proxy(data_dir, sys_port) {
+                // Roll back in case ProxyEnable=1 succeeded before ProxyServer failed.
+                let _ = restore_system_proxy(data_dir);
                 drop(job);
                 let _ = child.kill();
                 let _ = child.wait();
@@ -346,6 +436,7 @@ impl XrayManager {
 
         if want_kill_switch {
             let mut ks_guard = self.kill_switch.lock().unwrap_or_else(|e| e.into_inner());
+            let had_existing = ks_guard.is_some();
             let ks_res = match ks_guard.as_mut() {
                 Some(existing) => existing.refresh_tun_interface(prefs.tun_name.trim()),
                 None => match WfpKillSwitch::activate(&xray_bin, prefs.tun_name.trim()) {
@@ -357,7 +448,11 @@ impl XrayManager {
                 },
             };
             if let Err(err) = ks_res {
-                *ks_guard = None;
+                // Keep an already-active Kill Switch engaged on TUN restart failure so traffic
+                // never leaks; only drop it when initial activation itself failed.
+                if !had_existing {
+                    *ks_guard = None;
+                }
                 drop(ks_guard);
                 drop(job);
                 let _ = child.kill();
@@ -379,6 +474,7 @@ impl XrayManager {
             proxy_mode: prefs.proxy_mode.clone(),
             started_at: Some(started_at),
             kill_switch_active: want_kill_switch,
+            degraded: false,
             needs_elevated_task_removal: false,
             error: None,
         };
@@ -399,6 +495,7 @@ impl XrayManager {
                 fake_ip_used: is_tun && prefs.dns.fake_ip,
                 started_at,
                 data_dir: data_dir.to_path_buf(),
+                health_probe: (health_port, health_pass),
             });
         }
 
@@ -465,7 +562,7 @@ impl XrayManager {
                     );
                     let reset = TrafficStats::default();
                     *traffic_arc.lock().unwrap_or_else(|e| e.into_inner()) = reset.clone();
-                    refresh_tray_status(&app_watch, false, None);
+                    refresh_tray_status(&app_watch, false, None, false);
                     let _ = app_watch.emit("xray-traffic", &reset);
                     let _ = app_watch.emit(
                         "connection-state",
@@ -500,7 +597,8 @@ impl XrayManager {
             }
         });
 
-        refresh_tray_status(app, true, Some(&server.name));
+        *self.last_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        refresh_tray_status(app, true, Some(&server.name), false);
         let _ = app.emit("connection-state", &status);
         Ok(status)
     }
@@ -517,6 +615,7 @@ impl XrayManager {
         app: Option<&AppHandle>,
         drop_kill_switch: bool,
     ) -> Result<ConnectionStatus, String> {
+        self.degraded.store(false, Ordering::Release);
         let taken = self
             .session
             .lock()
@@ -562,7 +661,7 @@ impl XrayManager {
             ..Default::default()
         };
         if let Some(app_handle) = app {
-            refresh_tray_status(app_handle, false, None);
+            refresh_tray_status(app_handle, false, None, false);
             let _ = app_handle.emit("xray-traffic", &reset_traffic);
             let _ = app_handle.emit("connection-state", &status);
         }
@@ -641,8 +740,12 @@ pub fn probe_real_delays(
                 let Some((tag, server_id)) = next else {
                     break;
                 };
-                let ms = measure_socks5_http_rtt(listen_addr, &tag, &pass_c, overall_deadline)
-                    .unwrap_or(-1);
+                let ms = measure_socks5_http_rtt_opt(
+                    listen_addr,
+                    Some((&tag, &pass_c)),
+                    overall_deadline,
+                )
+                .unwrap_or(-1);
                 results_c
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -692,10 +795,18 @@ fn read_http_head_status(stream: &mut TcpStream) -> Option<u16> {
     code_str.parse::<u16>().ok()
 }
 
-fn measure_socks5_http_rtt(
+/// Probes liveness of the active Xray session through its local SOCKS5 inbound.
+pub fn probe_active_socks5_rtt(
     proxy_addr: SocketAddr,
-    user: &str,
-    pass: &str,
+    auth: Option<(&str, &str)>,
+    timeout: Duration,
+) -> Option<i32> {
+    measure_socks5_http_rtt_opt(proxy_addr, auth, Instant::now() + timeout)
+}
+
+fn measure_socks5_http_rtt_opt(
+    proxy_addr: SocketAddr,
+    auth: Option<(&str, &str)>,
     overall_deadline: Instant,
 ) -> Option<i32> {
     const TARGET_HOST: &str = "cp.cloudflare.com";
@@ -713,28 +824,36 @@ fn measure_socks5_http_rtt(
     let _ = stream.set_read_timeout(Some(io_timeout));
     let _ = stream.set_write_timeout(Some(io_timeout));
 
-    // 1. SOCKS5 greeting (method 0x02 = username/password).
-    stream.write_all(&[0x05, 0x01, 0x02]).ok()?;
-    let mut greet = [0u8; 2];
-    stream.read_exact(&mut greet).ok()?;
-    if greet != [0x05, 0x02] {
-        return None;
-    }
-
-    // 2. RFC 1929 username/password subnegotiation.
-    let ubytes = user.as_bytes();
-    let pbytes = pass.as_bytes();
-    let mut auth = Vec::with_capacity(3 + ubytes.len() + pbytes.len());
-    auth.push(0x01);
-    auth.push(ubytes.len() as u8);
-    auth.extend_from_slice(ubytes);
-    auth.push(pbytes.len() as u8);
-    auth.extend_from_slice(pbytes);
-    stream.write_all(&auth).ok()?;
-    let mut auth_resp = [0u8; 2];
-    stream.read_exact(&mut auth_resp).ok()?;
-    if auth_resp[1] != 0x00 {
-        return None;
+    // 1. SOCKS5 greeting (method 0x02 = user/pass, or 0x00 = no auth).
+    if let Some((user, pass)) = auth {
+        stream.write_all(&[0x05, 0x01, 0x02]).ok()?;
+        let mut greet = [0u8; 2];
+        stream.read_exact(&mut greet).ok()?;
+        if greet != [0x05, 0x02] {
+            return None;
+        }
+        // 2. RFC 1929 username/password subnegotiation.
+        let ubytes = user.as_bytes();
+        let pbytes = pass.as_bytes();
+        let mut auth_pkt = Vec::with_capacity(3 + ubytes.len() + pbytes.len());
+        auth_pkt.push(0x01);
+        auth_pkt.push(ubytes.len() as u8);
+        auth_pkt.extend_from_slice(ubytes);
+        auth_pkt.push(pbytes.len() as u8);
+        auth_pkt.extend_from_slice(pbytes);
+        stream.write_all(&auth_pkt).ok()?;
+        let mut auth_resp = [0u8; 2];
+        stream.read_exact(&mut auth_resp).ok()?;
+        if auth_resp[1] != 0x00 {
+            return None;
+        }
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).ok()?;
+        let mut greet = [0u8; 2];
+        stream.read_exact(&mut greet).ok()?;
+        if greet != [0x05, 0x00] {
+            return None;
+        }
     }
 
     // 3. SOCKS5 CONNECT to cp.cloudflare.com:80 (plain HTTP inside encrypted VPN tunnel).
@@ -874,9 +993,13 @@ fn spawn_xray_with_stdin(
 }
 
 fn fetch_debug_vars(port: u16) -> Result<Value, String> {
+    fetch_debug_vars_with_timeout(port, Duration::from_millis(600))
+}
+
+fn fetch_debug_vars_with_timeout(port: u16, connect_timeout: Duration) -> Result<Value, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_millis(600)).map_err(|e| e.to_string())?;
+        TcpStream::connect_timeout(&addr, connect_timeout).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
 
@@ -941,11 +1064,24 @@ fn classify_xray_log_level(line: &str) -> &'static str {
     }
 }
 
-fn redact_log_line(line: &str) -> String {
+pub(crate) fn redact_log_line(line: &str) -> String {
     let mut out = line.to_string();
-    for marker in ["password=", "pbk=", "sid=", "uuid=", "publicKey="] {
+    for marker in [
+        "password=",
+        "pbk=",
+        "sid=",
+        "uuid=",
+        "publickey=",
+        "token=",
+        "secret=",
+        "auth=",
+    ] {
         let mut cursor = 0;
-        while let Some(rel) = out[cursor..].find(marker) {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower[cursor..].find(marker) else {
+                break;
+            };
             let start = cursor + rel + marker.len();
             let end = out[start..]
                 .find(['&', ' ', '"', '\'', ',', ';'])
@@ -984,6 +1120,7 @@ fn push_log_shared(
         }
         buf.push_back(entry.clone());
     }
+    crate::system::logfile::append_log_line(entry.ts, &entry.level, &entry.message);
     if let Some(app_handle) = app {
         let _ = app_handle.emit("xray-log", &entry);
     }
@@ -1017,12 +1154,19 @@ mod tests {
 
     #[test]
     fn redacts_secrets_from_log_lines() {
-        let s = redact_log_line("pbk=FirstKey&sid=ab12 pbk=SecondKey password=topsecret");
+        let s = redact_log_line(
+            "pbk=FirstKey&SID=ab12 publicKey=SecondKey Password=topsecret token=tok999 secret=sec1",
+        );
         assert!(!s.contains("FirstKey"));
         assert!(!s.contains("SecondKey"));
         assert!(!s.contains("ab12"));
         assert!(!s.contains("topsecret"));
-        assert_eq!(s, "pbk=***&sid=*** pbk=*** password=***");
+        assert!(!s.contains("tok999"));
+        assert!(!s.contains("sec1"));
+        assert_eq!(
+            s,
+            "pbk=***&SID=*** publicKey=*** Password=*** token=*** secret=***"
+        );
     }
 
     #[test]
