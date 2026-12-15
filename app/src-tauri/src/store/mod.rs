@@ -6,7 +6,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 
 /// Stored server. `outbound` holds the ready Xray outbound JSON (with secrets) and never
 /// leaves the Rust side; the WebView only receives [`ServerView`].
@@ -492,13 +492,22 @@ impl Store {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
             if let Some(ver) = value.get("schemaVersion").and_then(|v| v.as_u64()) {
                 if ver > u64::from(CURRENT_SCHEMA_VERSION) {
-                    let settings =
+                    let mut settings =
                         serde_json::from_value::<NoctisSettings>(value).unwrap_or_default();
+                    let warning = match decrypt_settings_secrets(&mut settings) {
+                        Ok(()) => format!(
+                            "Файл settings.json создан более новой версией Noctis (schema v{ver}). Сохранение заблокировано, чтобы не потерять новые настройки — обновите приложение."
+                        ),
+                        Err(dpapi_err) => {
+                            settings = NoctisSettings::default();
+                            format!(
+                                "Файл settings.json создан более новой версией Noctis (schema v{ver}), и не удалось расшифровать секреты ({dpapi_err}). Сохранение заблокировано — обновите приложение."
+                            )
+                        }
+                    };
                     return LoadOutcome {
                         settings,
-                        warning: Some(format!(
-                            "Файл settings.json создан более новой версией Noctis (schema v{ver}). Сохранение заблокировано, чтобы не потерять новые настройки — обновите приложение."
-                        )),
+                        warning: Some(warning),
                         read_only: true,
                     };
                 }
@@ -506,11 +515,34 @@ impl Store {
         }
 
         match serde_json::from_str::<NoctisSettings>(text) {
-            Ok(parsed) => LoadOutcome {
-                settings: migrate(parsed),
-                warning: None,
-                read_only: false,
-            },
+            Ok(mut parsed) => {
+                let needs_dpapi_migration = !self.portable
+                    && (parsed.schema_version < CURRENT_SCHEMA_VERSION
+                        || has_unencrypted_secrets(&parsed));
+                if let Err(dpapi_err) = decrypt_settings_secrets(&mut parsed) {
+                    return LoadOutcome {
+                        settings: NoctisSettings::default(),
+                        warning: Some(format!(
+                            "{dpapi_err} Сохранение заблокировано, чтобы не перезаписать исходный файл."
+                        )),
+                        read_only: true,
+                    };
+                }
+                let migrated = migrate(parsed);
+                let mut warning = None;
+                if needs_dpapi_migration {
+                    if let Err(save_err) = self.save(&migrated) {
+                        warning = Some(format!(
+                            "Не удалось автоматически зашифровать settings.json (DPAPI): {save_err}"
+                        ));
+                    }
+                }
+                LoadOutcome {
+                    settings: migrated,
+                    warning,
+                    read_only: false,
+                }
+            }
             Err(err) => {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -543,12 +575,19 @@ impl Store {
 
     /// Truly atomic write: write + flush/sync_all to `.tmp`, then replace via `fs::rename`
     /// (which uses MoveFileExW + MOVEFILE_REPLACE_EXISTING on Windows).
+    /// In Installer mode (`!portable`), encrypts sensitive fields (`outbound`, `lan_pass`,
+    /// subscription `url`) with Windows DPAPI (current-user scope). Portable keeps plaintext
+    /// so the folder remains movable across PCs.
     pub fn save(&self, settings: &NoctisSettings) -> Result<(), String> {
         settings.prefs.validate()?;
         let mut normalized = settings.clone();
         normalized.schema_version = CURRENT_SCHEMA_VERSION;
         normalized.prefs.tun_name = normalized.prefs.tun_name.trim().to_string();
         normalized.prefs.lan_user = normalized.prefs.lan_user.trim().to_string();
+
+        if !self.portable {
+            encrypt_settings_secrets(&mut normalized)?;
+        }
 
         let payload = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
         let target = self.settings_path();
@@ -563,15 +602,145 @@ impl Store {
     }
 }
 
+fn has_unencrypted_secrets(settings: &NoctisSettings) -> bool {
+    use crate::system::dpapi::is_encrypted;
+
+    if !settings.prefs.lan_pass.is_empty() && !is_encrypted(&settings.prefs.lan_pass) {
+        return true;
+    }
+    if settings
+        .subscriptions
+        .iter()
+        .any(|sub| !sub.url.is_empty() && !is_encrypted(&sub.url))
+    {
+        return true;
+    }
+    settings
+        .servers
+        .iter()
+        .any(|srv| !srv.outbound.is_null() && !srv.outbound.as_str().is_some_and(is_encrypted))
+}
+
+fn encrypt_settings_secrets(settings: &mut NoctisSettings) -> Result<(), String> {
+    use crate::system::dpapi::{encrypt_string, is_encrypted};
+
+    if !settings.prefs.lan_pass.is_empty() && !is_encrypted(&settings.prefs.lan_pass) {
+        settings.prefs.lan_pass = encrypt_string(&settings.prefs.lan_pass)?;
+    }
+    for sub in &mut settings.subscriptions {
+        if !sub.url.is_empty() && !is_encrypted(&sub.url) {
+            sub.url = encrypt_string(&sub.url)?;
+        }
+    }
+    for srv in &mut settings.servers {
+        if srv.outbound.is_null() {
+            continue;
+        }
+        if srv.outbound.as_str().is_some_and(is_encrypted) {
+            continue;
+        }
+        let raw = serde_json::to_string(&srv.outbound).map_err(|e| e.to_string())?;
+        srv.outbound = serde_json::Value::String(encrypt_string(&raw)?);
+    }
+    Ok(())
+}
+
+fn decrypt_settings_secrets(settings: &mut NoctisSettings) -> Result<(), String> {
+    use crate::system::dpapi::{decrypt_string, is_encrypted};
+
+    if is_encrypted(&settings.prefs.lan_pass) {
+        settings.prefs.lan_pass = decrypt_string(&settings.prefs.lan_pass)?;
+    }
+    for sub in &mut settings.subscriptions {
+        if is_encrypted(&sub.url) {
+            sub.url = decrypt_string(&sub.url)?;
+        }
+    }
+    for srv in &mut settings.servers {
+        if let Some(enc) = srv.outbound.as_str().filter(|s| is_encrypted(s)) {
+            let plain = decrypt_string(enc)?;
+            srv.outbound = serde_json::from_str(&plain)
+                .map_err(|e| format!("Повреждённый JSON в расшифрованном профиле сервера: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_legacy_prefs(prefs: &mut Preferences) {
+    let defaults = Preferences::default();
+
+    if prefs.socks_port == 0 {
+        prefs.socks_port = defaults.socks_port;
+    }
+    if prefs.http_port == 0 {
+        prefs.http_port = defaults.http_port;
+    }
+    if prefs.socks_port == prefs.http_port {
+        prefs.http_port = if prefs.socks_port == defaults.http_port {
+            defaults.socks_port
+        } else {
+            defaults.http_port
+        };
+    }
+    if !(576..=65535).contains(&prefs.tun_mtu) {
+        prefs.tun_mtu = defaults.tun_mtu;
+    }
+    let tun_name = prefs.tun_name.trim();
+    if tun_name.is_empty()
+        || tun_name.len() > 32
+        || !tun_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        prefs.tun_name = defaults.tun_name;
+    }
+    if !matches!(prefs.theme.as_str(), "dark" | "light" | "system") {
+        prefs.theme = defaults.theme;
+    }
+    if !matches!(prefs.proxy_mode.as_str(), "system" | "tun" | "manual") {
+        prefs.proxy_mode = defaults.proxy_mode;
+    }
+    if !matches!(prefs.geo_source.as_str(), "v2fly" | "ru-blocked") {
+        prefs.geo_source = defaults.geo_source;
+    }
+    if prefs.lan_user.trim().is_empty() != prefs.lan_pass.is_empty() {
+        prefs.lan_user.clear();
+        prefs.lan_pass.clear();
+    }
+    if crate::xray::config::dns_host(&prefs.dns.remote_dns).is_none() {
+        prefs.dns.remote_dns = defaults.dns.remote_dns;
+    }
+    if crate::xray::config::dns_host(&prefs.dns.direct_dns).is_none() {
+        prefs.dns.direct_dns = defaults.dns.direct_dns;
+    }
+    if prefs.presets.is_empty() {
+        prefs.presets = default_presets();
+    }
+    for preset in &mut prefs.presets {
+        if !matches!(
+            preset.domain_strategy.as_str(),
+            "AsIs" | "IPIfNonMatch" | "IPOnDemand"
+        ) {
+            preset.domain_strategy = "IPIfNonMatch".to_string();
+        }
+        if !matches!(preset.default_outbound.as_str(), "proxy" | "direct") {
+            preset.default_outbound = "proxy".to_string();
+        }
+        for rule in &mut preset.rules {
+            if !matches!(rule.action.as_str(), "proxy" | "direct" | "block") {
+                rule.action = "proxy".to_string();
+            }
+        }
+    }
+}
+
 fn migrate(mut settings: NoctisSettings) -> NoctisSettings {
     // v1 servers were UI placeholders without an Xray outbound, so they cannot connect.
     if settings.schema_version < 2 {
         settings.servers.retain(|s| !s.outbound.is_null());
     }
     settings.schema_version = CURRENT_SCHEMA_VERSION;
-    if settings.prefs.presets.is_empty() {
-        settings.prefs.presets = default_presets();
-    }
+    sanitize_legacy_prefs(&mut settings.prefs);
     if settings
         .active_server_id
         .as_ref()
@@ -748,6 +917,220 @@ mod tests {
         let store = Store::resolve_with_exe_dir(Some(&dir)).unwrap();
         assert!(store.is_portable());
         assert_eq!(store.data_dir(), dir.join("data"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encrypts_secrets_with_dpapi_in_installer_mode_and_keeps_portable_plain() {
+        let dir_inst = temp_test_dir("dpapi_installer");
+        let dir_port = temp_test_dir("dpapi_portable");
+        let inst = Store::new_at(dir_inst.clone(), false).unwrap();
+        let port = Store::new_at(dir_port.clone(), true).unwrap();
+
+        let mut s = NoctisSettings::default();
+        s.prefs.lan_user = "lanUser".to_string();
+        s.prefs.lan_pass = "SuperSecretLanPass!".to_string();
+        s.subscriptions.push(Subscription {
+            id: "sub-1".to_string(),
+            name: "Sub".to_string(),
+            url: "https://panel.example.com/sub/secret-token-xyz".to_string(),
+            ..Default::default()
+        });
+        s.servers.push(ServerProfile {
+            id: "srv-1".to_string(),
+            name: "DE".to_string(),
+            protocol: "VLESS".to_string(),
+            security: "REALITY".to_string(),
+            transport: "TCP".to_string(),
+            address: "node.example.com".to_string(),
+            port: 443,
+            outbound: serde_json::json!({
+                "protocol": "vless",
+                "settings": { "vnext": [{ "users": [{ "id": "11111111-2222-3333-4444-555555555555" }] }] }
+            }),
+            ..Default::default()
+        });
+
+        inst.save(&s).unwrap();
+        let raw_inst = fs::read_to_string(inst.settings_path()).unwrap();
+        assert!(raw_inst.contains("dpapi:v1:"));
+        assert!(!raw_inst.contains("SuperSecretLanPass!"));
+        assert!(!raw_inst.contains("secret-token-xyz"));
+        assert!(!raw_inst.contains("11111111-2222-3333-4444-555555555555"));
+
+        let loaded = inst.load_with_recovery();
+        assert!(loaded.warning.is_none());
+        assert!(!loaded.read_only);
+        assert_eq!(loaded.settings.prefs.lan_pass, "SuperSecretLanPass!");
+        assert_eq!(
+            loaded.settings.subscriptions[0].url,
+            "https://panel.example.com/sub/secret-token-xyz"
+        );
+        assert_eq!(
+            loaded.settings.servers[0]
+                .outbound
+                .pointer("/settings/vnext/0/users/0/id"),
+            Some(&serde_json::json!("11111111-2222-3333-4444-555555555555"))
+        );
+
+        // Portable mode keeps plaintext on disk so moving across PCs keeps working.
+        port.save(&s).unwrap();
+        let raw_port = fs::read_to_string(port.settings_path()).unwrap();
+        assert!(!raw_port.contains("dpapi:v1:"));
+        assert!(raw_port.contains("SuperSecretLanPass!"));
+
+        // Undecryptable DPAPI blob locks read_only instead of silently wiping settings.
+        let mut corrupt = s.clone();
+        corrupt.prefs.lan_pass = "dpapi:v1:corrupted-blob!!!".to_string();
+        fs::write(
+            inst.settings_path(),
+            serde_json::to_string_pretty(&corrupt).unwrap(),
+        )
+        .unwrap();
+        let locked = inst.load_with_recovery();
+        assert!(locked.read_only);
+        assert!(locked.warning.is_some());
+
+        let _ = fs::remove_dir_all(&dir_inst);
+        let _ = fs::remove_dir_all(&dir_port);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encrypts_legacy_plaintext_v3_file_immediately_on_load() {
+        let dir_inst = temp_test_dir("dpapi_migrate_v3_inst");
+        let dir_port = temp_test_dir("dpapi_migrate_v3_port");
+        let inst = Store::new_at(dir_inst.clone(), false).unwrap();
+        let port = Store::new_at(dir_port.clone(), true).unwrap();
+
+        let mut legacy = NoctisSettings {
+            schema_version: 3,
+            ..Default::default()
+        };
+        // Include legacy values that fail current strict validation so we verify migrate()
+        // resets them to defaults and does not block automatic DPAPI re-encryption on load.
+        legacy.prefs.dns.remote_dns = "http://1.1.1.1/dns-query".to_string();
+        legacy.prefs.geo_source = "legacy-invalid-source".to_string();
+        legacy.prefs.lan_user = "lanUser".to_string();
+        legacy.prefs.lan_pass = "LegacyPlainLanPass!".to_string();
+        legacy.subscriptions.push(Subscription {
+            id: "sub-legacy".to_string(),
+            name: "LegacySub".to_string(),
+            url: "https://panel.example.com/sub/legacy-plain-token".to_string(),
+            ..Default::default()
+        });
+        legacy.servers.push(ServerProfile {
+            id: "srv-legacy".to_string(),
+            name: "NL".to_string(),
+            protocol: "VLESS".to_string(),
+            security: "REALITY".to_string(),
+            transport: "TCP".to_string(),
+            address: "legacy.example.com".to_string(),
+            port: 443,
+            outbound: serde_json::json!({
+                "protocol": "vless",
+                "settings": { "vnext": [{ "users": [{ "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" }] }] }
+            }),
+            ..Default::default()
+        });
+
+        let plain_json = serde_json::to_string_pretty(&legacy).unwrap();
+        fs::write(inst.settings_path(), &plain_json).unwrap();
+        fs::write(port.settings_path(), &plain_json).unwrap();
+
+        // Installer mode must automatically re-save encrypted secrets on disk during first load.
+        let out_inst = inst.load_with_recovery();
+        assert!(out_inst.warning.is_none());
+        assert!(!out_inst.read_only);
+        assert_eq!(out_inst.settings.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            out_inst.settings.prefs.dns.remote_dns,
+            Preferences::default().dns.remote_dns
+        );
+        assert_eq!(out_inst.settings.prefs.geo_source, "v2fly");
+        assert_eq!(out_inst.settings.prefs.lan_pass, "LegacyPlainLanPass!");
+        assert_eq!(
+            out_inst.settings.subscriptions[0].url,
+            "https://panel.example.com/sub/legacy-plain-token"
+        );
+        let disk_inst = fs::read_to_string(inst.settings_path()).unwrap();
+        assert!(disk_inst.contains("dpapi:v1:"));
+        assert!(disk_inst.contains("\"schemaVersion\": 4"));
+        assert!(!disk_inst.contains("LegacyPlainLanPass!"));
+        assert!(!disk_inst.contains("legacy-plain-token"));
+        assert!(!disk_inst.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+
+        // Portable mode must NOT encrypt secrets on load.
+        let out_port = port.load_with_recovery();
+        assert!(out_port.warning.is_none());
+        assert!(!out_port.read_only);
+        let disk_port = fs::read_to_string(port.settings_path()).unwrap();
+        assert!(!disk_port.contains("dpapi:v1:"));
+        assert!(disk_port.contains("LegacyPlainLanPass!"));
+
+        let _ = fs::remove_dir_all(&dir_inst);
+        let _ = fs::remove_dir_all(&dir_port);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decrypts_newer_schema_secrets_in_memory_while_staying_read_only() {
+        let dir = temp_test_dir("newer_schema_dpapi");
+        let store = Store::new_at(dir.clone(), false).unwrap();
+
+        let mut s = NoctisSettings::default();
+        s.prefs.lan_user = "lanUser".to_string();
+        s.prefs.lan_pass = "FutureSecretPass!".to_string();
+        s.subscriptions.push(Subscription {
+            id: "sub-fut".to_string(),
+            name: "FutureSub".to_string(),
+            url: "https://panel.example.com/sub/future-token".to_string(),
+            ..Default::default()
+        });
+        s.servers.push(ServerProfile {
+            id: "srv-fut".to_string(),
+            name: "DE".to_string(),
+            protocol: "VLESS".to_string(),
+            security: "REALITY".to_string(),
+            transport: "TCP".to_string(),
+            address: "future.example.com".to_string(),
+            port: 443,
+            outbound: serde_json::json!({
+                "protocol": "vless",
+                "settings": { "vnext": [{ "users": [{ "id": "99999999-8888-7777-6666-555555555555" }] }] }
+            }),
+            ..Default::default()
+        });
+
+        store.save(&s).unwrap();
+        let mut raw_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.settings_path()).unwrap()).unwrap();
+        raw_val["schemaVersion"] = serde_json::json!(CURRENT_SCHEMA_VERSION + 5);
+        raw_val["futureOnlyFlag"] = serde_json::json!(true);
+        let future_disk_before = serde_json::to_string_pretty(&raw_val).unwrap();
+        fs::write(store.settings_path(), &future_disk_before).unwrap();
+
+        let outcome = store.load_with_recovery();
+        assert!(outcome.read_only);
+        assert!(outcome.warning.is_some());
+        assert_eq!(outcome.settings.prefs.lan_pass, "FutureSecretPass!");
+        assert_eq!(
+            outcome.settings.subscriptions[0].url,
+            "https://panel.example.com/sub/future-token"
+        );
+        assert_eq!(
+            outcome.settings.servers[0]
+                .outbound
+                .pointer("/settings/vnext/0/users/0/id"),
+            Some(&serde_json::json!("99999999-8888-7777-6666-555555555555"))
+        );
+        // Disk file must remain untouched so future fields are never lost.
+        assert_eq!(
+            fs::read_to_string(store.settings_path()).unwrap(),
+            future_disk_before
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

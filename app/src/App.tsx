@@ -2,51 +2,24 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
-  Archive,
-  Check,
   ClipboardPaste,
-  Download,
-  ExternalLink,
-  Folder,
-  FolderOpen,
   GitFork,
-  Loader2,
   Monitor,
   Moon,
-  Plus,
-  RefreshCw,
   Server,
   Settings,
   Sun,
   Terminal,
 } from 'lucide-react'
+import { AppDialogs, type ProcKindFilter } from '@/components/AppDialogs'
 import { NoctisLogo } from '@/components/NoctisLogo'
-import { ProcessChipList } from '@/components/ProcessChipList'
-import { SettingRow } from '@/components/SettingRow'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import { Input, Textarea } from '@/components/ui/input'
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select'
 import { ConnectView } from '@/components/views/ConnectView'
 import { LogsView } from '@/components/views/LogsView'
 import { RoutingView } from '@/components/views/RoutingView'
 import { ServersView } from '@/components/views/ServersView'
 import { SettingsView } from '@/components/views/SettingsView'
-import { formatBytes } from '@/lib/format'
 import {
   DEFAULT_PREFS,
   EMPTY_CONNECTION,
@@ -98,7 +71,6 @@ import type {
 import { cn } from '@/lib/utils'
 
 type TabId = 'connect' | 'servers' | 'routing' | 'settings' | 'logs'
-type ProcKindFilter = 'all' | 'app' | 'service'
 
 const NAV_ITEMS: { id: TabId; label: string; icon: typeof Activity }[] = [
   { id: 'connect', label: 'Подключение', icon: Activity },
@@ -136,12 +108,13 @@ export default function App() {
   const [logs, setLogs] = useState<LogEntry[]>([])
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: '0.3.3',
+    version: '0.3.4',
     xrayVersion: 'v26.11.9',
     isPortable: false,
     isElevated: false,
     dataDir: '%APPDATA%\\Noctis',
     startupWarning: null,
+    uacSafetyWarning: null,
     readOnly: false,
   })
   const [ready, setReady] = useState(false)
@@ -775,16 +748,19 @@ export default function App() {
     try {
       const res = await importConfigs(importText)
       setServers(res.servers)
+      setSubscriptions(res.subscriptions)
       setActiveServerId(res.activeServerId)
-      setBannerError(null)
+      setBannerError(res.warning)
+      const summary =
+        res.subscriptionsCount > 0
+          ? `Импортировано профилей: ${res.importedCount} (подписок: ${res.subscriptionsCount}).`
+          : `Импортировано профилей: ${res.importedCount}.`
       if (res.errors.length > 0) {
-        setImportFeedback(
-          `Добавлено профилей: ${res.importedCount}. Пропущено с ошибками:\n${res.errors.join('\n')}`,
-        )
+        setImportFeedback(`${summary} Пропущено с ошибками:\n${res.errors.join('\n')}`)
       } else {
         setImportText('')
         setImportOpen(false)
-        setStatusMessage(`Импортировано профилей: ${res.importedCount}.`)
+        setStatusMessage(summary)
       }
     } catch (err) {
       setImportFeedback(extractErr(err))
@@ -1371,571 +1347,83 @@ export default function App() {
         ) : null}
       </main>
 
-      {/* UAC Elevation Confirmation Dialog */}
-      <Dialog open={uacOpen} onOpenChange={setUacOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Требуются права администратора</DialogTitle>
-            <DialogDescription>
-              Для создания сетевого адаптера Wintun, системных маршрутов и WFP-фильтров защиты от
-              утечек Noctis перезапустится с запросом UAC. Если отменить окно UAC, приложение
-              продолжит работу в режиме System Proxy. Если подтвердить UAC учётной записью другого
-              администратора, будут использованы его профили %APPDATA% и HKCU — для обычных
-              учётных записей рекомендуется Portable-версия.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setUacOpen(false)}>
-              Остаться в System Proxy
-            </Button>
-            <Button disabled={uacPending} onClick={() => void handleConfirmUac()}>
-              {uacPending ? 'Ожидание UAC...' : 'Перезапустить от администратора'}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Elevated Scheduled Task Removal Confirmation Dialog */}
-      <Dialog open={taskDeleteOpen} onOpenChange={setTaskDeleteOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Нужно удалить задачу автозапуска администратора</DialogTitle>
-            <DialogDescription>
-              В Планировщике Windows осталась задача «NoctisVPN» с повышенными правами. Чтобы
-              удалить её из обычной сессии, Windows запросит подтверждение UAC.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setTaskDeleteOpen(false)}>
-              Оставить
-            </Button>
-            <Button disabled={taskDeletePending} onClick={() => void handleConfirmRemoveTask()}>
-              {taskDeletePending ? 'Ожидание UAC…' : 'Удалить задачу (UAC)'}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Diagnostics Archive Preview & Export Dialog */}
-      <Dialog open={diagOpen} onOpenChange={setDiagOpen}>
-        <DialogContent className="max-w-xl">
-          <DialogHeader>
-            <DialogTitle>Архив диагностики (.zip)</DialogTitle>
-            <DialogDescription>
-              Проверьте состав файлов перед сохранением. Все ключи, адреса серверов, SNI, URL
-              подписок, локальные IP и MAC-адреса маскируются автоматически.
-            </DialogDescription>
-          </DialogHeader>
-
-          {diagLoading ? (
-            <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
-              <Loader2 className="size-4 animate-spin" />
-              Подготовка предпросмотра архива…
-            </div>
-          ) : diagPreview ? (
-            <div className="flex flex-col gap-3">
-              {!diagPreview.debugEnabled ? (
-                <div className="flex items-start gap-2 rounded-lg border border-border-strong bg-elevated p-2.5 text-xs text-muted-foreground">
-                  <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
-                  <span>
-                    Режим Debug сейчас выключен. Если вы воспроизводите ошибку подключения, сначала
-                    включите Debug и повторите подключение, чтобы в архив попал подробный вывод
-                    Xray.
-                  </span>
-                </div>
-              ) : null}
-
-              <div className="flex flex-col divide-y divide-border rounded-xl border border-border bg-background">
-                {diagPreview.files.map((file) => (
-                  <div
-                    key={file.name}
-                    className="flex items-start justify-between gap-3 px-3.5 py-2.5 text-xs"
-                  >
-                    <div className="flex min-w-0 flex-col gap-0.5">
-                      <span className="font-mono-num font-medium text-foreground">{file.name}</span>
-                      <span className="text-muted-foreground">{file.description}</span>
-                    </div>
-                    <span className="shrink-0 font-mono-num text-muted-foreground">
-                      {formatBytes(file.sizeBytes)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              <div className="flex items-start gap-2 rounded-lg border border-[rgba(251,191,36,0.3)] bg-elevated p-2.5 text-xs text-muted-foreground">
-                <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
-                <span>{diagPreview.warning}</span>
-              </div>
-
-              <div className="truncate font-mono-num text-xs text-muted-foreground">
-                Путь: {diagResult?.path ?? diagPreview.suggestedPath}
-              </div>
-
-              {diagResult ? (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-turq-border bg-turq-soft px-3 py-2 text-xs text-turq-text">
-                  <span>
-                    Сохранено ({diagResult.fileCount} файлов, {formatBytes(diagResult.sizeBytes)})
-                  </span>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => void handleRevealDiagnostics(diagResult.path)}
-                  >
-                    <FolderOpen />
-                    Показать в Проводнике
-                  </Button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {diagError ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
-            >
-              {diagError}
-            </div>
-          ) : null}
-
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setDiagOpen(false)}>
-              Закрыть
-            </Button>
-            <Button
-              disabled={diagLoading || diagExporting || !diagPreview}
-              onClick={() => void handleExportDiagnostics()}
-            >
-              <Archive />
-              {diagExporting ? 'Сохранение…' : 'Сохранить .zip'}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* App Updates Dialog */}
-      <Dialog open={updateOpen} onOpenChange={setUpdateOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              {updateResult?.updateAvailable
-                ? `Доступна версия ${formatVer(updateResult.latestVersion ?? '')}`
-                : 'Проверка обновлений'}
-            </DialogTitle>
-            <DialogDescription>
-              Текущая версия: {formatVer(updateResult?.currentVersion ?? appInfo.version)} (
-              {appInfo.isPortable ? 'Portable' : 'Installer'}).
-            </DialogDescription>
-          </DialogHeader>
-
-          {updateResult?.updateAvailable ? (
-            <div className="flex flex-col gap-3">
-              {updateResult.releaseNotes ? (
-                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap rounded-xl border border-border bg-background p-3 text-xs text-muted-foreground">
-                  {updateResult.releaseNotes}
-                </div>
-              ) : null}
-              <p className="text-xs text-muted-foreground">
-                {updateResult.canAutoInstall
-                  ? 'Обновление подписано Ed25519. Перед запуском установщика Noctis автоматически отключит туннель и вернёт прокси.'
-                  : updateResult.isPortable
-                    ? 'В Portable-режиме скачайте свежий .zip из GitHub Releases и замените файлы, сохранив папку data\\.'
-                    : 'Скачайте свежий установщик со страницы GitHub Releases.'}
-              </p>
-            </div>
-          ) : (
-            <p className="text-sm text-muted-foreground">
-              {updateResult?.message ?? 'Установлена актуальная версия Noctis.'}
-            </p>
-          )}
-
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setUpdateOpen(false)}>
-              Закрыть
-            </Button>
-            {updateResult ? (
-              <Button
-                variant={updateResult.canAutoInstall ? 'outline' : 'default'}
-                onClick={() =>
-                  void handleOpenReleasePage(updateResult.downloadUrl ?? updateResult.releaseUrl)
-                }
-              >
-                <ExternalLink />
-                {updateResult.downloadUrl && updateResult.updateAvailable
-                  ? updateResult.isPortable
-                    ? 'Скачать Portable (.zip)'
-                    : 'Скачать с GitHub'
-                  : 'Открыть GitHub Releases'}
-              </Button>
-            ) : null}
-            {updateResult?.updateAvailable && updateResult.canAutoInstall ? (
-              <Button disabled={installingUpdate} onClick={() => void handleInstallUpdate()}>
-                <Download />
-                {installingUpdate ? 'Установка…' : 'Установить обновление'}
-              </Button>
-            ) : null}
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Import Config Dialog */}
-      <Dialog open={importOpen} onOpenChange={setImportOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Вставить конфиг</DialogTitle>
-            <DialogDescription>
-              Поддерживаются ссылки vless://, vmess://, trojan://, ss:// (по одной на строку или
-              base64) и сырой Xray JSON.
-              {appInfo.isElevated
-                ? ' При запуске от администратора перетаскивание файлов из Проводника блокируется Windows (UIPI) — используйте Ctrl+V.'
-                : ''}
-            </DialogDescription>
-          </DialogHeader>
-          <Textarea
-            rows={6}
-            className="font-mono-num"
-            placeholder="vless://uuid@host:443?security=reality&sni=example.com&pbk=...#Server"
-            value={importText}
-            onChange={(e) => setImportText(e.target.value)}
-          />
-          {importFeedback ? (
-            <div
-              role="alert"
-              className="whitespace-pre-wrap rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
-            >
-              {importFeedback}
-            </div>
-          ) : null}
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setImportOpen(false)}>
-              Отмена
-            </Button>
-            <Button
-              disabled={importing || !importText.trim()}
-              onClick={() => void handleImportSubmit()}
-            >
-              {importing ? 'Разбор...' : 'Импортировать'}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Add Subscription Dialog */}
-      <Dialog open={subOpen} onOpenChange={setSubOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Добавить подписку</DialogTitle>
-            <DialogDescription>
-              Загружает список серверов по HTTPS/HTTP и читает заголовки трафика и срока действия.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex flex-col gap-3">
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="sub-name" className="text-xs text-muted-foreground">
-                Название (опционально)
-              </label>
-              <Input
-                id="sub-name"
-                placeholder="Например: Мой провайдер"
-                value={subName}
-                onChange={(e) => setSubName(e.target.value)}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="sub-url" className="text-xs text-muted-foreground">
-                URL подписки
-              </label>
-              <Input
-                id="sub-url"
-                className="font-mono-num"
-                placeholder="https://example.com/sub/..."
-                value={subUrl}
-                onChange={(e) => setSubUrl(e.target.value)}
-              />
-            </div>
-            <SettingRow
-              title="Обновлять через туннель"
-              desc="Использовать активный SOCKS5 прокси Noctis при загрузке"
-              checked={subViaTunnel}
-              onChange={setSubViaTunnel}
-            />
-            {subFeedback ? (
-              <div
-                role="alert"
-                className="whitespace-pre-wrap rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
-              >
-                {subFeedback}
-              </div>
-            ) : null}
-          </div>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setSubOpen(false)}>
-              Отмена
-            </Button>
-            <Button
-              disabled={subSubmitting || !subUrl.trim()}
-              onClick={() => void handleAddSubscription()}
-            >
-              {subSubmitting ? 'Загрузка...' : 'Добавить'}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Add Routing Rule Dialog */}
-      <Dialog open={ruleModalOpen} onOpenChange={setRuleModalOpen}>
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>Новое правило маршрутизации</DialogTitle>
-            <DialogDescription>
-              Комбинируйте домены, IP/CIDR и процессы ПК (по имени без .exe или по папке с / на
-              конце для автообновляемых приложений).
-            </DialogDescription>
-          </DialogHeader>
-
-          {prefs.proxyMode !== 'tun' ? (
-            <div className="flex items-start gap-2 rounded-lg border border-border-strong bg-elevated p-2.5 text-xs text-muted-foreground">
-              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
-              <span>
-                В режиме System Proxy правила по процессам работают только для программ, которые
-                используют системный прокси Windows. Игры, голос Discord и UDP требуют режима TUN.
-              </span>
-            </div>
-          ) : null}
-
-          <div className="grid grid-cols-12 gap-3">
-            <div className="col-span-7 flex flex-col gap-1.5">
-              <label htmlFor="rule-name" className="text-xs text-muted-foreground">
-                Название правила
-              </label>
-              <Input
-                id="rule-name"
-                placeholder="Например: Игры и Discord напрямую"
-                value={draftRuleName}
-                onChange={(e) => setDraftRuleName(e.target.value)}
-              />
-            </div>
-            <div className="col-span-5 flex flex-col gap-1.5">
-              <span className="text-xs text-muted-foreground">Действие</span>
-              <Select
-                value={draftRuleAction}
-                onValueChange={(v) => setDraftRuleAction(v as RuleAction)}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    <SelectItem value="proxy">Proxy (через VPN)</SelectItem>
-                    <SelectItem value="direct">Direct (напрямую)</SelectItem>
-                    <SelectItem value="block">Block (блокировать)</SelectItem>
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="rule-domains" className="text-xs text-muted-foreground">
-                Домены / Geosite
-              </label>
-              <Textarea
-                id="rule-domains"
-                rows={2}
-                className="font-mono-num"
-                placeholder="discord.com, geosite:openai"
-                value={draftDomains}
-                onChange={(e) => setDraftDomains(e.target.value)}
-              />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <label htmlFor="rule-ips" className="text-xs text-muted-foreground">
-                IP / CIDR / GeoIP
-              </label>
-              <Textarea
-                id="rule-ips"
-                rows={2}
-                className="font-mono-num"
-                placeholder="geoip:private, 192.168.0.0/16"
-                value={draftIps}
-                onChange={(e) => setDraftIps(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-2.5 rounded-xl border border-border bg-background p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs font-medium">
-                Запущенные процессы и службы с выделенным .exe
-              </span>
-              <div className="flex items-center gap-1.5">
-                <div className="inline-flex rounded-lg border border-border bg-card p-0.5 text-xs">
-                  {(
-                    [
-                      ['all', 'Все'],
-                      ['app', 'Приложения'],
-                      ['service', 'Службы ПК'],
-                    ] as const
-                  ).map(([k, lbl]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      onClick={() => setProcKindFilter(k)}
-                      className={cn(
-                        'h-6 rounded-md px-2 font-medium cursor-pointer transition-colors',
-                        procKindFilter === k
-                          ? 'bg-primary text-primary-foreground'
-                          : 'text-muted-foreground hover:text-foreground',
-                      )}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="icon"
-                  disabled={procLoading}
-                  aria-label="Обновить список процессов"
-                  onClick={() => void refreshProcessList()}
-                >
-                  <RefreshCw className={cn(procLoading && 'animate-spin')} />
-                </Button>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-12 gap-2">
-              <div className="col-span-6">
-                <Input
-                  placeholder="Поиск процесса или службы..."
-                  value={procSearch}
-                  onChange={(e) => setProcSearch(e.target.value)}
-                />
-              </div>
-              <div className="col-span-6 flex gap-1.5">
-                <Input
-                  className="font-mono-num"
-                  placeholder="Вручную: Discord или C:/.../Discord/"
-                  value={draftProcInput}
-                  onChange={(e) => setDraftProcInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && draftProcInput.trim()) {
-                      e.preventDefault()
-                      const next = draftProcInput.trim()
-                      if (!draftProcesses.includes(next)) {
-                        setDraftProcesses((prev) => [...prev, next])
-                      }
-                      setDraftProcInput('')
-                    }
-                  }}
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => {
-                    const next = draftProcInput.trim()
-                    if (!next || draftProcesses.includes(next)) return
-                    setDraftProcesses((prev) => [...prev, next])
-                    setDraftProcInput('')
-                  }}
-                >
-                  <Plus />
-                </Button>
-              </div>
-            </div>
-
-            <ProcessChipList
-              items={draftProcesses}
-              onRemove={(item) => setDraftProcesses((prev) => prev.filter((x) => x !== item))}
-            />
-
-            <div className="grid max-h-44 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
-              {filteredProcCandidates.length === 0 ? (
-                <div className="col-span-2 py-4 text-center text-xs text-muted-foreground">
-                  {procLoading ? 'Сканирование процессов и служб...' : 'Ничего не найдено.'}
-                </div>
-              ) : (
-                filteredProcCandidates.map((cand) => {
-                  const nameSelected = draftProcesses.includes(cand.matchName)
-                  const folderSelected = cand.matchFolder
-                    ? draftProcesses.includes(cand.matchFolder)
-                    : false
-                  const selected = nameSelected || folderSelected
-                  return (
-                    <div
-                      key={`${cand.kind}-${cand.displayName}-${cand.exeName}`}
-                      className={cn(
-                        'flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-xs',
-                        cand.unsupportedSvchost
-                          ? 'border-border bg-card opacity-50'
-                          : selected
-                            ? 'border-turq-border bg-turq-soft'
-                            : 'border-border bg-card hover:border-border-strong',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        disabled={cand.unsupportedSvchost}
-                        onClick={() => toggleProcessToken(cand.matchName)}
-                        className="flex min-w-0 flex-1 flex-col text-left cursor-pointer disabled:cursor-not-allowed"
-                      >
-                        <span className="truncate font-medium">{cand.displayName}</span>
-                        <span className="truncate font-mono-num text-[11px] text-muted-foreground">
-                          {cand.unsupportedSvchost
-                            ? 'svchost.exe · общая служба (не поддерживается)'
-                            : cand.fullPath || cand.exeName}
-                        </span>
-                      </button>
-                      {!cand.unsupportedSvchost ? (
-                        <div className="flex shrink-0 items-center gap-1">
-                          {cand.matchFolder ? (
-                            <button
-                              type="button"
-                              title={`Сопоставлять всю папку: ${cand.matchFolder}`}
-                              onClick={() => toggleProcessToken(cand.matchFolder!)}
-                              className={cn(
-                                'flex h-6 items-center gap-1 rounded-md border px-1.5 font-mono-num text-[11px] cursor-pointer',
-                                folderSelected
-                                  ? 'border-turq-border bg-primary text-primary-foreground'
-                                  : 'border-border bg-elevated text-muted-foreground hover:text-foreground',
-                              )}
-                            >
-                              <Folder className="size-3" />
-                              Папка
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            aria-label={`Выбрать ${cand.matchName}`}
-                            onClick={() => toggleProcessToken(cand.matchName)}
-                            className={cn(
-                              'flex size-6 items-center justify-center rounded-md border cursor-pointer',
-                              nameSelected
-                                ? 'border-turq-border bg-primary text-primary-foreground'
-                                : 'border-border bg-elevated text-muted-foreground',
-                            )}
-                          >
-                            {nameSelected ? <Check className="size-3.5" /> : null}
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  )
-                })
-              )}
-            </div>
-          </div>
-
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => setRuleModalOpen(false)}>
-              Отмена
-            </Button>
-            <Button onClick={saveDraftRule}>Сохранить правило</Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <AppDialogs
+        appInfo={appInfo}
+        proxyMode={prefs.proxyMode}
+        formatVer={formatVer}
+        uacOpen={uacOpen}
+        uacPending={uacPending}
+        onUacOpenChange={setUacOpen}
+        onConfirmUac={() => void handleConfirmUac()}
+        taskDeleteOpen={taskDeleteOpen}
+        taskDeletePending={taskDeletePending}
+        onTaskDeleteOpenChange={setTaskDeleteOpen}
+        onConfirmRemoveTask={() => void handleConfirmRemoveTask()}
+        diagOpen={diagOpen}
+        diagLoading={diagLoading}
+        diagPreview={diagPreview}
+        diagExporting={diagExporting}
+        diagResult={diagResult}
+        diagError={diagError}
+        onDiagOpenChange={setDiagOpen}
+        onExportDiagnostics={() => void handleExportDiagnostics()}
+        onRevealDiagnostics={(p) => void handleRevealDiagnostics(p)}
+        updateOpen={updateOpen}
+        updateResult={updateResult}
+        installingUpdate={installingUpdate}
+        onUpdateOpenChange={setUpdateOpen}
+        onOpenReleasePage={(url) => void handleOpenReleasePage(url)}
+        onInstallUpdate={() => void handleInstallUpdate()}
+        importOpen={importOpen}
+        importText={importText}
+        importFeedback={importFeedback}
+        importing={importing}
+        onImportOpenChange={setImportOpen}
+        onImportTextChange={setImportText}
+        onImportSubmit={() => void handleImportSubmit()}
+        subOpen={subOpen}
+        subName={subName}
+        subUrl={subUrl}
+        subViaTunnel={subViaTunnel}
+        subSubmitting={subSubmitting}
+        subFeedback={subFeedback}
+        onSubOpenChange={setSubOpen}
+        onSubNameChange={setSubName}
+        onSubUrlChange={setSubUrl}
+        onSubViaTunnelChange={setSubViaTunnel}
+        onAddSubscription={() => void handleAddSubscription()}
+        ruleModalOpen={ruleModalOpen}
+        draftRuleName={draftRuleName}
+        draftRuleAction={draftRuleAction}
+        draftDomains={draftDomains}
+        draftIps={draftIps}
+        draftProcesses={draftProcesses}
+        draftProcInput={draftProcInput}
+        filteredProcCandidates={filteredProcCandidates}
+        procLoading={procLoading}
+        procSearch={procSearch}
+        procKindFilter={procKindFilter}
+        onRuleModalOpenChange={setRuleModalOpen}
+        onDraftRuleNameChange={setDraftRuleName}
+        onDraftRuleActionChange={setDraftRuleAction}
+        onDraftDomainsChange={setDraftDomains}
+        onDraftIpsChange={setDraftIps}
+        onDraftProcInputChange={setDraftProcInput}
+        onProcSearchChange={setProcSearch}
+        onProcKindFilterChange={setProcKindFilter}
+        onRefreshProcessList={() => void refreshProcessList()}
+        onAddDraftProcess={(token) => {
+          if (!draftProcesses.includes(token)) {
+            setDraftProcesses((prev) => [...prev, token])
+          }
+          setDraftProcInput('')
+        }}
+        onRemoveDraftProcess={(item) =>
+          setDraftProcesses((prev) => prev.filter((x) => x !== item))
+        }
+        onToggleProcessToken={toggleProcessToken}
+        onSaveDraftRule={saveDraftRule}
+      />
     </div>
   )
 }

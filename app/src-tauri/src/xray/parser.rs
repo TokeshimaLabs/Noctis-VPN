@@ -16,6 +16,7 @@ use crate::xray::config::sanitize_outbound_json;
 
 const MAX_IMPORT_BYTES: usize = 5 * 1024 * 1024;
 const MAX_SUBSCRIPTION_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_IMPORT_SUBSCRIPTIONS: usize = 10;
 const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
 const SUBSCRIPTION_TIMEOUT_SECS: u64 = 15;
 
@@ -34,6 +35,91 @@ pub fn next_id(prefix: &str) -> String {
 pub struct ParseBatchResult {
     pub servers: Vec<ServerProfile>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SplitImportInput {
+    pub subscription_urls: Vec<String>,
+    pub remaining_text: String,
+}
+
+/// Separates explicit plaintext `http://` / `https://` subscription URLs from proxy URIs
+/// in quick-import input. Raw JSON and opaque base64 blobs are left untouched so untrusted
+/// encoded payloads can never trigger unexpected second-order HTTP fetches.
+pub fn split_import_input(raw: &str) -> Result<SplitImportInput, String> {
+    if raw.len() > MAX_IMPORT_BYTES {
+        return Err("Размер импортируемых данных превышает лимит 5 МБ.".to_string());
+    }
+    let trimmed = raw
+        .trim()
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(raw.trim())
+        .trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Пустой ввод — вставьте ссылку vless://, vmess://, trojan://, ss://, URL подписки (https://...) или Xray JSON."
+                .to_string(),
+        );
+    }
+
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || !trimmed.contains("://") {
+        return Ok(SplitImportInput {
+            subscription_urls: Vec::new(),
+            remaining_text: trimmed.to_string(),
+        });
+    }
+
+    let mut subscription_urls: Vec<String> = Vec::new();
+    let mut remaining_lines: Vec<&str> = Vec::new();
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let is_http = line
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || line
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        if is_http {
+            if !subscription_urls.iter().any(|u| u == line) {
+                subscription_urls.push(line.to_string());
+            }
+        } else {
+            remaining_lines.push(line);
+        }
+    }
+
+    Ok(SplitImportInput {
+        subscription_urls,
+        remaining_text: remaining_lines.join("\n"),
+    })
+}
+
+/// Safe display label (host only, never path/query tokens) for subscription error messages.
+pub fn subscription_display_host(raw_url: &str) -> String {
+    Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| "подписка".to_string())
+}
+
+/// Resolves a human-friendly subscription name from response headers, URL `#fragment`, or host.
+pub fn subscription_name_from_url(raw_url: &str, name_hint: Option<String>) -> String {
+    if let Some(hint) = name_hint.filter(|s| !s.trim().is_empty()) {
+        return hint;
+    }
+    Url::parse(raw_url.trim())
+        .ok()
+        .and_then(|u| {
+            u.fragment()
+                .filter(|f| !f.trim().is_empty())
+                .map(|f| decode_percent(f).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| u.host_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| "Подписка".to_string())
 }
 
 #[derive(Debug, Default)]
@@ -1379,5 +1465,56 @@ mod tests {
                 "/streamSettings/xhttpSettings/extra/downloadSettings/realitySettings/MasterKeyLog"
             )
             .is_none());
+    }
+
+    #[test]
+    fn splits_subscription_urls_from_proxy_uris_without_touching_json_or_base64() {
+        let mixed = "\
+# comment
+vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#Node1
+https://panel.example.com/sub/secret-token#My%20VPN
+https://panel.example.com/sub/secret-token#My%20VPN
+HTTP://sub2.example.org/list
+trojan://pass@5.6.7.8:443#Node2
+";
+        let split = split_import_input(mixed).unwrap();
+        assert_eq!(
+            split.subscription_urls,
+            vec![
+                "https://panel.example.com/sub/secret-token#My%20VPN",
+                "HTTP://sub2.example.org/list",
+            ]
+        );
+        assert!(split.remaining_text.contains("vless://"));
+        assert!(split.remaining_text.contains("trojan://"));
+        assert!(!split.remaining_text.contains("panel.example.com"));
+
+        // Raw JSON containing https:// URLs must stay untouched in remaining_text.
+        let json_raw = r#"{"protocol":"vless","remark":"https://example.com"}"#;
+        let split_json = split_import_input(json_raw).unwrap();
+        assert!(split_json.subscription_urls.is_empty());
+        assert_eq!(split_json.remaining_text, json_raw);
+
+        // Base64-encoded http(s) URL must NOT be auto-extracted into subscription_urls.
+        let b64_url = general_purpose::STANDARD.encode("https://evil.example.com/sub");
+        let split_b64 = split_import_input(&b64_url).unwrap();
+        assert!(split_b64.subscription_urls.is_empty());
+
+        // Name & safe display host helpers.
+        assert_eq!(
+            subscription_name_from_url("https://panel.example.com/sub/secret-token#My%20VPN", None),
+            "My VPN"
+        );
+        assert_eq!(
+            subscription_name_from_url(
+                "https://panel.example.com/sub/secret-token",
+                Some("Provider Header".to_string())
+            ),
+            "Provider Header"
+        );
+        assert_eq!(
+            subscription_display_host("https://panel.example.com/sub/secret-token?k=1"),
+            "panel.example.com"
+        );
     }
 }

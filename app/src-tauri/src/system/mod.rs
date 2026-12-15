@@ -1,5 +1,6 @@
 pub mod autostart;
 pub mod diagnostics;
+pub mod dpapi;
 pub mod processes;
 pub mod tray;
 pub mod updater;

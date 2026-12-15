@@ -76,19 +76,30 @@ pub fn run() {
         && loaded.settings.prefs.tun_auto_elevate
         && !elevated
     {
-        match system::request_uac_relaunch(&[]) {
-            Ok(true) => return,
-            Ok(false) => {
-                // Keep `tun_auto_elevate` saved on disk, but fall back this session to System Proxy.
-                loaded.settings.prefs.proxy_mode = "system".to_string();
-                extra_notices.push(
-                    "Окно UAC было отменено — эта сессия запущена в режиме System Proxy (настройка автоповышения для TUN сохранена)."
-                        .to_string(),
-                );
-            }
-            Err(err) => {
-                loaded.settings.prefs.proxy_mode = "system".to_string();
-                extra_notices.push(err);
+        let safety_warning = std::env::current_exe()
+            .ok()
+            .and_then(|exe| system::autostart::check_uac_elevation_safety(&exe, store.data_dir()));
+        if let Some(warn) = safety_warning {
+            // Never silently auto-elevate from a user-writable or symlinked/junctioned folder.
+            loaded.settings.prefs.proxy_mode = "system".to_string();
+            extra_notices.push(format!(
+                "Автоповышение прав для TUN пропущено — эта сессия запущена в режиме System Proxy. {warn}"
+            ));
+        } else {
+            match system::request_uac_relaunch(&[]) {
+                Ok(true) => return,
+                Ok(false) => {
+                    // Keep `tun_auto_elevate` saved on disk, but fall back this session to System Proxy.
+                    loaded.settings.prefs.proxy_mode = "system".to_string();
+                    extra_notices.push(
+                        "Окно UAC было отменено — эта сессия запущена в режиме System Proxy (настройка автоповышения для TUN сохранена)."
+                            .to_string(),
+                    );
+                }
+                Err(err) => {
+                    loaded.settings.prefs.proxy_mode = "system".to_string();
+                    extra_notices.push(err);
+                }
             }
         }
     }

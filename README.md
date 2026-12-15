@@ -9,21 +9,21 @@
 </p>
 
 <p align="center">
-  <strong>Русский</strong> · <a href="./docs/README.en.md">English</a> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Скачать v0.3.3 Beta</a>
+  <strong>Русский</strong> · <a href="./docs/README.en.md">English</a> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Скачать v0.3.4 Beta</a>
 </p>
 
 ---
 
 ## Скачать
 
-Актуальная версия: **`v0.3.3 Beta`** (Windows 10 / 11, x64) — [перейти к релизам](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
+Актуальная версия: **`v0.3.4 Beta`** (Windows 10 / 11, x64) — [перейти к релизам](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
 
-- **Установщик (`Noctis_0.3.3_x64-setup.exe`)** — стандартная установка (для текущего пользователя или в `Program Files`), хранит настройки в `%APPDATA%\Noctis\`.
-- **Portable (`Noctis-v0.3.3-windows-x64-portable.zip`)** — распакуйте в любую папку и запустите `Noctis.exe`; все настройки и базы хранятся рядом в `.\data\`.
+- **Установщик (`Noctis_0.3.4_x64-setup.exe`)** — стандартная установка (для текущего пользователя или в `Program Files`), хранит настройки в `%APPDATA%\Noctis\` (секреты шифруются Windows DPAPI).
+- **Portable (`Noctis-v0.3.4-windows-x64-portable.zip`)** — распакуйте в любую папку и запустите `Noctis.exe`; все настройки и базы хранятся рядом в `.\data\`.
 
 ## Возможности
 
-- **Протоколы и подписки:** `VLESS` (Reality, TLS, XHTTP, gRPC, HTTPUpgrade, Vision), `VMess`, `Trojan`, `Shadowsocks` (SIP002 / SS2022), подписки с отображением трафика и срока действия (включая обновление через туннель), импорт сырого Xray JSON и быстрая вставка по `Ctrl+V`.
+- **Протоколы и подписки:** `VLESS` (Reality, TLS, XHTTP, gRPC, HTTPUpgrade, Vision), `VMess`, `Trojan`, `Shadowsocks` (SIP002 / SS2022), подписки с отображением трафика и срока действия (включая обновление через туннель), импорт сырого Xray JSON и быстрая вставка серверов или URL подписок по `Ctrl+V`.
 - **Режимы `System Proxy` и `TUN`:** системный прокси с автоматическим возвратом исходных настроек Windows, полноценный нативный `TUN` (Wintun, IPv4 + IPv6) с `FakeIP DNS`, защитой от утечек и **Kill Switch** (блокирует утечки трафика при обрыве ядра).
 - **Гибкая маршрутизация и DNS:** кастомные пресеты правил (`Proxy` / `Direct` / `Block`) по доменам, `geosite`/`geoip`, IP/CIDR, а также по отдельным программам, папкам и выделенным службам Windows; обновление расширенных geo-баз (`v2fly`, `geosite:ru-blocked`) прямо из приложения.
 - **Удобство в работе:** точный замер пинга (`Real Delay`), живой график скорости, тёмная и светлая темы, автозапуск с Windows, адаптивная иконка в системном трее, проверка обновлений и экспорт архива диагностики `.zip` с автоматическим скрытием ключей и адресов.

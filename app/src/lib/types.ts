@@ -89,6 +89,7 @@ export interface AppInfo {
   isElevated: boolean
   dataDir: string
   startupWarning: string | null
+  uacSafetyWarning: string | null
   readOnly: boolean
 }
 
@@ -160,8 +161,11 @@ export interface BootstrapState {
 
 export interface ImportResponse {
   servers: ServerView[]
+  subscriptions: SubscriptionView[]
   activeServerId: string | null
   importedCount: number
+  subscriptionsCount: number
+  warning: string | null
   errors: string[]
 }
 

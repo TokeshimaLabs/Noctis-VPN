@@ -161,7 +161,8 @@ export function ConnectView({
               <>
                 <span className="text-sm font-medium">Профиль не выбран</span>
                 <span className="text-xs text-muted-foreground">
-                  Вставьте ссылку vless://, vmess://, trojan://, ss:// или JSON (Ctrl+V)
+                  Вставьте ссылку vless://, vmess://, trojan://, ss://, URL подписки или JSON
+                  (Ctrl+V)
                 </span>
               </>
             )}

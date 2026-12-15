@@ -59,6 +59,73 @@ pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
     true
 }
 
+/// Checks whether elevating `exe` (and writing into `data_dir`) carries local privilege risks:
+/// - `exe`, its directory, or colocated `xray.exe`/`wintun.dll` is writable by non-admin users;
+/// - `exe`'s folder or `data_dir` (or its parent) is a Windows reparse point (junction/symlink).
+///
+/// Returns a clear user-facing Russian warning to show BEFORE the UAC prompt, or `None` if safe.
+pub fn check_uac_elevation_safety(exe: &Path, data_dir: &Path) -> Option<String> {
+    let mut reasons: Vec<&'static str> = Vec::new();
+
+    if has_reparse_point_in_paths(exe, data_dir) {
+        reasons.push(
+            "папка приложения или хранилища data\\ является символьной ссылкой/junction (повышенный процесс может записать файлы в другую папку)",
+        );
+    }
+
+    let binaries_protected = is_exe_and_sidecars_dacl_protected(exe);
+    if !binaries_protected {
+        reasons.push(
+            "папка приложения доступна на запись обычным программам без прав администратора (xray.exe/wintun.dll будут запущены от администратора из пользовательской папки)",
+        );
+    }
+
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Предупреждение безопасности перед UAC: {}. Для постоянной работы в TUN рекомендуется переустановить Noctis в режиме «для всех пользователей» (Program Files).",
+            reasons.join("; ")
+        ))
+    }
+}
+
+fn has_reparse_point_in_paths(exe: &Path, data_dir: &Path) -> bool {
+    if win::is_reparse_point(exe) || win::is_reparse_point(data_dir) {
+        return true;
+    }
+    if let Some(dir) = exe.parent() {
+        if win::is_reparse_point(dir) {
+            return true;
+        }
+    }
+    if let Some(parent) = data_dir.parent() {
+        if win::is_reparse_point(parent) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_exe_and_sidecars_dacl_protected(exe: &Path) -> bool {
+    if !win::is_path_dacl_protected(exe) {
+        return false;
+    }
+    let Some(install_dir) = exe.parent() else {
+        return false;
+    };
+    if !win::is_path_dacl_protected(install_dir) {
+        return false;
+    }
+    for sidecar in ["xray.exe", "wintun.dll"] {
+        let p = install_dir.join(sidecar);
+        if p.exists() && !win::is_path_dacl_protected(&p) {
+            return false;
+        }
+    }
+    true
+}
+
 fn matching_program_files_root(exe: &Path) -> Option<String> {
     if !exe.is_absolute() || exe.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
@@ -161,6 +228,9 @@ mod win {
                 ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
                 OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
             },
+            Storage::FileSystem::{
+                GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+            },
             System::{
                 Com::CoTaskMemFree,
                 Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE},
@@ -213,6 +283,14 @@ mod win {
 
     fn is_privileged_sid(sid: &str) -> bool {
         matches!(sid, SID_SYSTEM | SID_ADMINS | SID_TRUSTED_INSTALLER)
+    }
+
+    /// Returns `true` when `path` exists and has `FILE_ATTRIBUTE_REPARSE_POINT` (junction or symlink).
+    pub(super) fn is_reparse_point(path: &Path) -> bool {
+        let path_w = to_wide(&path.to_string_lossy());
+        // SAFETY: `path_w` is NUL-terminated UTF-16.
+        let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
+        attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
 
     /// Verifies the live Windows owner & DACL on `path` using a strict allowlist:
@@ -659,6 +737,10 @@ mod win {
         true
     }
 
+    pub(super) fn is_reparse_point(_path: &Path) -> bool {
+        false
+    }
+
     pub fn sync_autostart(
         _enabled: bool,
         _needs_elevated_task: bool,
@@ -753,5 +835,12 @@ mod tests {
         if steam_dir.exists() {
             assert!(!win::is_path_dacl_protected(steam_dir));
         }
+        // User-writable folder triggers a UAC safety warning; protected System32 binary does not.
+        let tmp_dir = std::env::temp_dir();
+        assert!(check_uac_elevation_safety(&tmp_dir.join("noctis.exe"), &tmp_dir).is_some());
+        assert!(
+            check_uac_elevation_safety(Path::new(r"C:\Windows\System32\cmd.exe"), &tmp_dir)
+                .is_none()
+        );
     }
 }

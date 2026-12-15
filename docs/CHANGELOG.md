@@ -2,6 +2,20 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.3.4] - 2026-12-15
+
+### Added
+- **Subscription URLs in Quick Import & `Ctrl+V`:** «Вставить конфиг» (and global `Ctrl+V`) now accepts `https://` / `http://` subscription links directly alongside `vless://`, `vmess://`, `trojan://`, `ss://`, base64, and raw Xray JSON — automatically fetching, naming, and deduplicating/refreshing subscriptions with all existing SSRF and redirect protections.
+
+### Security
+- **DPAPI secret encryption (Installer mode):** encrypts `outbound`, `lanPass`, and subscription `url` in `%APPDATA%\Noctis\settings.json` with Windows DPAPI (`CryptProtectData`, current-user scope, `schemaVersion: 4`) and automatically migrates legacy plaintext `settings.json` files on first startup after upgrade, while keeping Portable `.\data\settings.json` plaintext for cross-PC portability; locks `read_only` with an explicit warning if decryption fails on another account/machine.
+- **Pre-UAC folder & junction safety warning + startup gate:** reuses live Windows DACL checks and `FILE_ATTRIBUTE_REPARSE_POINT` detection on the executable folder and `data_dir`, displaying a clear warning inside the UAC confirmation dialog before `runas` (recommending per-machine `Program Files` installation) and skipping silent startup auto-elevation (`tunAutoElevate`) when the directory is user-writable or symlinked/junctioned.
+- **SLSA build provenance (`actions/attest-build-provenance`):** signs GitHub Release `.exe` and `.zip` artifacts with verifiable build provenance attestations (`gh attestation verify`).
+
+### Changed
+- **Modularized backend & frontend:** split `commands/mod.rs` into `commands/{mod,connection,subscriptions,system_ops}.rs` and extracted all 7 modal dialogs out of `App.tsx` into `AppDialogs.tsx`.
+- **Dependencies & CI maintenance:** updated GitHub Actions (`checkout` v7.0.1, `setup-node` v7.2.0, `upload-artifact` v7.0.2, `action-gh-release` v3.0.5), bumped `getrandom` to `0.4` and `lucide-react` to `1.x`, and configured `.github/dependabot.yml` to group updates and ignore breaking `semver-major` bumps.
+
 ## [0.3.3] - 2026-12-14
 
 ### Security

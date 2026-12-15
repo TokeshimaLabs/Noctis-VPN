@@ -133,12 +133,13 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.3.3',
+        version: '0.3.4',
         xrayVersion: 'v26.11.9',
         isPortable: false,
         isElevated: false,
         dataDir: '%APPDATA%\\Noctis',
         startupWarning: null,
+        uacSafetyWarning: null,
         readOnly: false,
       },
       prefs: DEFAULT_PREFS,
@@ -312,8 +313,8 @@ export async function revealDiagnosticsArchive(path: string): Promise<void> {
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: '0.3.3',
-      latestVersion: '0.3.3',
+      currentVersion: '0.3.4',
+      latestVersion: '0.3.4',
       updateAvailable: false,
       isPortable: false,
       canAutoInstall: false,
