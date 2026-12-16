@@ -3,7 +3,7 @@ use std::{
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB per file (2 files max: noctis.log + noctis.log.1)
@@ -49,10 +49,11 @@ impl DiskLogger {
         let active = self.dir.join(LOG_FILE_NAME);
         let backup = self.dir.join(LOG_BACKUP_NAME);
         if active.exists() {
+            // If rename fails (e.g. AV sharing violation), keep real file length instead of resetting to 0.
             let _ = fs::rename(&active, &backup);
         }
         let file = OpenOptions::new().create(true).append(true).open(&active)?;
-        self.written_bytes = 0;
+        self.written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         self.writer = Some(BufWriter::new(file));
         self.last_flush = Instant::now();
         Ok(())
@@ -127,16 +128,10 @@ pub fn flush_disk_logger() {
 /// Writes a panic report synchronously to `<data_dir>/noctis.log` so crashes in background
 /// threads leave a clear trace across restarts.
 pub fn log_panic(message: &str) {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    append_log_line(ts, "PANIC", message);
+    append_log_line(crate::system::now_unix_secs(), "PANIC", message);
 }
 
-/// Reads persisted rotating logs (`noctis.log.1` followed by `noctis.log`) for diagnostics export.
-pub fn read_persisted_logs(data_dir: &Path) -> String {
-    flush_disk_logger();
+fn read_logs_unlocked(data_dir: &Path) -> String {
     let mut out = String::new();
     for name in [LOG_BACKUP_NAME, LOG_FILE_NAME] {
         let p = data_dir.join(name);
@@ -154,6 +149,17 @@ pub fn read_persisted_logs(data_dir: &Path) -> String {
         }
     }
     out
+}
+
+/// Reads persisted rotating logs (`noctis.log.1` followed by `noctis.log`) for diagnostics export.
+/// Holds `DISK_LOGGER` across flush+read so concurrent rotation cannot collide on Windows locks.
+pub fn read_persisted_logs(data_dir: &Path) -> String {
+    if let Some(lock) = DISK_LOGGER.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.flush();
+        return read_logs_unlocked(data_dir);
+    }
+    read_logs_unlocked(data_dir)
 }
 
 #[cfg(test)]

@@ -79,7 +79,13 @@ export function validateDnsValue(
     return { ok: false, error: 'Укажите IP, хост или https://-адрес DoH без пробелов.' }
   }
   const hasScheme = trimmed.includes('://')
-  const candidate = hasScheme ? trimmed : `https://${trimmed}`
+  // Support bare IPv6 DNS addresses (e.g. `2606:4700:4700::1111`) matching Rust `dns_host`.
+  const isBareIpv6 =
+    !hasScheme &&
+    !trimmed.startsWith('[') &&
+    trimmed.indexOf(':') !== trimmed.lastIndexOf(':') &&
+    /^[0-9a-fA-F:]+$/.test(trimmed)
+  const candidate = hasScheme ? trimmed : isBareIpv6 ? `https://[${trimmed}]` : `https://${trimmed}`
   let parsed: URL
   try {
     parsed = new URL(candidate)
@@ -107,6 +113,12 @@ export function validateLanAuth(
     return {
       ok: false,
       error: 'Заполните и логин, и пароль LAN, либо оставьте оба поля пустыми.',
+    }
+  }
+  if (passRaw.startsWith('dpapi:')) {
+    return {
+      ok: false,
+      error: 'Пароль LAN не может начинаться со служебного префикса «dpapi:».',
     }
   }
   return { ok: true, user, pass: passRaw }

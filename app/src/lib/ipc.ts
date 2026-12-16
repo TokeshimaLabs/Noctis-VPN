@@ -142,7 +142,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.4.1',
+        version: '0.4.2',
         xrayVersion: 'v26.11.9',
         isPortable: false,
         isElevated: false,
@@ -362,8 +362,8 @@ export async function importEncryptedBackup(raw: string, password: string): Prom
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: '0.4.1',
-      latestVersion: '0.4.1',
+      currentVersion: '0.4.2',
+      latestVersion: '0.4.2',
       updateAvailable: false,
       isPortable: false,
       canAutoInstall: false,

@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::HashMap,
     io::Read,
-    net::{IpAddr, Ipv4Addr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -166,12 +166,12 @@ pub fn parse_import_text(raw: &str) -> ParseBatchResult {
     let decoded_storage: String;
     let source = if !trimmed.contains("://") {
         if let Some(decoded) = decode_base64_utf8(trimmed) {
-            let d = decoded.trim();
+            let d = decoded.trim_start_matches('\u{FEFF}').trim();
             if d.starts_with('{') || d.starts_with('[') {
                 return parse_xray_json(d);
             }
             if d.contains("://") {
-                decoded_storage = decoded;
+                decoded_storage = d.to_string();
                 decoded_storage.as_str()
             } else {
                 trimmed
@@ -272,8 +272,19 @@ fn append_stream_query_params(stream: &Value, params: &mut Vec<(String, String)>
                         params.push(("alpn".to_string(), vals.join(",")));
                     }
                 }
-                if tls.get("allowInsecure").and_then(Value::as_bool) == Some(true) {
-                    params.push(("allowInsecure".to_string(), "1".to_string()));
+                if let Some(pcs) = tls
+                    .get("pinnedPeerCertSha256")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("pcs".to_string(), pcs.to_string()));
+                }
+                if let Some(vcn) = tls
+                    .get("verifyPeerCertByName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("vcn".to_string(), vcn.to_string()));
                 }
             }
         }
@@ -534,10 +545,11 @@ fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
                 .and_then(Value::as_u64)
                 .map(|p| p as u16)
                 .unwrap_or(profile.port);
-            let net = stream
+            let net_raw = stream
                 .get("network")
                 .and_then(Value::as_str)
                 .unwrap_or("tcp");
+            let net = if net_raw == "raw" { "tcp" } else { net_raw };
             let tls = stream.get("security").and_then(Value::as_str).unwrap_or("");
             let sni = stream
                 .pointer("/tlsSettings/serverName")
@@ -547,10 +559,11 @@ fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
                 .pointer("/tlsSettings/fingerprint")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let (host, path) = match net {
+            let (host, path) = match net_raw {
                 "ws" => (
                     stream
                         .pointer("/wsSettings/headers/Host")
+                        .or_else(|| stream.pointer("/wsSettings/host"))
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                     stream
@@ -565,6 +578,26 @@ fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
                         .unwrap_or(""),
                     stream
                         .pointer("/grpcSettings/serviceName")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                ),
+                "httpupgrade" => (
+                    stream
+                        .pointer("/httpupgradeSettings/host")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    stream
+                        .pointer("/httpupgradeSettings/path")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                ),
+                "xhttp" => (
+                    stream
+                        .pointer("/xhttpSettings/host")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                    stream
+                        .pointer("/xhttpSettings/path")
                         .and_then(Value::as_str)
                         .unwrap_or(""),
                 ),
@@ -642,9 +675,18 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
 }
 
 fn query_map(url: &Url) -> HashMap<String, String> {
+    // Parse raw query with RFC 3986 percent-decoding instead of `url.query_pairs()` so literal `+`
+    // in paths or base64 keys (`pbk`, `encryption`, `path`) is preserved rather than turned into space.
     let mut map = HashMap::new();
-    for (k, v) in url.query_pairs() {
-        map.insert(k.to_ascii_lowercase(), v.into_owned());
+    let Some(raw) = url.query() else {
+        return map;
+    };
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(decode_percent(k).to_ascii_lowercase(), decode_percent(v));
     }
     map
 }
@@ -678,7 +720,7 @@ fn build_stream_settings(
     sec_raw: &str,
     host_fallback: &str,
     q: &HashMap<String, String>,
-) -> Result<(Value, String, String), String> {
+) -> Result<(Value, String, String, bool), String> {
     let net_lower = net_raw.trim().to_ascii_lowercase();
     let (network, transport_label) = match net_lower.as_str() {
         "" | "tcp" | "raw" => ("raw", "TCP"),
@@ -704,6 +746,7 @@ fn build_stream_settings(
     let mut stream = Map::new();
     stream.insert("network".to_string(), Value::String(network.to_string()));
     stream.insert("security".to_string(), Value::String(security.to_string()));
+    let mut allow_insecure = false;
 
     match security {
         "tls" => {
@@ -732,8 +775,30 @@ fn build_stream_settings(
                     tls.insert("alpn".to_string(), Value::Array(list));
                 }
             }
+            // Xray-core v26.11+ removed `allowInsecure` (exit 23) in favor of `pcs` and `vcn`.
+            // Record the flag on ServerProfile for UI visibility without emitting the removed field.
             if parse_bool_flag(q.get("allowinsecure").or_else(|| q.get("insecure"))) {
-                tls.insert("allowInsecure".to_string(), Value::Bool(true));
+                allow_insecure = true;
+            }
+            if let Some(pcs) = q
+                .get("pcs")
+                .or_else(|| q.get("pinnedpeercertsha256"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                tls.insert(
+                    "pinnedPeerCertSha256".to_string(),
+                    Value::String(pcs.trim().to_string()),
+                );
+            }
+            if let Some(vcn) = q
+                .get("vcn")
+                .or_else(|| q.get("verifypeercertbyname"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                tls.insert(
+                    "verifyPeerCertByName".to_string(),
+                    Value::String(vcn.trim().to_string()),
+                );
             }
             stream.insert("tlsSettings".to_string(), Value::Object(tls));
         }
@@ -845,6 +910,7 @@ fn build_stream_settings(
         Value::Object(stream),
         security_label.to_string(),
         transport_label.to_string(),
+        allow_insecure,
     ))
 }
 
@@ -860,7 +926,7 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
 
     let net = q.get("type").map(String::as_str).unwrap_or("tcp");
     let sec = q.get("security").map(String::as_str).unwrap_or("none");
-    let (stream_settings, sec_label, transport_label) =
+    let (stream_settings, sec_label, transport_label, allow_insecure) =
         build_stream_settings(net, sec, &address, &q)?;
 
     let encryption = q
@@ -894,11 +960,6 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{address}:{port}"));
 
-    let allow_insecure = outbound
-        .pointer("/streamSettings/tlsSettings/allowInsecure")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
     Ok(ServerProfile {
         id: next_id("srv"),
         name,
@@ -917,7 +978,14 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
 
 fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
     let url = Url::parse(uri).map_err(|e| format!("Некорректная Trojan-ссылка: {e}"))?;
-    let password = decode_percent(url.username());
+    let password = match url.password() {
+        Some(pass) => format!(
+            "{}:{}",
+            decode_percent(url.username()),
+            decode_percent(pass)
+        ),
+        None => decode_percent(url.username()),
+    };
     if password.is_empty() {
         return Err("В Trojan-ссылке отсутствует пароль.".to_string());
     }
@@ -927,7 +995,7 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
 
     let net = q.get("type").map(String::as_str).unwrap_or("tcp");
     let sec = q.get("security").map(String::as_str).unwrap_or("tls");
-    let (stream_settings, sec_label, transport_label) =
+    let (stream_settings, sec_label, transport_label, allow_insecure) =
         build_stream_settings(net, sec, &address, &q)?;
 
     let outbound = json!({
@@ -948,11 +1016,6 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("{address}:{port}"));
 
-    let allow_insecure = outbound
-        .pointer("/streamSettings/tlsSettings/allowInsecure")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
     Ok(ServerProfile {
         id: next_id("srv"),
         name,
@@ -971,8 +1034,9 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
 
 fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
     let rest = uri
-        .strip_prefix("vmess://")
-        .or_else(|| uri.strip_prefix("VMESS://"))
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("vmess"))
+        .map(|(_, r)| r)
         .ok_or_else(|| "Некорректная VMess-ссылка.".to_string())?;
 
     // Format 1: standard base64-encoded JSON (`vmess://<base64-json>`).
@@ -1039,7 +1103,7 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             q.insert("allowinsecure".to_string(), "1".to_string());
         }
 
-        let (stream_settings, sec_label, transport_label) =
+        let (stream_settings, sec_label, transport_label, allow_insecure) =
             build_stream_settings(net, tls, &address, &q)?;
 
         let outbound = json!({
@@ -1072,11 +1136,6 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             sec_label
         };
 
-        let allow_insecure = outbound
-            .pointer("/streamSettings/tlsSettings/allowInsecure")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
         return Ok(ServerProfile {
             id: next_id("srv"),
             name,
@@ -1104,7 +1163,7 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
     let q = query_map(&url);
     let net = q.get("type").map(String::as_str).unwrap_or("tcp");
     let sec = q.get("security").map(String::as_str).unwrap_or("none");
-    let (stream_settings, sec_label, transport_label) =
+    let (stream_settings, sec_label, transport_label, allow_insecure) =
         build_stream_settings(net, sec, &address, &q)?;
     let cipher = q
         .get("encryption")
@@ -1139,11 +1198,6 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
         sec_label
     };
 
-    let allow_insecure = outbound
-        .pointer("/streamSettings/tlsSettings/allowInsecure")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
     Ok(ServerProfile {
         id: next_id("srv"),
         name,
@@ -1162,8 +1216,9 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
 
 fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
     let rest = uri
-        .strip_prefix("ss://")
-        .or_else(|| uri.strip_prefix("SS://"))
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("ss"))
+        .map(|(_, r)| r)
         .ok_or_else(|| "Некорректная Shadowsocks-ссылка.".to_string())?;
 
     let (without_frag, frag) = match rest.split_once('#') {
@@ -1194,7 +1249,8 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
             let (method, password) = if let Some((m, p)) = userinfo.split_once(':') {
                 (decode_percent(m), decode_percent(p))
             } else {
-                let decoded = decode_base64_utf8(userinfo)
+                let unescaped = decode_percent(userinfo);
+                let decoded = decode_base64_utf8(&unescaped)
                     .ok_or_else(|| "Не удалось декодировать userinfo в ss://.".to_string())?;
                 let (m, p) = decoded
                     .split_once(':')
@@ -1321,6 +1377,8 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
             let addr = vnext
                 .get("address")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Отсутствует address в settings.vnext[0].".to_string())?
                 .to_string();
             let port = vnext
@@ -1329,6 +1387,15 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0)
                 .ok_or_else(|| "Некорректный port в settings.vnext[0].".to_string())?;
+            let has_user_id = vnext
+                .pointer("/users/0/id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_user_id {
+                return Err(format!(
+                    "В JSON outbound {proto_lower} отсутствует settings.vnext[0].users[0].id."
+                ));
+            }
             let label = if proto_lower == "vless" {
                 "VLESS"
             } else {
@@ -1343,6 +1410,8 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
             let addr = srv
                 .get("address")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Отсутствует address в settings.servers[0].".to_string())?
                 .to_string();
             let port = srv
@@ -1351,10 +1420,27 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0)
                 .ok_or_else(|| "Некорректный port в settings.servers[0].".to_string())?;
+            let has_password = srv
+                .get("password")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !has_password {
+                return Err(format!(
+                    "В JSON outbound {proto_lower} отсутствует password в settings.servers[0]."
+                ));
+            }
             let (label, sec) = if proto_lower == "trojan" {
                 ("Trojan", "TLS")
             } else {
-                let method = srv.get("method").and_then(Value::as_str).unwrap_or("");
+                let method = srv
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "В JSON outbound shadowsocks отсутствует method в settings.servers[0]."
+                            .to_string()
+                    })?;
                 let badge = if method.to_ascii_lowercase().starts_with("2022-") {
                     "SS2022"
                 } else {
@@ -1400,14 +1486,14 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         .map(str::to_string)
         .unwrap_or_else(|| format!("{address}:{port}"));
 
+    let allow_insecure = item
+        .pointer("/streamSettings/tlsSettings/allowInsecure")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut cleaned_outbound = item.clone();
     if let Some(obj) = cleaned_outbound.as_object_mut() {
         sanitize_outbound_json(obj);
     }
-    let allow_insecure = cleaned_outbound
-        .pointer("/streamSettings/tlsSettings/allowInsecure")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
 
     Ok(ServerProfile {
         id: next_id("srv"),
@@ -1470,16 +1556,22 @@ fn is_local_or_private_ipv4(v4: Ipv4Addr) -> bool {
         || is_fakeip_v4(v4)
 }
 
+fn is_fakeip_v6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    // Xray fakedns IPv6 pool: fc00::/18 (strictly disjoint from fd00::/8 ULA LANs).
+    segs[0] == 0xfc00 && (segs[1] & 0xc000) == 0
+}
+
 /// Checks whether a DNS-resolved IP must be rejected by SSRF protection.
 /// When Noctis itself is running TUN with FakeIP, system DNS legitimately returns `198.18.0.0/15`
-/// for non-Direct domains (which Xray restores via sniffing and routes via `process: self/`),
-/// while all real loopback/LAN/CGNAT/link-local/ULA ranges remain strictly blocked.
+/// (A) and `fc00::/18` (AAAA) for non-Direct domains (which Xray restores via sniffing and routes
+/// via `process: self/`), while all real loopback/LAN/CGNAT/link-local/fd00:: ULA ranges remain blocked.
 fn is_disallowed_resolved_ip(ip: IpAddr, allow_fakeip: bool) -> bool {
     if allow_fakeip {
-        if let IpAddr::V4(v4) = ip {
-            if is_fakeip_v4(v4) {
-                return false;
-            }
+        match ip {
+            IpAddr::V4(v4) if is_fakeip_v4(v4) => return false,
+            IpAddr::V6(v6) if is_fakeip_v6(v6) => return false,
+            _ => {}
         }
     }
     is_local_or_private_ip(ip)
@@ -1519,40 +1611,6 @@ fn is_local_or_private_host(host: &str) -> bool {
         return is_local_or_private_ip(ip);
     }
     false
-}
-
-/// Checks DNS resolution of a redirect target host before a direct HTTP request so
-/// rebinding/wildcard domains like `127.0.0.1.nip.io` cannot bypass the literal IP check.
-fn check_redirect_dns_not_private(
-    from: &Url,
-    target: &Url,
-    allow_fakeip: bool,
-) -> Result<(), String> {
-    if from.host_str().is_some_and(is_local_or_private_host) {
-        return Ok(());
-    }
-    let Some(host) = target.host_str() else {
-        return Ok(());
-    };
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if bare.parse::<IpAddr>().is_ok() {
-        return Ok(());
-    }
-    let port = target.port_or_known_default().unwrap_or(443);
-    if let Ok(addrs) = (bare, port).to_socket_addrs() {
-        for addr in addrs {
-            if is_disallowed_resolved_ip(addr.ip(), allow_fakeip) {
-                return Err(
-                    "Редирект подписки ведёт на домен, указывающий на локальный/частный IP-адрес (защита от SSRF)."
-                        .to_string(),
-                );
-            }
-        }
-    }
-    Ok(())
 }
 
 pub fn parse_subscription_userinfo(
@@ -1707,9 +1765,6 @@ pub fn fetch_subscription(
                     "Сервер подписки вернул редирект без заголовка Location.".to_string()
                 })?;
             let next_url = validate_redirect_target(&current_url, loc)?;
-            if socks_proxy_url.is_none() {
-                check_redirect_dns_not_private(&current_url, &next_url, allow_fakeip)?;
-            }
             current_url = next_url;
             hops += 1;
             continue;
@@ -2049,7 +2104,8 @@ trojan://pass@5.6.7.8:443#Node2
             "0.0.0.0",
             "::1",
             "::ffff:127.0.0.1",
-            "fc00::1",
+            "fd00::1",
+            "fc00:4000::1",
             "fe80::1",
         ];
         for raw in always_blocked {
@@ -2064,14 +2120,94 @@ trojan://pass@5.6.7.8:443#Node2
             );
         }
 
-        let fakeip: IpAddr = "198.18.0.5".parse().unwrap();
-        assert!(is_disallowed_resolved_ip(fakeip, false));
-        assert!(!is_disallowed_resolved_ip(fakeip, true));
-        // Literal FakeIP host in URL/redirect is always blocked.
-        assert!(is_local_or_private_host("198.18.0.5"));
+        for raw in ["198.18.0.5", "fc00::1", "fc00:3fff::42"] {
+            let fakeip: IpAddr = raw.parse().unwrap();
+            assert!(is_disallowed_resolved_ip(fakeip, false));
+            assert!(!is_disallowed_resolved_ip(fakeip, true));
+            // Literal FakeIP hosts in URL/redirect are always blocked.
+            assert!(is_local_or_private_host(raw));
+        }
 
         let public: IpAddr = "1.1.1.1".parse().unwrap();
         assert!(!is_disallowed_resolved_ip(public, false));
         assert!(!is_disallowed_resolved_ip(public, true));
+    }
+
+    #[test]
+    fn parses_edge_cases_trojan_colon_ss_percent_plus_bom_pcs_vcn_and_vmess_export() {
+        // Trojan password containing `:` must not be truncated.
+        let tr = parse_single_uri("trojan://user:p%3Ass@edge.example.com:443?security=tls&sni=edge.example.com&pcs=deadbeef&vcn=edge.example.com&allowInsecure=1#TrColon").unwrap();
+        assert_eq!(
+            tr.outbound.pointer("/settings/servers/0/password"),
+            Some(&json!("user:p:ss"))
+        );
+        assert!(tr.allow_insecure);
+        assert!(tr
+            .outbound
+            .pointer("/streamSettings/tlsSettings/allowInsecure")
+            .is_none());
+        assert_eq!(
+            tr.outbound
+                .pointer("/streamSettings/tlsSettings/pinnedPeerCertSha256"),
+            Some(&json!("deadbeef"))
+        );
+        assert_eq!(
+            tr.outbound
+                .pointer("/streamSettings/tlsSettings/verifyPeerCertByName"),
+            Some(&json!("edge.example.com"))
+        );
+
+        // Literal `+` in query parameter must remain `+`, never space.
+        let vl = parse_single_uri("vless://11111111-1111-1111-1111-111111111111@v.example.com:443?type=ws&path=/ws+v2&security=tls#PlusPath").unwrap();
+        assert_eq!(
+            vl.outbound.pointer("/streamSettings/wsSettings/path"),
+            Some(&json!("/ws+v2"))
+        );
+
+        // SIP002 SS with percent-encoded base64 padding `%3D` and mixed-case `Ss://`.
+        let ss = parse_single_uri("Ss://YWVzLTI1Ni1nY206cGFzcw%3D%3D@ss.example.com:8388#SSPad")
+            .unwrap();
+        assert_eq!(
+            ss.outbound.pointer("/settings/servers/0/method"),
+            Some(&json!("aes-256-gcm"))
+        );
+        assert_eq!(
+            ss.outbound.pointer("/settings/servers/0/password"),
+            Some(&json!("pass"))
+        );
+
+        // Base64 subscription with leading UTF-8 BOM must parse cleanly.
+        let bom_bundle = general_purpose::STANDARD
+            .encode("\u{FEFF}trojan://secret@bom.example.com:443#BomNode\n");
+        let batch = parse_import_text(&bom_bundle);
+        assert!(batch.errors.is_empty(), "errors: {:?}", batch.errors);
+        assert_eq!(batch.servers.len(), 1);
+        assert_eq!(batch.servers[0].name, "BomNode");
+
+        // VMess fallback export (raw_uri = None) preserves wsSettings.host and maps raw -> tcp.
+        let vm_b64 = general_purpose::STANDARD.encode(
+            r#"{"v":"2","ps":"VM-WS","add":"vm.example.com","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","scy":"auto","net":"ws","host":"cdn.example.com","path":"/vm","tls":"tls","sni":"cdn.example.com"}"#,
+        );
+        let mut vm = parse_single_uri(&format!("Vmess://{vm_b64}")).unwrap();
+        vm.raw_uri = None;
+        let exported = export_server_uri(&vm).unwrap();
+        let reparsed = parse_single_uri(&exported.uri).unwrap();
+        assert_eq!(
+            reparsed.outbound.pointer("/streamSettings/wsSettings/host"),
+            Some(&json!("cdn.example.com"))
+        );
+        assert_eq!(
+            reparsed.outbound.pointer("/streamSettings/wsSettings/path"),
+            Some(&json!("/vm"))
+        );
+
+        let mut vm_tcp = parse_single_uri(
+            "vmess://11111111-1111-1111-1111-111111111111@tcp.example.com:443?type=tcp&security=tls#VM-TCP",
+        )
+        .unwrap();
+        vm_tcp.raw_uri = None;
+        let exp_tcp = export_server_uri(&vm_tcp).unwrap();
+        let dec_tcp = decode_base64_utf8(exp_tcp.uri.strip_prefix("vmess://").unwrap()).unwrap();
+        assert!(dec_tcp.contains("\"net\":\"tcp\""), "got: {dec_tcp}");
     }
 }

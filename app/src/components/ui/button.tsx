@@ -11,7 +11,7 @@ const buttonVariants = cva(
         outline: 'border border-border-strong bg-card text-foreground hover:bg-elevated',
         ghost: 'text-muted-foreground hover:bg-elevated hover:text-foreground',
         destructive:
-          'border border-[rgba(248,113,113,0.35)] bg-transparent text-destructive hover:bg-[var(--danger-soft)]',
+          'border border-[var(--danger-border)] bg-transparent text-destructive hover:bg-[var(--danger-soft)]',
         subtle: 'border border-border bg-elevated text-foreground hover:border-border-strong',
       },
       size: {

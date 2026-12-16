@@ -20,18 +20,46 @@ export async function decodeQrFromImageBlob(blob: Blob): Promise<string> {
   if (blob.size > MAX_QR_IMAGE_BYTES) {
     throw new Error('Изображение превышает лимит 10 МБ.')
   }
-  const url = URL.createObjectURL(blob)
-  try {
+
+  let source: ImageBitmap | HTMLImageElement
+  let srcWidth: number
+  let srcHeight: number
+  let closeBitmap: (() => void) | null = null
+
+  // Prefer `createImageBitmap(blob)` (no `blob:` URL needed, stays compliant with strict CSP
+  // `img-src 'self' data:`), with a `data:` URL fallback if `createImageBitmap` is unavailable.
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(blob)
+      source = bitmap
+      srcWidth = bitmap.width
+      srcHeight = bitmap.height
+      closeBitmap = () => bitmap.close()
+    } catch {
+      throw new Error('Не удалось прочитать изображение.')
+    }
+  } else {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result ?? ''))
+      reader.onerror = () => reject(new Error('Не удалось прочитать изображение.'))
+      reader.readAsDataURL(blob)
+    })
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image()
       el.onload = () => resolve(el)
       el.onerror = () => reject(new Error('Не удалось прочитать изображение.'))
-      el.src = url
+      el.src = dataUrl
     })
+    source = img
+    srcWidth = img.naturalWidth
+    srcHeight = img.naturalHeight
+  }
 
-    const scale = Math.min(1, MAX_QR_DIMENSION / Math.max(img.naturalWidth, img.naturalHeight, 1))
-    const width = Math.max(1, Math.round(img.naturalWidth * scale))
-    const height = Math.max(1, Math.round(img.naturalHeight * scale))
+  try {
+    const scale = Math.min(1, MAX_QR_DIMENSION / Math.max(srcWidth, srcHeight, 1))
+    const width = Math.max(1, Math.round(srcWidth * scale))
+    const height = Math.max(1, Math.round(srcHeight * scale))
 
     const canvas = document.createElement('canvas')
     canvas.width = width
@@ -40,7 +68,7 @@ export async function decodeQrFromImageBlob(blob: Blob): Promise<string> {
     if (!ctx) {
       throw new Error('Canvas 2D недоступен для декодирования QR-кода.')
     }
-    ctx.drawImage(img, 0, 0, width, height)
+    ctx.drawImage(source, 0, 0, width, height)
     const imageData = ctx.getImageData(0, 0, width, height)
     const { default: jsQR } = await import('jsqr')
     const decoded = jsQR(imageData.data, width, height, { inversionAttempts: 'attemptBoth' })
@@ -50,6 +78,6 @@ export async function decodeQrFromImageBlob(blob: Blob): Promise<string> {
     }
     return value
   } finally {
-    URL.revokeObjectURL(url)
+    closeBitmap?.()
   }
 }

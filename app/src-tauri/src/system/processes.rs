@@ -247,9 +247,13 @@ mod win {
                         if svc_name.is_empty() {
                             continue;
                         }
-                        let bin_path = query_service_binary(scm, item.lpServiceName)
-                            .and_then(|cmd| extract_service_exe_path(&cmd))
-                            .or_else(|| (pid > 0).then(|| query_process_full_path(pid)).flatten())
+                        let bin_path = (pid > 0)
+                            .then(|| query_process_full_path(pid))
+                            .flatten()
+                            .or_else(|| {
+                                query_service_binary(scm, item.lpServiceName)
+                                    .and_then(|cmd| extract_service_exe_path(&cmd))
+                            })
                             .unwrap_or_default();
                         if bin_path.is_empty() {
                             continue;
@@ -300,7 +304,6 @@ mod win {
                         .cmp(&b.display_name.to_ascii_lowercase())
                 })
         });
-        let _ = null::<c_void>();
         Ok(list)
     }
 

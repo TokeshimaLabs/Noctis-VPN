@@ -41,11 +41,14 @@ pub fn updater_pubkey() -> Option<&'static str> {
         .filter(|s| !s.is_empty())
 }
 
+pub fn parse_allowed_release_url(url: &str) -> Option<Url> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    (parsed.scheme() == "https" && parsed.as_str().starts_with(ALLOWED_RELEASE_URL_PREFIX))
+        .then_some(parsed)
+}
+
 pub fn is_allowed_release_url(url: &str) -> bool {
-    let Ok(parsed) = Url::parse(url) else {
-        return false;
-    };
-    parsed.scheme() == "https" && parsed.as_str().starts_with(ALLOWED_RELEASE_URL_PREFIX)
+    parse_allowed_release_url(url).is_some()
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64, bool)> {
@@ -205,6 +208,7 @@ fn check_github_releases(
 pub async fn check_updates(
     app: &AppHandle,
     is_portable: bool,
+    http_proxy_url: Option<String>,
     socks_proxy_url: Option<String>,
 ) -> Result<UpdateCheckResult, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
@@ -217,7 +221,8 @@ pub async fn check_updates(
                 .endpoints(vec![endpoint])
                 .map_err(|e| format!("Некорректный endpoint апдейтера: {e}"))?
                 .timeout(Duration::from_secs(15));
-            if let Some(ref raw_proxy) = socks_proxy_url {
+            // `tauri-plugin-updater` uses `reqwest` built without the `socks` feature, so pass HTTP CONNECT.
+            if let Some(ref raw_proxy) = http_proxy_url {
                 if let Ok(proxy_url) = Url::parse(raw_proxy) {
                     builder = builder.proxy(proxy_url);
                 }
@@ -268,7 +273,7 @@ pub async fn check_updates(
 pub async fn install_signed_update<F>(
     app: &AppHandle,
     is_portable: bool,
-    socks_proxy_url: Option<String>,
+    http_proxy_url: Option<String>,
     before_install: F,
 ) -> Result<(), String>
 where
@@ -291,7 +296,7 @@ where
         .endpoints(vec![endpoint])
         .map_err(|e| format!("Некорректный endpoint апдейтера: {e}"))?
         .timeout(Duration::from_secs(300));
-    if let Some(ref raw_proxy) = socks_proxy_url {
+    if let Some(ref raw_proxy) = http_proxy_url {
         if let Ok(proxy_url) = Url::parse(raw_proxy) {
             builder = builder.proxy(proxy_url);
         }
@@ -335,11 +340,12 @@ where
 
 /// Opens a verified Noctis GitHub Releases URL in the user's default browser.
 pub fn open_verified_release_url(url: &str) -> Result<(), String> {
-    if !is_allowed_release_url(url) {
+    let Some(parsed) = parse_allowed_release_url(url) else {
         return Err(
             "Открытие разрешено только для официальных ссылок GitHub Releases Noctis.".to_string(),
         );
-    }
+    };
+    let normalized = parsed.as_str();
     #[cfg(windows)]
     {
         use crate::system::{is_elevated, to_wide, windows_dir};
@@ -347,7 +353,7 @@ pub fn open_verified_release_url(url: &str) -> Result<(), String> {
         // user's default browser is never launched with Administrator privileges.
         if is_elevated() {
             std::process::Command::new(windows_dir().join("explorer.exe"))
-                .arg(url)
+                .arg(normalized)
                 .spawn()
                 .map_err(|_| "Не удалось открыть страницу релиза в браузере.".to_string())?;
             return Ok(());
@@ -355,7 +361,7 @@ pub fn open_verified_release_url(url: &str) -> Result<(), String> {
         use std::ptr::null;
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
         let verb = to_wide("open");
-        let target = to_wide(url);
+        let target = to_wide(normalized);
         let res = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),

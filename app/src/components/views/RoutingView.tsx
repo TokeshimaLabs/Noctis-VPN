@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { AlertTriangle, ArrowDown, ArrowUp, Check, Pencil, Plus, Trash2 } from 'lucide-react'
+import { SettingRow } from '@/components/SettingRow'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -94,8 +95,8 @@ export function RoutingView({
         </Button>
       </div>
 
-      <div className="grid grid-cols-12 items-start gap-4">
-        <div className="col-span-4 flex flex-col gap-2">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:col-span-4 lg:flex lg:flex-col">
           {prefs.presets.map((preset) => {
             const active = preset.id === activePreset.id
             return (
@@ -124,7 +125,7 @@ export function RoutingView({
           })}
         </div>
 
-        <div className="col-span-8 flex flex-col gap-4 rounded-xl border border-border bg-card p-4">
+        <div className="flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4 lg:col-span-8">
           <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
             <div className="flex min-w-0 flex-1 flex-col gap-0.5">
               <div className="flex items-center gap-2">
@@ -192,7 +193,7 @@ export function RoutingView({
           {geoIssues.length > 0 ? (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-lg border border-[rgba(248,113,113,0.34)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+              className="flex items-start gap-2 rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
             >
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
               <span>
@@ -203,14 +204,14 @@ export function RoutingView({
             </div>
           ) : null}
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <span className="text-xs text-muted-foreground">DomainStrategy</span>
               <Select
                 value={activePreset.domainStrategy}
                 onValueChange={(val) => onChangeDomainStrategy(val as DomainStrategy)}
               >
-                <SelectTrigger>
+                <SelectTrigger aria-label="DomainStrategy">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -229,7 +230,7 @@ export function RoutingView({
                 value={activePreset.defaultOutbound}
                 onValueChange={(val) => onChangeDefaultOutbound(val as 'proxy' | 'direct')}
               >
-                <SelectTrigger>
+                <SelectTrigger aria-label="Маршрут по умолчанию">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -259,6 +260,7 @@ export function RoutingView({
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2.5">
                       <Switch
+                        aria-label={`Переключить правило ${rule.name}`}
                         checked={rule.enabled}
                         onCheckedChange={(v) => onToggleRule(rule.id, v)}
                       />
@@ -350,55 +352,60 @@ export function RoutingView({
         </div>
       </div>
 
-      <div className="grid grid-cols-3 items-start gap-4 rounded-xl border border-border bg-card p-4">
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="remote-dns" className="text-xs font-medium text-muted-foreground">
-            Remote DNS (всегда через Proxy)
-          </label>
-          <Input
-            id="remote-dns"
-            aria-invalid={Boolean(fieldErrors.remoteDns)}
-            className="font-mono-num"
-            value={remoteDnsDraft}
-            onChange={(e) => onRemoteDnsDraftChange(e.target.value)}
-            onBlur={() => onCommitDns('remoteDns', remoteDnsDraft)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') onCommitDns('remoteDns', remoteDnsDraft)
-              if (e.key === 'Escape') onRevertDns('remoteDns')
-            }}
-          />
-          {fieldErrors.remoteDns ? (
-            <span className="text-xs text-destructive">{fieldErrors.remoteDns}</span>
-          ) : null}
-        </div>
-
-        <div className="flex flex-col gap-1.5">
-          <label htmlFor="direct-dns" className="text-xs font-medium text-muted-foreground">
-            Direct DNS (для прямых доменов)
-          </label>
-          <Input
-            id="direct-dns"
-            aria-invalid={Boolean(fieldErrors.directDns)}
-            className="font-mono-num"
-            value={directDnsDraft}
-            onChange={(e) => onDirectDnsDraftChange(e.target.value)}
-            onBlur={() => onCommitDns('directDns', directDnsDraft)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') onCommitDns('directDns', directDnsDraft)
-              if (e.key === 'Escape') onRevertDns('directDns')
-            }}
-          />
-          {fieldErrors.directDns ? (
-            <span className="text-xs text-destructive">{fieldErrors.directDns}</span>
-          ) : null}
-        </div>
-
-        <div className="flex h-9 items-center justify-between gap-3 pt-5">
-          <div className="flex flex-col">
-            <span className="text-xs font-medium">FakeIP (TUN)</span>
-            <span className="text-xs text-muted-foreground">Сброс DNS-кэша при выходе</span>
+      <div className="flex flex-col gap-3 rounded-xl border border-border bg-card p-4">
+        <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <label htmlFor="remote-dns" className="text-xs font-medium text-muted-foreground">
+              Remote DNS (всегда через Proxy)
+            </label>
+            <Input
+              id="remote-dns"
+              spellCheck={false}
+              aria-invalid={Boolean(fieldErrors.remoteDns)}
+              className="font-mono-num"
+              value={remoteDnsDraft}
+              onChange={(e) => onRemoteDnsDraftChange(e.target.value)}
+              onBlur={() => onCommitDns('remoteDns', remoteDnsDraft)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') onCommitDns('remoteDns', remoteDnsDraft)
+                if (e.key === 'Escape') onRevertDns('remoteDns')
+              }}
+            />
+            {fieldErrors.remoteDns ? (
+              <span className="text-xs text-destructive">{fieldErrors.remoteDns}</span>
+            ) : null}
           </div>
-          <Switch checked={prefs.dns.fakeIp} onCheckedChange={onToggleFakeIp} />
+
+          <div className="flex min-w-0 flex-col gap-1.5">
+            <label htmlFor="direct-dns" className="text-xs font-medium text-muted-foreground">
+              Direct DNS (для прямых доменов)
+            </label>
+            <Input
+              id="direct-dns"
+              spellCheck={false}
+              aria-invalid={Boolean(fieldErrors.directDns)}
+              className="font-mono-num"
+              value={directDnsDraft}
+              onChange={(e) => onDirectDnsDraftChange(e.target.value)}
+              onBlur={() => onCommitDns('directDns', directDnsDraft)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') onCommitDns('directDns', directDnsDraft)
+                if (e.key === 'Escape') onRevertDns('directDns')
+              }}
+            />
+            {fieldErrors.directDns ? (
+              <span className="text-xs text-destructive">{fieldErrors.directDns}</span>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="border-t border-border pt-3">
+          <SettingRow
+            title="FakeIP (TUN)"
+            desc="Виртуальные IP для DNS в TUN; автоматический сброс DNS-кэша при выходе"
+            checked={prefs.dns.fakeIp}
+            onChange={onToggleFakeIp}
+          />
         </div>
       </div>
     </section>

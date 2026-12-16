@@ -42,10 +42,16 @@ export function ConnectView({
 
   useEffect(() => {
     if (!connection.connected) return
+    const syncId = window.setTimeout(() => {
+      setNowSec(Math.floor(Date.now() / 1000))
+    }, 0)
     const id = window.setInterval(() => {
       setNowSec(Math.floor(Date.now() / 1000))
     }, 1000)
-    return () => window.clearInterval(id)
+    return () => {
+      window.clearTimeout(syncId)
+      window.clearInterval(id)
+    }
   }, [connection.connected])
 
   const traffic = connection.connected ? live.traffic : EMPTY_TRAFFIC
@@ -179,10 +185,10 @@ export function ConnectView({
       </div>
 
       <div className="grid grid-cols-3 gap-3">
-        <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
-            <span>Трафик</span>
-            <span className="font-mono-num text-turq-text">
+        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+          <div className="flex items-center justify-between gap-1 text-xs text-muted-foreground">
+            <span className="truncate">Трафик</span>
+            <span className="shrink-0 font-mono-num text-turq-text">
               {formatSpeed(traffic.downBps + traffic.upBps)}
             </span>
           </div>
@@ -201,30 +207,30 @@ export function ConnectView({
               points={sparklinePoints}
             />
           </svg>
-          <div className="flex items-center justify-between font-mono-num text-xs text-muted-foreground">
-            <span>↓ {formatBytes(traffic.totalDown)}</span>
-            <span>↑ {formatBytes(traffic.totalUp)}</span>
+          <div className="flex items-center justify-between gap-1 font-mono-num text-xs text-muted-foreground">
+            <span className="truncate">↓ {formatBytes(traffic.totalDown)}</span>
+            <span className="truncate">↑ {formatBytes(traffic.totalUp)}</span>
           </div>
         </div>
 
-        <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
           <span className="text-xs text-muted-foreground">Маршрутизация</span>
           <span className="truncate text-sm font-medium">{activePreset.name}</span>
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-muted-foreground">
+          <div className="flex items-center justify-between gap-1 text-xs">
+            <span className="truncate text-muted-foreground">
               Правил: {activePreset.rules.filter((r) => r.enabled).length}
             </span>
             <button
               type="button"
               onClick={onGoRouting}
-              className="font-medium text-turq-text hover:underline cursor-pointer"
+              className="shrink-0 font-medium text-turq-text hover:underline cursor-pointer"
             >
               Настроить
             </button>
           </div>
         </div>
 
-        <div className="flex flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
           <span className="text-xs text-muted-foreground">Быстрый импорт</span>
           <span className="text-xs text-muted-foreground">
             URI, подписка или сырой Xray JSON

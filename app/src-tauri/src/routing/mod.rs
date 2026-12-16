@@ -6,7 +6,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use crate::{store::RoutingPreset, XRAY_PINNED_VERSION};
@@ -160,10 +160,7 @@ fn write_geo_meta_atomic(geo_dir: &Path, meta: &GeoMeta) {
 }
 
 fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::system::now_unix_secs()
 }
 
 /// Returns the unix timestamp of the last geo-database install/update from `.geo-meta.json`.
@@ -395,10 +392,13 @@ pub fn normalize_process_rule(raw: &str) -> Option<String> {
         return Some(slashed);
     }
     if !slashed.contains('/') {
-        let stripped = slashed
-            .strip_suffix(".exe")
-            .or_else(|| slashed.strip_suffix(".EXE"))
-            .unwrap_or(&slashed);
+        let stripped = if slashed.len() >= 4
+            && slashed.as_bytes()[slashed.len() - 4..].eq_ignore_ascii_case(b".exe")
+        {
+            &slashed[..slashed.len() - 4]
+        } else {
+            &slashed
+        };
         return (!stripped.is_empty()).then(|| stripped.to_string());
     }
     Some(slashed)
@@ -419,7 +419,10 @@ fn parse_geo_dat_codes(data: &[u8]) -> HashSet<String> {
                 let Some((len, start)) = read_varint(data, pos) else {
                     break;
                 };
-                let end = start.saturating_add(len as usize);
+                let Ok(len_usize) = usize::try_from(len) else {
+                    break;
+                };
+                let end = start.saturating_add(len_usize);
                 if end > data.len() {
                     break;
                 }
@@ -450,7 +453,8 @@ fn extract_entry_country_code(entry: &[u8]) -> Option<String> {
         let wire_type = (tag & 0x7) as u8;
         if field_num == 1 && wire_type == 2 {
             let (len, start) = read_varint(entry, pos)?;
-            let end = start.checked_add(len as usize)?;
+            let len_usize = usize::try_from(len).ok()?;
+            let end = start.checked_add(len_usize)?;
             if end <= entry.len() {
                 return std::str::from_utf8(&entry[start..end])
                     .ok()
@@ -484,8 +488,9 @@ fn skip_field(data: &[u8], pos: usize, wire_type: u8) -> Option<usize> {
         1 => pos.checked_add(8).filter(|&end| end <= data.len()),
         2 => {
             let (len, start) = read_varint(data, pos)?;
+            let len_usize = usize::try_from(len).ok()?;
             start
-                .checked_add(len as usize)
+                .checked_add(len_usize)
                 .filter(|&end| end <= data.len())
         }
         5 => pos.checked_add(4).filter(|&end| end <= data.len()),
@@ -603,5 +608,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handles_malformed_truncated_protobuf_and_case_insensitive_exe() {
+        assert_eq!(
+            normalize_process_rule("Discord.Exe"),
+            Some("Discord".to_string())
+        );
+        assert_eq!(normalize_process_rule("app.ExE"), Some("app".to_string()));
+
+        // Overlong varint, truncated length-delimited field, unknown wire type (7), invalid UTF-8:
+        // parser must terminate cleanly without panicking or OOMing.
+        assert!(parse_geo_dat_codes(&[0xFF; 20]).is_empty());
+        assert!(parse_geo_dat_codes(&[0x0A, 0xFF, 0xFF, 0xFF, 0x01, b'x']).is_empty());
+        assert!(parse_geo_dat_codes(&[0x0F, 0x01, 0x02]).is_empty());
+        assert!(parse_geo_dat_codes(&[0x0A, 0x04, 0x0A, 0x02, 0xFF, 0xFE]).is_empty());
     }
 }

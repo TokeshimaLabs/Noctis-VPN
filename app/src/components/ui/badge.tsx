@@ -10,8 +10,8 @@ const badgeVariants = cva(
         default: 'border-turq-border bg-turq-soft text-turq-text',
         secondary: 'border-border bg-elevated text-foreground',
         muted: 'border-border bg-card text-muted-foreground',
-        warn: 'border-[rgba(251,191,36,0.38)] bg-elevated text-warn',
-        destructive: 'border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] text-destructive',
+        warn: 'border-[var(--warn-border)] bg-elevated text-warn',
+        destructive: 'border-[var(--danger-border)] bg-[var(--danger-soft)] text-destructive',
       },
     },
     defaultVariants: {

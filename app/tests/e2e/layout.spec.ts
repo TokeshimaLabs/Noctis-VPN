@@ -17,56 +17,93 @@ const TABS = [
   { slug: 'logs', label: 'Логи' },
 ] as const
 
+const THEMES = ['dark', 'light'] as const
+
 test.beforeAll(() => {
   fs.mkdirSync(SCREENSHOT_DIR, { recursive: true })
 })
 
-for (const vp of VIEWPORTS) {
-  test(`UI layout & screenshot check at ${vp.name} across all 5 tabs`, async ({ page }) => {
-    const pageErrors: string[] = []
-    const consoleErrors: string[] = []
-    page.on('pageerror', (err) => pageErrors.push(err.message))
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text())
-    })
+for (const theme of THEMES) {
+  for (const vp of VIEWPORTS) {
+    test(`UI layout & screenshot check (${theme}) at ${vp.name} across all 5 tabs`, async ({
+      page,
+    }) => {
+      const pageErrors: string[] = []
+      const consoleErrors: string[] = []
+      page.on('pageerror', (err) => pageErrors.push(err.message))
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text())
+      })
 
-    await page.setViewportSize({ width: vp.width, height: vp.height })
-    await page.goto('/', { waitUntil: 'networkidle' })
-    await expect(page.getByText('Noctis', { exact: true }).first()).toBeVisible()
+      await page.setViewportSize({ width: vp.width, height: vp.height })
+      await page.goto('/', { waitUntil: 'networkidle' })
+      await expect(page.getByText('Noctis', { exact: true }).first()).toBeVisible()
 
-    for (const tab of TABS) {
-      await page.locator('aside nav button', { hasText: tab.label }).first().click()
-      await page.waitForTimeout(150)
+      if (theme === 'light') {
+        await page.getByRole('button', { name: 'Переключить тему' }).click()
+        await expect(page.locator('html')).toHaveClass(/light/)
+        await page.waitForTimeout(100)
+      }
 
-      // No horizontal page overflow at either narrow (800x600) or standard (1040x680) sizes.
-      const overflow = await page.evaluate(() => ({
-        docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-        headerWrapped: Array.from(
-          document.querySelectorAll('header [role="group"] button'),
-        ).some((btn) => btn.getBoundingClientRect().height > 34),
-      }))
-      expect(overflow.docOverflow, `horizontal overflow on ${tab.slug} @ ${vp.name}`).toBe(false)
-      expect(overflow.headerWrapped, `header mode switcher wrapped on ${tab.slug} @ ${vp.name}`).toBe(
-        false,
-      )
+      for (const tab of TABS) {
+        await page.locator('aside nav button', { hasText: tab.label }).first().click()
+        await page.waitForTimeout(150)
 
+        // No horizontal page overflow at either narrow (800x600) or standard (1040x680) sizes.
+        const overflow = await page.evaluate(() => ({
+          docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
+          headerWrapped: Array.from(
+            document.querySelectorAll('header [role="group"] button'),
+          ).some((btn) => btn.getBoundingClientRect().height > 34),
+        }))
+        expect(overflow.docOverflow, `horizontal overflow on ${tab.slug} (${theme}) @ ${vp.name}`).toBe(
+          false,
+        )
+        expect(
+          overflow.headerWrapped,
+          `header mode switcher wrapped on ${tab.slug} (${theme}) @ ${vp.name}`,
+        ).toBe(false)
+
+        await page.screenshot({
+          path: path.join(SCREENSHOT_DIR, `${theme}-${vp.name}-${tab.slug}.png`),
+          fullPage: false,
+        })
+      }
+
+      // Verify Settings footer & encrypted backup modal stay clean without overflow.
+      await page.locator('aside nav button', { hasText: 'Настройки' }).first().click()
+      await page.getByRole('button', { name: 'Проверить обновления' }).click()
+      await expect(page.getByText('Проверка обновлений')).toBeVisible()
+      await page.getByRole('button', { name: 'Закрыть' }).first().click()
+      await page.locator('main section').evaluate((el) => {
+        el.scrollTop = el.scrollHeight
+      })
+      await page.waitForTimeout(100)
       await page.screenshot({
-        path: path.join(SCREENSHOT_DIR, `${vp.name}-${tab.slug}.png`),
+        path: path.join(SCREENSHOT_DIR, `${theme}-${vp.name}-settings-footer.png`),
         fullPage: false,
       })
-    }
+      await page.getByRole('button', { name: 'Резервная копия' }).click()
+      await expect(page.getByText('Зашифрованная резервная копия')).toBeVisible()
+      await page.screenshot({
+        path: path.join(SCREENSHOT_DIR, `${theme}-${vp.name}-backup-dialog.png`),
+        fullPage: false,
+      })
+      await page.getByRole('button', { name: 'Закрыть' }).first().click()
 
-    // Verify encrypted backup modal opens and stays within viewport without overflow.
-    await page.locator('aside nav button', { hasText: 'Настройки' }).first().click()
-    await page.getByRole('button', { name: 'Резервная копия' }).click()
-    await expect(page.getByText('Зашифрованная резервная копия')).toBeVisible()
-    await page.screenshot({
-      path: path.join(SCREENSHOT_DIR, `${vp.name}-backup-dialog.png`),
-      fullPage: false,
+      // Verify Import modal and Routing Rule modal render cleanly without overflow.
+      await page.locator('aside button', { hasText: 'Вставить конфиг' }).click()
+      await expect(page.getByText('Вставить конфиг или подписку')).toBeVisible()
+      await page.getByRole('button', { name: 'Отмена' }).click()
+
+      await page.locator('aside nav button', { hasText: 'Маршруты и DNS' }).first().click()
+      await page.getByRole('button', { name: 'Правило', exact: true }).click()
+      await expect(page.getByText('Новое правило маршрутизации')).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Сохранить правило' })).toBeDisabled()
+      await page.getByRole('button', { name: 'Отмена' }).click()
+
+      expect(pageErrors, `uncaught page errors (${theme}) @ ${vp.name}`).toEqual([])
+      expect(consoleErrors, `console errors (${theme}) @ ${vp.name}`).toEqual([])
     })
-    await page.getByRole('button', { name: 'Закрыть' }).first().click()
-
-    expect(pageErrors, `uncaught page errors @ ${vp.name}`).toEqual([])
-    expect(consoleErrors, `console errors @ ${vp.name}`).toEqual([])
-  })
+  }
 }

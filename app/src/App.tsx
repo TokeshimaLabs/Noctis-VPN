@@ -158,7 +158,16 @@ export default function App() {
   const dirtyRef = useRef(false)
   const saveSeqRef = useRef(0)
   const saveTimerRef = useRef<number | null>(null)
+  const inFlightSaveRef = useRef<Promise<void> | null>(null)
   const latestPrefsRef = useRef(prefs)
+  const latestReadOnlyRef = useRef(appInfo.readOnly)
+  const latestActiveServerIdRef = useRef(activeServerId)
+  const latestServerFilterRef = useRef(serverFilter)
+  const latestServerSearchRef = useRef(serverSearch)
+  const latestSortByPingRef = useRef(sortByPing)
+  const selectSeqRef = useRef(0)
+  const qrSeqRef = useRef(0)
+  const diagSeqRef = useRef(0)
 
   // String drafts for validated inputs (commit onBlur/Enter, revert on Escape)
   const [socksDraft, setSocksDraft] = useState(String(DEFAULT_PREFS.socksPort))
@@ -329,9 +338,23 @@ export default function App() {
     latestPrefsRef.current = prefs
   }, [prefs])
 
-  // Debounced preferences persistence with monotonic sequence guard against out-of-order responses
   useEffect(() => {
-    if (!ready || !dirtyRef.current) return
+    latestReadOnlyRef.current = appInfo.readOnly
+  }, [appInfo.readOnly])
+
+  useEffect(() => {
+    latestActiveServerIdRef.current = activeServerId
+  }, [activeServerId])
+
+  useEffect(() => {
+    latestServerFilterRef.current = serverFilter
+    latestServerSearchRef.current = serverSearch
+    latestSortByPingRef.current = sortByPing
+  }, [serverFilter, serverSearch, sortByPing])
+
+  // Debounced preferences persistence with monotonic sequence guard and in-flight tracking
+  useEffect(() => {
+    if (!ready || !dirtyRef.current || appInfo.readOnly) return
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
     }
@@ -339,7 +362,7 @@ export default function App() {
       saveTimerRef.current = null
       dirtyRef.current = false
       const seq = ++saveSeqRef.current
-      void savePreferences(prefs)
+      const p = savePreferences(prefs)
         .then((nextConn) => {
           if (seq !== saveSeqRef.current) return
           setBannerError(nextConn.error ?? null)
@@ -353,6 +376,12 @@ export default function App() {
           dirtyRef.current = true
           setBannerError(extractErr(err))
         })
+        .finally(() => {
+          if (inFlightSaveRef.current === p) {
+            inFlightSaveRef.current = null
+          }
+        })
+      inFlightSaveRef.current = p
     }, 300)
     saveTimerRef.current = timer
     return () => {
@@ -361,11 +390,11 @@ export default function App() {
         saveTimerRef.current = null
       }
     }
-  }, [ready, prefs])
+  }, [ready, prefs, appInfo.readOnly])
 
   useEffect(() => {
     const flushOnExit = () => {
-      if (dirtyRef.current) {
+      if (dirtyRef.current && !latestReadOnlyRef.current) {
         dirtyRef.current = false
         void savePreferences(latestPrefsRef.current).catch(() => {})
       }
@@ -394,11 +423,13 @@ export default function App() {
     return () => mq.removeEventListener('change', onChange)
   }, [prefs.theme])
 
-  // Silent one-shot update check on startup when autoCheckUpdates is enabled
+  // Silent one-shot update check on startup when autoCheckUpdates is enabled.
+  // Mark the one-shot ref INSIDE the timer so React 19 StrictMode cleanup never cancels it forever.
   useEffect(() => {
     if (!ready || !prefs.autoCheckUpdates || autoCheckedUpdatesRef.current) return
-    autoCheckedUpdatesRef.current = true
     const timer = window.setTimeout(() => {
+      if (autoCheckedUpdatesRef.current) return
+      autoCheckedUpdatesRef.current = true
       void checkForUpdates()
         .then((res) => {
           setUpdateResult(res)
@@ -415,10 +446,11 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [ready, prefs.autoCheckUpdates])
 
-  // Global Ctrl+V shortcut to open quick import with clipboard content
+  // Global Ctrl+V shortcut (uses physical `KeyV` so it works on Russian and all keyboard layouts)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'v') return
+      if (latestReadOnlyRef.current) return
+      if (!(e.ctrlKey || e.metaKey) || e.code !== 'KeyV') return
       if (
         importOpen ||
         subOpen ||
@@ -476,14 +508,20 @@ export default function App() {
   useEffect(() => {
     if (!ready || !activePreset) return
     let cancelled = false
+    const presetId = activePreset.id
     const timer = window.setTimeout(() => {
-      void validatePresetGeo(activePreset.id)
-        .then((issues) => {
+      void (async () => {
+        if (inFlightSaveRef.current) {
+          await inFlightSaveRef.current
+        }
+        if (cancelled) return
+        try {
+          const issues = await validatePresetGeo(presetId)
           if (!cancelled) setGeoIssues(issues)
-        })
-        .catch(() => {
+        } catch {
           if (!cancelled) setGeoIssues([])
-        })
+        }
+      })()
     }, 350)
     return () => {
       cancelled = true
@@ -520,6 +558,12 @@ export default function App() {
   }, [procCandidates, procKindFilter, procSearch])
 
   function updatePrefs(updater: (prev: Preferences) => Preferences) {
+    if (latestReadOnlyRef.current) {
+      setBannerError(
+        'Сохранение отключено: файл настроек открыт в режиме только для чтения.',
+      )
+      return
+    }
     dirtyRef.current = true
     setPrefs(updater)
   }
@@ -533,15 +577,32 @@ export default function App() {
   }
 
   function commitPort(field: 'socksPort' | 'httpPort', raw: string) {
-    const other = field === 'socksPort' ? prefs.httpPort : prefs.socksPort
-    const res = validatePort(raw, other)
+    const otherField = field === 'socksPort' ? 'httpPort' : 'socksPort'
+    const otherVal = prefs[otherField]
+    const res = validatePort(raw, otherVal)
     if (!res.ok) {
       setFieldErrors((prev) => ({ ...prev, [field]: res.error }))
       return
     }
-    clearFieldError('socksPort', 'httpPort')
+    clearFieldError(field)
+    const nextPrefsUpdate: Partial<Preferences> = {}
     if (prefs[field] !== res.value) {
-      updatePrefs((prev) => ({ ...prev, [field]: res.value }))
+      nextPrefsUpdate[field] = res.value
+    }
+    // If the sibling port previously failed due to collision and its current draft is now valid
+    // against our new port, commit it as well so the displayed value never diverges from saved prefs.
+    if (fieldErrors[otherField]) {
+      const otherDraft = otherField === 'socksPort' ? socksDraft : httpDraft
+      const otherRes = validatePort(otherDraft, res.value)
+      if (otherRes.ok) {
+        clearFieldError(otherField)
+        if (prefs[otherField] !== otherRes.value) {
+          nextPrefsUpdate[otherField] = otherRes.value
+        }
+      }
+    }
+    if (Object.keys(nextPrefsUpdate).length > 0) {
+      updatePrefs((prev) => ({ ...prev, ...nextPrefsUpdate }))
     }
   }
 
@@ -596,6 +657,10 @@ export default function App() {
   function cycleTheme() {
     const order: ThemeMode[] = ['dark', 'light', 'system']
     const next = order[(order.indexOf(prefs.theme) + 1) % order.length]
+    if (latestReadOnlyRef.current) {
+      setPrefs((prev) => ({ ...prev, theme: next }))
+      return
+    }
     updatePrefs((prev) => ({ ...prev, theme: next }))
   }
 
@@ -609,23 +674,42 @@ export default function App() {
   }
 
   async function flushDirtyPrefs() {
+    if (latestReadOnlyRef.current) return
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = null
     }
+    if (inFlightSaveRef.current) {
+      await inFlightSaveRef.current
+    }
     if (!dirtyRef.current) return
     dirtyRef.current = false
-    saveSeqRef.current += 1
-    try {
-      const nextConn = await savePreferences(latestPrefsRef.current)
-      setBannerError(nextConn.error ?? null)
-      setConnection(nextConn)
-      if (nextConn.needsElevatedTaskRemoval) {
-        setTaskDeleteOpen(true)
+    const seq = ++saveSeqRef.current
+    const run = (async () => {
+      try {
+        const nextConn = await savePreferences(latestPrefsRef.current)
+        if (seq === saveSeqRef.current) {
+          setBannerError(nextConn.error ?? null)
+          setConnection(nextConn)
+          if (nextConn.needsElevatedTaskRemoval) {
+            setTaskDeleteOpen(true)
+          }
+        }
+      } catch (err) {
+        if (seq === saveSeqRef.current) {
+          dirtyRef.current = true
+        }
+        throw err
       }
-    } catch (err) {
-      dirtyRef.current = true
-      throw err
+    })()
+    const tracked = run.catch(() => {})
+    inFlightSaveRef.current = tracked
+    try {
+      await run
+    } finally {
+      if (inFlightSaveRef.current === tracked) {
+        inFlightSaveRef.current = null
+      }
     }
   }
 
@@ -670,17 +754,23 @@ export default function App() {
   }
 
   async function handleOpenDiagnostics() {
+    const req = ++diagSeqRef.current
     setDiagOpen(true)
+    setDiagPreview(null)
     setDiagLoading(true)
     setDiagResult(null)
     setDiagError(null)
     try {
       const preview = await previewDiagnosticsArchive()
+      if (req !== diagSeqRef.current) return
       setDiagPreview(preview)
     } catch (err) {
+      if (req !== diagSeqRef.current) return
       setDiagError(extractErr(err))
     } finally {
-      setDiagLoading(false)
+      if (req === diagSeqRef.current) {
+        setDiagLoading(false)
+      }
     }
   }
 
@@ -773,6 +863,7 @@ export default function App() {
     setBannerError(null)
     try {
       await flushDirtyPrefs()
+      saveSeqRef.current += 1
       if (connection.connected) {
         const next = await disconnectCore()
         setConnection(next)
@@ -802,6 +893,7 @@ export default function App() {
 
   async function handleReleaseKillSwitch() {
     try {
+      saveSeqRef.current += 1
       const next = await disconnectCore()
       setConnection(next)
       setBannerError(null)
@@ -812,13 +904,19 @@ export default function App() {
   }
 
   async function handleSelectServer(id: string): Promise<boolean> {
+    const prevId = latestActiveServerIdRef.current
+    const req = ++selectSeqRef.current
+    saveSeqRef.current += 1
     setActiveServerId(id)
     try {
       const next = await selectServer(id)
+      if (req !== selectSeqRef.current) return false
       setConnection(next)
       setBannerError(null)
       return true
     } catch (err) {
+      if (req !== selectSeqRef.current) return false
+      setActiveServerId(prevId)
       setBannerError(extractErr(err))
       return false
     }
@@ -997,7 +1095,13 @@ export default function App() {
     setBackupFeedback(null)
     try {
       const boot = await importEncryptedBackup(backupImportRaw, backupPassword)
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+      saveSeqRef.current += 1
       dirtyRef.current = false
+      setFieldErrors({})
       setAppInfo(boot.info)
       setPrefs(boot.prefs)
       setServers(boot.servers)
@@ -1031,55 +1135,64 @@ export default function App() {
     }
   }
 
-  const handleAddDomainFromLog = useCallback(
-    (domain: string, action: 'proxy' | 'direct') => {
-      const token = `domain:${domain}`
-      const ruleName = action === 'proxy' ? 'Из логов (Proxy)' : 'Из логов (Direct)'
-      const cur = latestPrefsRef.current
-      const presetName =
-        (cur.presets.find((p) => p.id === cur.activePresetId) ?? cur.presets[0])?.name ??
-        'текущий пресет'
-      dirtyRef.current = true
-      setPrefs((prev) => {
-        const curPreset = prev.presets.find((p) => p.id === prev.activePresetId) ?? prev.presets[0]
-        if (!curPreset) return prev
-        return {
-          ...prev,
-          presets: prev.presets.map((p) => {
-            if (p.id !== curPreset.id) return p
-            const idx = p.rules.findIndex((r) => r.name === ruleName && r.action === action)
-            if (idx >= 0) {
-              const existing = p.rules[idx]
-              if (existing.domains.includes(token)) return p
-              const nextRules = p.rules.map((r, i) =>
-                i === idx ? { ...r, enabled: true, domains: [...r.domains, token] } : r,
-              )
-              return { ...p, rules: nextRules }
-            }
-            return {
-              ...p,
-              rules: [
-                {
-                  id: `rule-log-${action}-${Date.now()}`,
-                  name: ruleName,
-                  action,
-                  enabled: true,
-                  domains: [token],
-                  ips: [],
-                  processes: [],
-                },
-                ...p.rules,
-              ],
-            }
-          }),
-        }
-      })
+  const handleAddDomainFromLog = useCallback((domain: string, action: 'proxy' | 'direct') => {
+    if (latestReadOnlyRef.current) {
+      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      return
+    }
+    const token = `domain:${domain}`
+    const ruleName = action === 'proxy' ? 'Из логов (Proxy)' : 'Из логов (Direct)'
+    const cur = latestPrefsRef.current
+    const curPreset = cur.presets.find((p) => p.id === cur.activePresetId) ?? cur.presets[0]
+    if (!curPreset) return
+    const existingRule = curPreset.rules.find((r) => r.name === ruleName && r.action === action)
+    if (existingRule && existingRule.enabled && existingRule.domains.includes(token)) {
       setStatusMessage(
-        `Домен ${domain} добавлен в «${presetName}» (${action === 'proxy' ? 'Proxy' : 'Direct'}).`,
+        `Домен ${domain} уже есть в «${curPreset.name}» (${action === 'proxy' ? 'Proxy' : 'Direct'}).`,
       )
-    },
-    [],
-  )
+      return
+    }
+    dirtyRef.current = true
+    setPrefs((prev) => {
+      const preset = prev.presets.find((p) => p.id === prev.activePresetId) ?? prev.presets[0]
+      if (!preset) return prev
+      return {
+        ...prev,
+        presets: prev.presets.map((p) => {
+          if (p.id !== preset.id) return p
+          const idx = p.rules.findIndex((r) => r.name === ruleName && r.action === action)
+          if (idx >= 0) {
+            const existing = p.rules[idx]
+            const domains = existing.domains.includes(token)
+              ? existing.domains
+              : [...existing.domains, token]
+            const nextRules = p.rules.map((r, i) =>
+              i === idx ? { ...r, enabled: true, domains } : r,
+            )
+            return { ...p, rules: nextRules }
+          }
+          return {
+            ...p,
+            rules: [
+              {
+                id: `rule-log-${action}-${Date.now()}`,
+                name: ruleName,
+                action,
+                enabled: true,
+                domains: [token],
+                ips: [],
+                processes: [],
+              },
+              ...p.rules,
+            ],
+          }
+        }),
+      }
+    })
+    setStatusMessage(
+      `Домен ${domain} добавлен в «${curPreset.name}» (${action === 'proxy' ? 'Proxy' : 'Direct'}).`,
+    )
+  }, [])
 
   async function handleDeleteSubscription(id: string) {
     try {
@@ -1116,6 +1229,7 @@ export default function App() {
   }
 
   async function handleShowServerQr(srv: ServerView) {
+    const req = ++qrSeqRef.current
     setQrServerName(srv.name)
     setQrUri('')
     setQrDataUrl(null)
@@ -1123,11 +1237,14 @@ export default function App() {
     setQrModalOpen(true)
     try {
       const exported = await exportServerUri(srv.id)
+      if (req !== qrSeqRef.current) return
       setQrUri(exported.uri)
       setQrWarning(exported.warning)
       const dataUrl = await generateQrDataUrl(exported.uri)
+      if (req !== qrSeqRef.current) return
       setQrDataUrl(dataUrl)
     } catch (err) {
+      if (req !== qrSeqRef.current) return
       setQrModalOpen(false)
       setBannerError(extractErr(err))
     }
@@ -1152,7 +1269,12 @@ export default function App() {
       try {
         const updated = await testAllDelays()
         setServers(updated)
-        const nextFiltered = filterAndSortServers(updated, serverFilter, serverSearch, sortByPing)
+        const nextFiltered = filterAndSortServers(
+          updated,
+          latestServerFilterRef.current,
+          latestServerSearchRef.current,
+          latestSortByPingRef.current,
+        )
         candidate = pickFastestServer(nextFiltered)
       } catch (err) {
         setBannerError(extractErr(err))
@@ -1192,8 +1314,11 @@ export default function App() {
     try {
       await flushDirtyPrefs()
       const report = await updateGeoFiles()
-      if (activePreset) {
-        const activeIssues = await validatePresetGeo(activePreset.id)
+      const latestPreset =
+        latestPrefsRef.current.presets.find((p) => p.id === latestPrefsRef.current.activePresetId) ??
+        latestPrefsRef.current.presets[0]
+      if (latestPreset) {
+        const activeIssues = await validatePresetGeo(latestPreset.id)
         setGeoIssues(activeIssues)
       }
       if (report.presetReports.length > 0) {
@@ -1304,9 +1429,14 @@ export default function App() {
   function saveDraftRule() {
     const domains = splitUniqueTokens(draftDomains)
     const ips = splitUniqueTokens(draftIps)
-    if (domains.length === 0 && ips.length === 0 && draftProcesses.length === 0) return
+    const pendingProc = draftProcInput.trim()
+    const processes =
+      pendingProc && !draftProcesses.includes(pendingProc)
+        ? [...draftProcesses, pendingProc]
+        : draftProcesses
+    if (domains.length === 0 && ips.length === 0 && processes.length === 0) return
 
-    const resolvedName = draftRuleName.trim() || domains[0] || ips[0] || draftProcesses[0]
+    const resolvedName = draftRuleName.trim() || domains[0] || ips[0] || processes[0]
     if (editingRuleId) {
       updatePrefs((prev) => ({
         ...prev,
@@ -1322,7 +1452,7 @@ export default function App() {
                         action: draftRuleAction,
                         domains,
                         ips,
-                        processes: draftProcesses,
+                        processes,
                       }
                     : r,
                 ),
@@ -1338,7 +1468,7 @@ export default function App() {
         enabled: true,
         domains,
         ips,
-        processes: draftProcesses,
+        processes,
       }
       updatePrefs((prev) => ({
         ...prev,
@@ -1352,6 +1482,7 @@ export default function App() {
     setDraftDomains('')
     setDraftIps('')
     setDraftProcesses([])
+    setDraftProcInput('')
     setRuleModalOpen(false)
   }
 
@@ -1437,6 +1568,7 @@ export default function App() {
               <button
                 key={id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => setTab(id)}
                 className={cn(
                   'btn-tactile flex h-9 items-center gap-2.5 rounded-lg px-3 text-left text-sm font-medium cursor-pointer',
@@ -1506,17 +1638,17 @@ export default function App() {
                 Нет ответа
               </Badge>
             ) : null}
-            <Badge variant="muted" className="hidden sm:inline-flex">
+            <Badge variant="muted" className="hidden lg:inline-flex">
               {displayVersion}
               {appInfo.isPortable ? ' · Portable' : ''}
             </Badge>
             {appInfo.isElevated ? (
-              <Badge variant="default" className="hidden md:inline-flex">
+              <Badge variant="default" className="hidden lg:inline-flex">
                 Admin
               </Badge>
             ) : null}
             {connection.killSwitchActive ? (
-              <Badge variant="destructive" className="hidden md:inline-flex">
+              <Badge variant="destructive" className="hidden sm:inline-flex">
                 Kill Switch
               </Badge>
             ) : null}
@@ -1539,6 +1671,7 @@ export default function App() {
                 <button
                   key={mode}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setProxyMode(mode)}
                   className={cn(
                     'h-7 whitespace-nowrap rounded-md px-2.5 font-medium transition-colors cursor-pointer',
@@ -1554,14 +1687,18 @@ export default function App() {
           </div>
         </header>
 
-        {appInfo.startupWarning || bannerError ? (
+        {appInfo.readOnly || appInfo.startupWarning || bannerError ? (
           <div
             role="alert"
-            className="flex items-start justify-between gap-2.5 border-b border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] px-5 py-2.5 text-xs text-destructive"
+            className="flex items-start justify-between gap-2.5 border-b border-[var(--danger-border)] bg-[var(--danger-soft)] px-5 py-2.5 text-xs text-destructive"
           >
             <div className="flex items-start gap-2">
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <span>{bannerError ?? appInfo.startupWarning}</span>
+              <span>
+                {bannerError ??
+                  appInfo.startupWarning ??
+                  'Файл настроек открыт в режиме только для чтения — изменения не сохраняются на диск.'}
+              </span>
             </div>
             {bannerError ? (
               <button
@@ -1779,7 +1916,13 @@ export default function App() {
         importText={importText}
         importFeedback={importFeedback}
         importing={importing}
-        onImportOpenChange={setImportOpen}
+        onImportOpenChange={(open) => {
+          setImportOpen(open)
+          if (!open) {
+            setImportText('')
+            setImportFeedback(null)
+          }
+        }}
         onImportTextChange={setImportText}
         onImportQrFile={(blob) => void handleImportQrFile(blob)}
         onImportSubmit={() => void handleImportSubmit()}
@@ -1788,7 +1931,15 @@ export default function App() {
         qrUri={qrUri}
         qrDataUrl={qrDataUrl}
         qrWarning={qrWarning}
-        onQrModalOpenChange={setQrModalOpen}
+        onQrModalOpenChange={(open) => {
+          setQrModalOpen(open)
+          if (!open) {
+            qrSeqRef.current += 1
+            setQrUri('')
+            setQrDataUrl(null)
+            setQrWarning(null)
+          }
+        }}
         onCopyQrUri={() => void handleCopyQrUri()}
         subOpen={subOpen}
         subName={subName}
@@ -1798,7 +1949,15 @@ export default function App() {
         subCustomUa={subCustomUa}
         subSubmitting={subSubmitting}
         subFeedback={subFeedback}
-        onSubOpenChange={setSubOpen}
+        onSubOpenChange={(open) => {
+          setSubOpen(open)
+          if (!open) {
+            setSubName('')
+            setSubUrl('')
+            setSubCustomUa('')
+            setSubFeedback(null)
+          }
+        }}
         onSubNameChange={setSubName}
         onSubUrlChange={setSubUrl}
         onSubViaTunnelChange={setSubViaTunnel}
@@ -1814,9 +1973,21 @@ export default function App() {
         backupBusy={backupBusy}
         backupExportResult={backupExportResult}
         backupFeedback={backupFeedback}
-        onBackupOpenChange={setBackupOpen}
+        onBackupOpenChange={(open) => {
+          setBackupOpen(open)
+          if (!open) {
+            setBackupPassword('')
+            setBackupPasswordConfirm('')
+            setBackupImportRaw('')
+            setBackupImportFileName(null)
+            setBackupFeedback(null)
+            setBackupExportResult(null)
+          }
+        }}
         onBackupTabChange={(t) => {
           setBackupTab(t)
+          setBackupPassword('')
+          setBackupPasswordConfirm('')
           setBackupFeedback(null)
           setBackupExportResult(null)
         }}
@@ -1826,6 +1997,11 @@ export default function App() {
           setBackupImportFileName(name)
           setBackupImportRaw(content)
           setBackupFeedback(null)
+        }}
+        onBackupFileError={(msg) => {
+          setBackupImportFileName(null)
+          setBackupImportRaw('')
+          setBackupFeedback(msg)
         }}
         onBackupExport={() => void handleExportBackup()}
         onBackupImport={() => void handleImportBackup()}

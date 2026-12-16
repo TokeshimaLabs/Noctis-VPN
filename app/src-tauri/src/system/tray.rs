@@ -18,14 +18,6 @@ const MENU_QUIT: &str = "quit";
 const MENU_SRV_PREFIX: &str = "srv:";
 const MAX_TRAY_SERVERS: usize = 15;
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TraySyncPayload {
-    subscriptions: Vec<SubscriptionView>,
-    servers: Vec<ServerView>,
-    active_server_id: Option<String>,
-}
-
 /// Reads `SystemUsesLightTheme` from Windows registry so the tray icon contrast always matches
 /// the Windows taskbar (independent of the app's own window theme).
 pub fn system_taskbar_uses_light_theme() -> bool {
@@ -113,10 +105,6 @@ pub fn render_tray_icon_rgba_state(
     }
 
     (buf, SIZE, SIZE)
-}
-
-pub fn render_tray_icon_rgba(light_taskbar: bool, connected: bool) -> (Vec<u8>, u32, u32) {
-    render_tray_icon_rgba_state(light_taskbar, connected, false)
 }
 
 type TrayServerEntry = (String, String, Option<i32>);
@@ -249,7 +237,7 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                         if !state.read_only {
                             let _ = state.store.save(&guard);
                         }
-                        TraySyncPayload {
+                        crate::SubscriptionsUpdatedEvent {
                             subscriptions: guard
                                 .subscriptions
                                 .iter()
@@ -262,14 +250,9 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                     let _ = handle.emit("subscriptions-updated", synced);
                     if was_connected {
                         if let Err(err) = crate::commands::connect_blocking(&handle, &state) {
-                            let _ = handle.emit(
-                                "connection-state",
-                                crate::xray::runner::ConnectionStatus {
-                                    connected: false,
-                                    error: Some(err),
-                                    ..Default::default()
-                                },
-                            );
+                            let mut st = state.xray.status();
+                            st.error = Some(err);
+                            let _ = handle.emit("connection-state", &st);
                         }
                     } else {
                         refresh_tray_status(&handle, false, None, false);
@@ -288,14 +271,9 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                         } else {
                             let result = crate::commands::connect_blocking(&handle, &state);
                             if let Err(err) = result {
-                                let _ = handle.emit(
-                                    "connection-state",
-                                    crate::xray::runner::ConnectionStatus {
-                                        connected: false,
-                                        error: Some(err),
-                                        ..Default::default()
-                                    },
-                                );
+                                let mut st = state.xray.status();
+                                st.error = Some(err);
+                                let _ = handle.emit("connection-state", &st);
                             }
                         }
                     });
@@ -366,10 +344,10 @@ mod tests {
 
     #[test]
     fn renders_all_four_distinct_tray_icon_variants() {
-        let (dark_off, w, h) = render_tray_icon_rgba(false, false);
-        let (dark_on, _, _) = render_tray_icon_rgba(false, true);
-        let (light_off, _, _) = render_tray_icon_rgba(true, false);
-        let (light_on, _, _) = render_tray_icon_rgba(true, true);
+        let (dark_off, w, h) = render_tray_icon_rgba_state(false, false, false);
+        let (dark_on, _, _) = render_tray_icon_rgba_state(false, true, false);
+        let (light_off, _, _) = render_tray_icon_rgba_state(true, false, false);
+        let (light_on, _, _) = render_tray_icon_rgba_state(true, true, false);
         let (degraded, _, _) = render_tray_icon_rgba_state(false, true, true);
 
         assert_eq!((w, h), (32, 32));

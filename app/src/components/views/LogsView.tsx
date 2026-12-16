@@ -107,10 +107,16 @@ export function LogsView({
             Переключение режима Debug перезапустит ядро Xray с уровнем логирования debug.
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2 text-xs">
-            <span className="text-muted-foreground">Режим Debug</span>
-            <Switch checked={debugMode} onCheckedChange={onToggleDebugMode} />
+            <label htmlFor="logs-debug-switch" className="cursor-pointer text-muted-foreground">
+              Режим Debug
+            </label>
+            <Switch
+              id="logs-debug-switch"
+              checked={debugMode}
+              onCheckedChange={onToggleDebugMode}
+            />
           </div>
           <Button variant="outline" size="sm" onClick={onClearLogs}>
             Очистить
@@ -122,7 +128,7 @@ export function LogsView({
         </div>
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         {(['ALL', 'INFO', 'WARN', 'ERROR', 'DEBUG'] as const).map((lvl) => (
           <button
             key={lvl}

@@ -7,10 +7,7 @@ pub use subscriptions::*;
 pub use system_ops::*;
 
 use serde::Serialize;
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
@@ -110,10 +107,7 @@ pub(crate) fn ensure_writable(read_only: bool) -> Result<(), String> {
 }
 
 pub(crate) fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::system::now_unix_secs()
 }
 
 fn core_prefs_changed(old: &Preferences, new: &Preferences) -> bool {
@@ -191,6 +185,7 @@ pub async fn save_preferences(
     let res_dir = app.path().resource_dir().ok();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let mut _connecting_guard = None;
         let (should_restart, sync_auto, flush_fakeip, active_server, active_preset, my_gen) = {
             let mut guard = settings_arc
                 .lock()
@@ -208,6 +203,9 @@ pub async fn save_preferences(
 
             let active_or_connecting = xray.status().connected || xray.is_connecting();
             if active_or_connecting && changed {
+                // Keep `is_connecting() == true` across `sync_autostart` and geo validation so a
+                // concurrent `select_server` cannot miss our pending restart.
+                _connecting_guard = Some(xray.begin_connecting());
                 let gen_val = xray.bump_generation();
                 let srv = guard
                     .active_server_id

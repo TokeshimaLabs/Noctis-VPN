@@ -16,12 +16,6 @@ fn normalize_win_path(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// Fast path filter: verifies `exe` sits inside authoritative Windows Program Files roots
-/// (queried via `SHGetKnownFolderPath`, never trusting spoofable `HKCU\Environment` vars).
-pub fn is_exe_path_under_program_files(exe: &Path) -> bool {
-    matching_program_files_root(exe).is_some()
-}
-
 /// Returns `true` only when `exe` is inside Program Files AND the actual Windows owner + DACL
 /// on `exe`, every ancestor directory up to the Program Files root, and colocated `xray.exe` /
 /// `wintun.dll` (when present) block write/modify/delete for non-admin principals.
@@ -50,7 +44,12 @@ pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
     }
 
     // Also verify elevated sidecar binaries in the install directory if present.
-    for sidecar in ["xray.exe", "wintun.dll"] {
+    for sidecar in [
+        "xray.exe",
+        "xray-x86_64-pc-windows-msvc.exe",
+        "binaries\\xray-x86_64-pc-windows-msvc.exe",
+        "wintun.dll",
+    ] {
         let p = install_dir.join(sidecar);
         if p.exists() && !win::is_path_dacl_protected(&p) {
             return false;
@@ -90,21 +89,36 @@ pub fn check_uac_elevation_safety(exe: &Path, data_dir: &Path) -> Option<String>
     }
 }
 
-fn has_reparse_point_in_paths(exe: &Path, data_dir: &Path) -> bool {
-    if win::is_reparse_point(exe) || win::is_reparse_point(data_dir) {
-        return true;
-    }
-    if let Some(dir) = exe.parent() {
-        if win::is_reparse_point(dir) {
-            return true;
+fn has_reparse_point_in_ancestors(path: &Path) -> bool {
+    for anc in path.ancestors() {
+        // Stop before the volume root (e.g. `C:\`) which cannot be replaced by an unprivileged user.
+        if anc.parent().is_none() {
+            break;
         }
-    }
-    if let Some(parent) = data_dir.parent() {
-        if win::is_reparse_point(parent) {
+        if win::is_reparse_point(anc) {
             return true;
         }
     }
     false
+}
+
+/// Checks whether `data_dir`, any of its non-root ancestors, or its runtime subdirectories
+/// (`geo`, `backups`, `diagnostics`) is an NTFS reparse point (junction/symlink).
+pub fn has_reparse_point_in_data_dir(data_dir: &Path) -> bool {
+    if has_reparse_point_in_ancestors(data_dir) {
+        return true;
+    }
+    for sub in ["geo", "backups", "diagnostics"] {
+        let child = data_dir.join(sub);
+        if child.exists() && win::is_reparse_point(&child) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_reparse_point_in_paths(exe: &Path, data_dir: &Path) -> bool {
+    has_reparse_point_in_ancestors(exe) || has_reparse_point_in_data_dir(data_dir)
 }
 
 fn is_exe_and_sidecars_dacl_protected(exe: &Path) -> bool {
@@ -114,10 +128,22 @@ fn is_exe_and_sidecars_dacl_protected(exe: &Path) -> bool {
     let Some(install_dir) = exe.parent() else {
         return false;
     };
-    if !win::is_path_dacl_protected(install_dir) {
-        return false;
+    // Every non-root ancestor directory must be DACL-protected so an unprivileged user
+    // cannot rename a parent folder and swap the elevated executable.
+    for anc in install_dir.ancestors() {
+        if anc.parent().is_none() {
+            break;
+        }
+        if !win::is_path_dacl_protected(anc) {
+            return false;
+        }
     }
-    for sidecar in ["xray.exe", "wintun.dll"] {
+    for sidecar in [
+        "xray.exe",
+        "xray-x86_64-pc-windows-msvc.exe",
+        "binaries\\xray-x86_64-pc-windows-msvc.exe",
+        "wintun.dll",
+    ] {
         let p = install_dir.join(sidecar);
         if p.exists() && !win::is_path_dacl_protected(&p) {
             return false;
@@ -777,18 +803,18 @@ mod tests {
 
     #[test]
     fn allows_elevated_task_only_for_program_files_installs() {
-        assert!(is_exe_path_under_program_files(Path::new(
-            r"C:\Program Files\Noctis\noctis.exe"
-        )));
-        assert!(!is_exe_path_under_program_files(Path::new(
+        assert!(
+            matching_program_files_root(Path::new(r"C:\Program Files\Noctis\noctis.exe")).is_some()
+        );
+        assert!(matching_program_files_root(Path::new(
             r"C:\Users\Tokeshima\AppData\Local\Noctis\noctis.exe"
-        )));
-        assert!(!is_exe_path_under_program_files(Path::new(
-            r"D:\Portable\Noctis\noctis.exe"
-        )));
-        assert!(!is_exe_path_under_program_files(Path::new(
+        ))
+        .is_none());
+        assert!(matching_program_files_root(Path::new(r"D:\Portable\Noctis\noctis.exe")).is_none());
+        assert!(matching_program_files_root(Path::new(
             r"C:\Program Files\..\Users\Tokeshima\noctis.exe"
-        )));
+        ))
+        .is_none());
     }
 
     #[test]
@@ -842,5 +868,42 @@ mod tests {
             check_uac_elevation_safety(Path::new(r"C:\Windows\System32\cmd.exe"), &tmp_dir)
                 .is_none()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_windows_junction_in_data_dir_and_geo_subdir() {
+        use std::{fs, process::Command};
+
+        let root = std::env::temp_dir().join(format!(
+            "noctis_junction_test_{}_{}",
+            std::process::id(),
+            crate::system::now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("data");
+        let target = root.join("target_dir");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        assert!(!has_reparse_point_in_data_dir(&data));
+
+        let geo_junction = data.join("geo");
+        let status = Command::new(crate::system::windows_system_dir().join("cmd.exe"))
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &geo_junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .status()
+            .expect("cmd mklink /J");
+        assert!(status.success(), "failed to create test NTFS junction");
+
+        assert!(has_reparse_point_in_data_dir(&data));
+
+        let _ = fs::remove_dir(&geo_junction);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -7,7 +7,7 @@ use crate::{
     },
     routing::{get_or_load_geo_index, update_geo_databases, validate_preset_geo_tags, GeoTagIssue},
     system::{
-        autostart::remove_elevated_task_with_uac,
+        autostart::{has_reparse_point_in_data_dir, remove_elevated_task_with_uac},
         backup::{
             export_encrypted_backup_to_file, import_encrypted_backup as parse_encrypted_backup,
             preserve_machine_local_prefs, BackupExportResult,
@@ -16,9 +16,9 @@ use crate::{
             export_diagnostics_zip, preview_diagnostics, reveal_diagnostics_file,
             DiagnosticsContext, DiagnosticsExportResult, DiagnosticsPreview,
         },
-        flush_dns_cache, is_elevated,
+        flush_dns_cache, force_reset_system_proxy, is_elevated,
         processes::{scan_processes_and_services, ProcessCandidate},
-        request_uac_relaunch, restore_system_proxy,
+        request_uac_relaunch,
         updater::{
             check_updates, install_signed_update, open_verified_release_url, UpdateCheckResult,
         },
@@ -70,6 +70,12 @@ pub async fn relaunch_as_admin(
 ) -> Result<bool, String> {
     if is_elevated() {
         return Ok(true);
+    }
+    if has_reparse_point_in_data_dir(state.store.data_dir()) {
+        return Err(
+            "Повышение прав заблокировано: папка хранилища данных Noctis или её подпапка является символьной ссылкой/junction."
+                .to_string(),
+        );
     }
     let xray = Arc::clone(&state.xray);
     tauri::async_runtime::spawn_blocking(move || {
@@ -283,18 +289,21 @@ pub async fn check_for_updates(
     state: State<'_, AppState>,
 ) -> Result<UpdateCheckResult, String> {
     let is_portable = state.store.is_portable();
-    let socks_proxy_url = {
+    let (http_proxy_url, socks_proxy_url) = {
         let guard = state
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
-        state
-            .xray
-            .status()
-            .connected
-            .then(|| guard.prefs.local_socks5_proxy_url())
+        if state.xray.status().connected {
+            (
+                Some(guard.prefs.local_http_proxy_url()),
+                Some(guard.prefs.local_socks5_proxy_url()),
+            )
+        } else {
+            (None, None)
+        }
     };
-    let res = check_updates(&app, is_portable, socks_proxy_url).await?;
+    let res = check_updates(&app, is_portable, http_proxy_url, socks_proxy_url).await?;
     if res.update_available {
         state.xray.push_log(
             Some(&app),
@@ -312,7 +321,7 @@ pub async fn check_for_updates(
 #[tauri::command]
 pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let is_portable = state.store.is_portable();
-    let socks_proxy_url = {
+    let http_proxy_url = {
         let guard = state
             .settings
             .lock()
@@ -321,7 +330,7 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
             .xray
             .status()
             .connected
-            .then(|| guard.prefs.local_socks5_proxy_url())
+            .then(|| guard.prefs.local_http_proxy_url())
     };
     state.xray.push_log(
         Some(&app),
@@ -332,7 +341,7 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
     let app_for_stop = app.clone();
     // Download & verify first (using active tunnel if connected), then stop Xray cleanly on a
     // dedicated OS thread right before the NSIS installer takes over.
-    install_signed_update(&app, is_portable, socks_proxy_url, move || {
+    install_signed_update(&app, is_portable, http_proxy_url, move || {
         let _ = std::thread::spawn(move || {
             let _ = xray.stop(Some(&app_for_stop));
         })
@@ -351,7 +360,7 @@ pub async fn reset_network_state(
     let data_dir = state.store.data_dir().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
         let status = xray.stop(Some(&app))?;
-        let _ = restore_system_proxy(&data_dir);
+        let _ = force_reset_system_proxy(&data_dir);
         flush_dns_cache();
         xray.push_log(
             Some(&app),

@@ -279,6 +279,13 @@ impl Preferences {
         crate::system::format_local_socks5_url(self.socks_port, auth)
     }
 
+    pub fn local_http_proxy_url(&self) -> String {
+        let auth = self
+            .has_lan_auth()
+            .then_some((self.lan_user.trim(), self.lan_pass.as_str()));
+        crate::system::format_local_http_url(self.http_port, auth)
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.socks_port == 0 {
             return Err("SOCKS5 порт должен быть в диапазоне 1–65535.".to_string());
@@ -322,6 +329,11 @@ impl Preferences {
             return Err(
                 "Для авторизации LAN заполните оба поля (логин и пароль) либо оставьте оба пустыми."
                     .to_string(),
+            );
+        }
+        if self.lan_pass.starts_with("dpapi:") {
+            return Err(
+                "Пароль LAN не может начинаться со служебного префикса «dpapi:».".to_string(),
             );
         }
         for (label, value) in [
@@ -737,7 +749,9 @@ fn sanitize_legacy_prefs(prefs: &mut Preferences) {
     if !matches!(prefs.geo_source.as_str(), "v2fly" | "ru-blocked") {
         prefs.geo_source = defaults.geo_source;
     }
-    if prefs.lan_user.trim().is_empty() != prefs.lan_pass.is_empty() {
+    if prefs.lan_user.trim().is_empty() != prefs.lan_pass.is_empty()
+        || prefs.lan_pass.starts_with("dpapi:")
+    {
         prefs.lan_user.clear();
         prefs.lan_pass.clear();
     }
@@ -1171,5 +1185,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_dpapi_prefix_in_lan_pass_and_sanitizes_legacy() {
+        let mut prefs = Preferences {
+            lan_user: "alice".to_string(),
+            lan_pass: "dpapi:v1:not-really-encrypted".to_string(),
+            ..Default::default()
+        };
+        assert!(prefs.validate().is_err());
+
+        sanitize_legacy_prefs(&mut prefs);
+        assert!(prefs.lan_user.is_empty());
+        assert!(prefs.lan_pass.is_empty());
+        assert!(prefs.validate().is_ok());
     }
 }

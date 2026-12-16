@@ -81,6 +81,9 @@ fn is_forbidden_outbound_key(key: &str) -> bool {
         "dialerProxy",
         "interface",
         "tproxy",
+        "customSockopt",
+        // Removed in Xray-core v26.11+; keeping it causes hard exit 23 on startup/probing.
+        "allowInsecure",
     ];
     FORBIDDEN.iter().any(|f| key.eq_ignore_ascii_case(f))
 }
@@ -136,19 +139,27 @@ pub(crate) fn sanitize_outbound_json(outbound: &mut Map<String, Value>) {
     }
 }
 
+fn get_ci<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+    obj.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v)
+}
+
 fn has_any_flow(outbound: &Map<String, Value>) -> bool {
-    outbound
-        .get("settings")
-        .and_then(|s| s.get("vnext"))
+    get_ci(outbound, "settings")
+        .and_then(Value::as_object)
+        .and_then(|s| get_ci(s, "vnext"))
         .and_then(Value::as_array)
         .is_some_and(|vnext| {
             vnext.iter().any(|entry| {
                 entry
-                    .get("users")
+                    .as_object()
+                    .and_then(|e| get_ci(e, "users"))
                     .and_then(Value::as_array)
                     .is_some_and(|users| {
                         users.iter().any(|u| {
-                            u.get("flow")
+                            u.as_object()
+                                .and_then(|uo| get_ci(uo, "flow"))
                                 .and_then(Value::as_str)
                                 .is_some_and(|f| !f.trim().is_empty())
                         })
@@ -180,15 +191,14 @@ pub fn build_xray_config(
     proxy_obj.insert("tag".to_string(), Value::String("proxy".to_string()));
     sanitize_outbound_json(proxy_obj);
 
-    // Mux breaks XTLS Vision flow; enable only when no user entry specifies a flow.
+    // Mux breaks XTLS Vision flow; strip any casing of `mux` first (Go JSON is case-insensitive).
+    proxy_obj.retain(|k, _| !k.eq_ignore_ascii_case("mux"));
     let uses_flow = has_any_flow(proxy_obj);
     if prefs.mux_enabled && !uses_flow {
         proxy_obj.insert(
             "mux".to_string(),
             json!({ "enabled": true, "concurrency": 8 }),
         );
-    } else {
-        proxy_obj.remove("mux");
     }
 
     if prefs.tls_fragment {
@@ -347,14 +357,29 @@ pub fn build_xray_config(
         }));
     }
 
-    // Collect direct domains from enabled preset rules for Direct DNS with skipFallback: true.
+    // Collect direct domains from non-process-scoped enabled rules for Direct DNS with skipFallback.
+    // Track any higher-priority non-process `proxy` domains that appear BEFORE a `direct` rule so
+    // they resolve via Remote DNS instead of leaking to Direct DNS.
     let mut direct_domains: Vec<String> = Vec::new();
+    let mut proxy_before_direct: Vec<String> = Vec::new();
+    let mut saw_direct_rule = false;
     for rule in &preset.rules {
-        if rule.enabled && rule.action == "direct" {
+        if !rule.enabled || !rule.processes.is_empty() {
+            continue;
+        }
+        if rule.action == "direct" {
+            saw_direct_rule = true;
             for d in &rule.domains {
                 let d = d.trim();
                 if !d.is_empty() && !direct_domains.iter().any(|x| x == d) {
                     direct_domains.push(d.to_string());
+                }
+            }
+        } else if rule.action == "proxy" && !saw_direct_rule {
+            for d in &rule.domains {
+                let d = d.trim();
+                if !d.is_empty() && !proxy_before_direct.iter().any(|x| x == d) {
+                    proxy_before_direct.push(d.to_string());
                 }
             }
         }
@@ -364,6 +389,12 @@ pub fn build_xray_config(
     let remote_dns = prefs.dns.remote_dns.trim();
     let direct_dns = prefs.dns.direct_dns.trim();
 
+    if !direct_domains.is_empty() && !proxy_before_direct.is_empty() {
+        dns_servers.push(json!({
+            "address": remote_dns,
+            "domains": proxy_before_direct
+        }));
+    }
     if !direct_domains.is_empty() {
         dns_servers.push(json!({
             "address": direct_dns,
@@ -525,11 +556,13 @@ fn build_dns_routing_rule(dns_addr: &str, outbound_tag: &str) -> Option<Value> {
 
 /// Builds an isolated temporary Xray config with a single authenticated local SOCKS5 inbound
 /// (`user: "p-{idx}"`, random per-run `probe_pass` -> outbound `p-{idx}`) for warmed HTTP/1.1
-/// keep-alive Real Delay probing.
+/// keep-alive Real Delay probing. Uses direct IP DNS + `UseIP` so probing sibling domain-based
+/// servers still works in TUN mode even when the active VPN server is down.
 pub fn build_delay_probe_config(
     servers: &[ServerProfile],
     socks_port: u16,
     probe_pass: &str,
+    direct_dns: Option<&str>,
 ) -> (Value, Vec<(String, String)>) {
     let mut outbounds: Vec<Value> = Vec::with_capacity(servers.len() + 1);
     let mut accounts: Vec<Value> = Vec::with_capacity(servers.len());
@@ -541,6 +574,21 @@ pub fn build_delay_probe_config(
             let tag = format!("p-{idx}");
             obj.insert("tag".to_string(), Value::String(tag.clone()));
             sanitize_outbound_json(&mut obj);
+            // Force Xray's built-in IP DNS instead of Windows GetAddrInfoW (which loops into dead TUN).
+            let stream = obj
+                .entry("streamSettings".to_string())
+                .or_insert_with(|| json!({}));
+            if let Some(stream_obj) = stream.as_object_mut() {
+                let sockopt = stream_obj
+                    .entry("sockopt".to_string())
+                    .or_insert_with(|| json!({}));
+                if let Some(sockopt_obj) = sockopt.as_object_mut() {
+                    sockopt_obj.insert(
+                        "domainStrategy".to_string(),
+                        Value::String("UseIP".to_string()),
+                    );
+                }
+            }
             outbounds.push(Value::Object(obj));
             accounts.push(json!({ "user": tag, "pass": probe_pass }));
             rules.push(json!({
@@ -556,8 +604,24 @@ pub fn build_delay_probe_config(
         "protocol": "freedom"
     }));
 
+    // Build an IP-only DNS list so the probe never needs external DNS to bootstrap itself.
+    let mut probe_dns: Vec<Value> = Vec::new();
+    if let Some(raw) = direct_dns.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(DnsHost::Ip(ip)) = dns_host(raw) {
+            probe_dns.push(Value::String(ip));
+        }
+    }
+    for fallback in ["1.1.1.1", "8.8.8.8"] {
+        if !probe_dns.iter().any(|v| v.as_str() == Some(fallback)) {
+            probe_dns.push(Value::String(fallback.to_string()));
+        }
+    }
+
     let config = json!({
         "log": { "loglevel": "warning" },
+        "dns": {
+            "servers": probe_dns
+        },
         "inbounds": [
             {
                 "tag": "probe-in",
@@ -864,8 +928,12 @@ mod tests {
             }))
         );
 
-        let (probe_cfg, _) =
-            build_delay_probe_config(&[srv_vision, srv_xhttp], 19002, "test-random-pass");
+        let (probe_cfg, _) = build_delay_probe_config(
+            &[srv_vision, srv_xhttp],
+            19002,
+            "test-random-pass",
+            Some("77.88.8.8"),
+        );
 
         for (name, cfg) in [
             ("main", main_cfg),
@@ -1132,5 +1200,94 @@ mod tests {
             "local HTTP target was not reached through VLESS tunnel"
         );
         let _ = http_thread.join();
+    }
+
+    #[test]
+    fn strips_custom_sockopt_allow_insecure_and_handles_mixed_case_mux_flow_and_dns_order() {
+        let mut srv = sample_vless();
+        srv.outbound = json!({
+            "protocol": "vless",
+            "Mux": { "enabled": true, "concurrency": 8 },
+            "Settings": {
+                "Vnext": [{
+                    "address": "example.com",
+                    "port": 443,
+                    "Users": [{ "id": "11111111-1111-1111-1111-111111111111", "encryption": "none", "Flow": "xtls-rprx-vision" }]
+                }]
+            },
+            "streamSettings": {
+                "network": "raw",
+                "security": "tls",
+                "tlsSettings": { "serverName": "example.com", "allowInsecure": true },
+                "sockopt": {
+                    "customSockopt": [{ "system": "windows", "type": "int", "level": "0", "opt": "31", "value": "1" }]
+                }
+            }
+        });
+
+        let prefs = Preferences {
+            mux_enabled: true,
+            ..Default::default()
+        };
+        let mut preset = prefs.active_preset().unwrap().clone();
+        preset.rules = vec![
+            crate::store::RoutingRule {
+                id: "r1".to_string(),
+                name: "Proxy override".to_string(),
+                action: "proxy".to_string(),
+                enabled: true,
+                domains: vec!["domain:blocked.ru".to_string()],
+                ips: vec![],
+                processes: vec![],
+            },
+            crate::store::RoutingRule {
+                id: "r2".to_string(),
+                name: "Proc direct".to_string(),
+                action: "direct".to_string(),
+                enabled: true,
+                domains: vec!["domain:steampowered.com".to_string()],
+                ips: vec![],
+                processes: vec!["Steam".to_string()],
+            },
+            crate::store::RoutingRule {
+                id: "r3".to_string(),
+                name: "RU direct".to_string(),
+                action: "direct".to_string(),
+                enabled: true,
+                domains: vec!["geosite:category-ru".to_string()],
+                ips: vec![],
+                processes: vec![],
+            },
+        ];
+
+        let cfg = build_xray_config(&prefs, &srv, &preset, 19001, None, None).unwrap();
+        let proxy = &cfg["outbounds"][0];
+        // Mixed-case `Mux` must be stripped and `Flow` detected so mux is NOT enabled on Vision.
+        assert!(proxy.get("Mux").is_none());
+        assert!(proxy.get("mux").is_none());
+        // Forbidden `allowInsecure` and `customSockopt` must be stripped.
+        assert!(proxy
+            .pointer("/streamSettings/tlsSettings/allowInsecure")
+            .is_none());
+        assert!(proxy
+            .pointer("/streamSettings/sockopt/customSockopt")
+            .is_none());
+
+        // Higher-priority `proxy` rule domain appears in `dns.servers[0]` (Remote DNS) BEFORE Direct DNS,
+        // and process-scoped `steampowered.com` must NOT leak into Direct DNS.
+        let dns_servers = cfg.pointer("/dns/servers").unwrap().as_array().unwrap();
+        assert_eq!(dns_servers[0]["domains"], json!(["domain:blocked.ru"]));
+        assert_eq!(dns_servers[1]["domains"], json!(["geosite:category-ru"]));
+
+        // Probe config must include IP DNS and `sockopt.domainStrategy: "UseIP"` for TUN resilience.
+        let (probe_cfg, _) = build_delay_probe_config(&[srv], 19002, "pass", Some("77.88.8.8"));
+        assert_eq!(
+            probe_cfg.pointer("/dns/servers/0"),
+            Some(&json!("77.88.8.8"))
+        );
+        assert_eq!(
+            probe_cfg.pointer("/outbounds/0/streamSettings/sockopt/domainStrategy"),
+            Some(&json!("UseIP"))
+        );
     }
 }

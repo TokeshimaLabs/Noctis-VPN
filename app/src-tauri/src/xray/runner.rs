@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 
@@ -88,12 +88,12 @@ impl Drop for ConnectingGuard<'_> {
 }
 
 pub struct XrayManager {
-    /// Serializes `start()` and `stop()` so concurrent async commands or `RunEvent::Exit`
-    /// can never race during the Xray startup wait window.
-    lifecycle: Mutex<()>,
+    /// Serializes `start()`, `stop()`, and crash-watcher cleanup so concurrent async commands,
+    /// unexpected exits, or `RunEvent::Exit` can never race.
+    lifecycle: Arc<Mutex<()>>,
     /// Monotonic generation bumped on every connect/disconnect/settings save so stale async
     /// restarts (e.g. `save_preferences` finishing after user clicked Disconnect) are dropped.
-    generation: AtomicU64,
+    generation: Arc<AtomicU64>,
     in_flight_connects: AtomicUsize,
     degraded: AtomicBool,
     last_start: Mutex<Option<Instant>>,
@@ -114,8 +114,8 @@ impl Default for XrayManager {
 impl XrayManager {
     pub fn new() -> Self {
         Self {
-            lifecycle: Mutex::new(()),
-            generation: AtomicU64::new(0),
+            lifecycle: Arc::new(Mutex::new(())),
+            generation: Arc::new(AtomicU64::new(0)),
             in_flight_connects: AtomicUsize::new(0),
             degraded: AtomicBool::new(false),
             last_start: Mutex::new(None),
@@ -129,6 +129,16 @@ impl XrayManager {
 
     pub fn bump_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Atomically bumps generation only if it still equals `expected` (CAS), preventing
+    /// background failover from overriding a concurrent manual disconnect or server switch.
+    pub fn try_bump_generation(&self, expected: u64) -> Option<u64> {
+        let next = expected.wrapping_add(1);
+        self.generation
+            .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| next)
     }
 
     pub fn current_generation(&self) -> u64 {
@@ -500,6 +510,9 @@ impl XrayManager {
         }
 
         // Poll /debug/vars for live traffic & detect unexpected process exit.
+        let lifecycle_arc = Arc::clone(&self.lifecycle);
+        let gen_arc = Arc::clone(&self.generation);
+        let session_gen = self.generation.load(Ordering::Acquire);
         let session_arc = Arc::clone(&self.session);
         let ks_arc = Arc::clone(&self.kill_switch);
         let traffic_arc = Arc::clone(&self.traffic);
@@ -520,27 +533,46 @@ impl XrayManager {
                     break;
                 }
 
-                // Check if xray.exe crashed or exited unexpectedly.
-                let exited = {
+                // Peek without holding `lifecycle` on the happy path; if exited, re-verify under
+                // `lifecycle` so cleanup can never race with a newly started session.
+                let saw_exit = {
                     let mut guard = session_arc.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(active) = guard.as_mut() {
                         if !Arc::ptr_eq(&active.stop_flag, &stop_watch) {
                             break;
                         }
-                        match active.child.try_wait() {
-                            Ok(Some(st)) => {
-                                let had_fake_ip = active.fake_ip_used;
-                                guard.take();
-                                Some((st, had_fake_ip))
-                            }
-                            _ => None,
-                        }
+                        matches!(active.child.try_wait(), Ok(Some(_)))
                     } else {
                         break;
                     }
                 };
 
-                if let Some((st, had_fake_ip)) = exited {
+                if saw_exit {
+                    let _op = lifecycle_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_watch.load(Ordering::Acquire)
+                        || gen_arc.load(Ordering::Acquire) != session_gen
+                    {
+                        break;
+                    }
+                    let exited = {
+                        let mut guard = session_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(active) = guard.as_mut() {
+                            if !Arc::ptr_eq(&active.stop_flag, &stop_watch) {
+                                None
+                            } else if let Ok(Some(st)) = active.child.try_wait() {
+                                let had_fake_ip = active.fake_ip_used;
+                                guard.take();
+                                Some((st, had_fake_ip))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    let Some((st, had_fake_ip)) = exited else {
+                        break;
+                    };
                     let _ = restore_system_proxy(&data_dir_watch);
                     if had_fake_ip {
                         flush_dns_cache();
@@ -577,6 +609,9 @@ impl XrayManager {
                 }
 
                 if let Ok(vars) = fetch_debug_vars(metrics_port) {
+                    if stop_watch.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let (total_up, total_down) = parse_outbound_traffic(&vars);
                     let elapsed = last_sample.elapsed().as_secs_f64().max(0.2);
                     last_sample = Instant::now();
@@ -678,9 +713,9 @@ pub fn probe_real_delays(
     data_dir: &Path,
     resource_dir: Option<&Path>,
     servers: &[ServerProfile],
+    direct_dns: Option<&str>,
 ) -> Result<HashMap<String, i32>, String> {
     const PROBE_OVERALL_DEADLINE: Duration = Duration::from_secs(12);
-    const MAX_PROBE_WORKERS: usize = 16;
 
     if servers.is_empty() {
         return Ok(HashMap::new());
@@ -688,24 +723,59 @@ pub fn probe_real_delays(
 
     let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
     let xray_bin = resolve_xray_binary()?;
-    let socks_port = pick_free_local_port()?;
-    let probe_pass = random_hex_128();
-    let (cfg, tag_map) = build_delay_probe_config(servers, socks_port, &probe_pass);
-    if tag_map.is_empty() {
-        return Ok(HashMap::new());
+    let overall_deadline = Instant::now() + PROBE_OVERALL_DEADLINE;
+    let mut final_results = HashMap::with_capacity(servers.len());
+
+    probe_batch_resilient(
+        &xray_bin,
+        &geo_dir,
+        servers,
+        direct_dns,
+        overall_deadline,
+        &mut final_results,
+    )?;
+
+    for srv in servers {
+        final_results.entry(srv.id.clone()).or_insert(-1);
+    }
+    Ok(final_results)
+}
+
+/// Probes a batch of servers via one temporary `xray.exe` process; if Xray exits before opening
+/// `probe-in` (e.g. one profile has an unsupported cipher or malformed outbound), bisects the
+/// slice so a single broken subscription entry never poisons delay checks for all valid servers.
+fn probe_batch_resilient(
+    xray_bin: &Path,
+    geo_dir: &Path,
+    servers: &[ServerProfile],
+    direct_dns: Option<&str>,
+    overall_deadline: Instant,
+    out: &mut HashMap<String, i32>,
+) -> Result<(), String> {
+    const MAX_PROBE_WORKERS: usize = 16;
+
+    if servers.is_empty() || Instant::now() >= overall_deadline {
+        return Ok(());
     }
 
-    let overall_deadline = Instant::now() + PROBE_OVERALL_DEADLINE;
+    let socks_port = pick_free_local_port()?;
+    let probe_pass = random_hex_128();
+    let (cfg, tag_map) = build_delay_probe_config(servers, socks_port, &probe_pass, direct_dns);
+    if tag_map.is_empty() {
+        return Ok(());
+    }
+
     let cfg_json = serde_json::to_string(&cfg).map_err(|e| e.to_string())?;
     // Pass `capture_output = false` (`Stdio::null`) so Xray warnings never fill Windows' 4 KB pipe and deadlock.
-    let (mut child, job) = spawn_xray_with_stdin(&xray_bin, &geo_dir, &cfg_json, false)?;
+    let (mut child, job) = spawn_xray_with_stdin(xray_bin, geo_dir, &cfg_json, false)?;
 
-    // Wait for temporary Xray SOCKS5 inbound to accept local connections (up to 2.5s).
     let listen_addr: SocketAddr = ([127, 0, 0, 1], socks_port).into();
     let ready_deadline = (Instant::now() + Duration::from_millis(2500)).min(overall_deadline);
     let mut ready = false;
+    let mut exited_early = false;
     while Instant::now() < ready_deadline {
         if let Ok(Some(_)) = child.try_wait() {
+            exited_early = true;
             break;
         }
         if TcpStream::connect_timeout(&listen_addr, Duration::from_millis(120)).is_ok() {
@@ -769,11 +839,32 @@ pub fn probe_real_delays(
         let _ = h.join();
     }
 
-    let mut final_results = results.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for (_, server_id) in &tag_map {
-        final_results.entry(server_id.clone()).or_insert(-1);
+    if !ready && exited_early && servers.len() > 1 && Instant::now() < overall_deadline {
+        let mid = servers.len() / 2;
+        probe_batch_resilient(
+            xray_bin,
+            geo_dir,
+            &servers[..mid],
+            direct_dns,
+            overall_deadline,
+            out,
+        )?;
+        probe_batch_resilient(
+            xray_bin,
+            geo_dir,
+            &servers[mid..],
+            direct_dns,
+            overall_deadline,
+            out,
+        )?;
+        return Ok(());
     }
-    Ok(final_results)
+
+    let batch = results.lock().unwrap_or_else(|e| e.into_inner());
+    for (k, v) in batch.iter() {
+        out.insert(k.clone(), *v);
+    }
+    Ok(())
 }
 
 fn read_http_head_status(stream: &mut TcpStream) -> Option<u16> {
@@ -1127,10 +1218,7 @@ fn push_log_shared(
 }
 
 fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::system::now_unix_secs()
 }
 
 #[cfg(test)]

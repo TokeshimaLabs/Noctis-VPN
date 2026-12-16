@@ -27,7 +27,7 @@ pub(crate) fn connect_blocking(
     // `select_server` that runs after we read `prefs` is guaranteed to see `is_connecting() == true`
     // and restart with the newly saved settings.
     let _connecting = state.xray.begin_connecting();
-    let (prefs, server, preset) = {
+    let (prefs, server, preset, my_gen) = {
         let guard = state
             .settings
             .lock()
@@ -46,10 +46,12 @@ pub(crate) fn connect_blocking(
             .active_preset()
             .cloned()
             .ok_or_else(|| "Не найден активный пресет маршрутизации.".to_string())?;
-        (guard.prefs.clone(), srv, preset)
+        // Bump generation INSIDE `settings.lock()` so a concurrent `save_preferences` or
+        // `select_server` that acquires `settings.lock()` afterward always gets a strictly higher gen.
+        let my_gen = state.xray.bump_generation();
+        (guard.prefs.clone(), srv, preset, my_gen)
     };
 
-    let my_gen = state.xray.bump_generation();
     let res_dir = app.path().resource_dir().ok();
     let (_, geo_idx) =
         get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())?;
@@ -104,9 +106,11 @@ pub async fn select_server(
     let store = Arc::clone(&state.store);
     let settings_arc = Arc::clone(&state.settings);
     let xray = Arc::clone(&state.xray);
+    let geo_cache = Arc::clone(&state.geo_index);
     let res_dir = app.path().resource_dir().ok();
 
     tauri::async_runtime::spawn_blocking(move || {
+        let mut _connecting_guard = None;
         let (reconnect_target, prefs, preset, my_gen) = {
             let mut guard = settings_arc
                 .lock()
@@ -129,6 +133,7 @@ pub async fn select_server(
             let status = xray.status();
             let active_or_connecting = status.connected || xray.is_connecting();
             if active_or_connecting && status.server_id.as_deref() != Some(id.as_str()) {
+                _connecting_guard = Some(xray.begin_connecting());
                 let gen_val = xray.bump_generation();
                 (
                     Some(srv),
@@ -142,6 +147,16 @@ pub async fn select_server(
         };
 
         if let (Some(srv), Some(prefs), Some(preset)) = (reconnect_target, prefs, preset) {
+            let (_, geo_idx) =
+                get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
+            let issues = validate_preset_geo_tags(&preset, &geo_idx);
+            if !issues.is_empty() {
+                let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
+                return Err(format!(
+                    "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
+                    tags.join(", ")
+                ));
+            }
             return xray.start(
                 &app,
                 store.data_dir(),
@@ -427,12 +442,12 @@ pub async fn test_all_delays(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ServerView>, String> {
-    let servers = {
+    let (servers, direct_dns) = {
         let guard = state
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
-        guard.servers.clone()
+        (guard.servers.clone(), guard.prefs.dns.direct_dns.clone())
     };
     if servers.is_empty() {
         return Ok(Vec::new());
@@ -447,7 +462,12 @@ pub async fn test_all_delays(
     );
 
     let delays = tauri::async_runtime::spawn_blocking(move || {
-        probe_real_delays(&data_dir, res_dir.as_deref(), &servers)
+        probe_real_delays(
+            &data_dir,
+            res_dir.as_deref(),
+            &servers,
+            Some(direct_dns.as_str()),
+        )
     })
     .await
     .map_err(|e| format!("Ошибка фонового замера Real Delay: {e}"))??;

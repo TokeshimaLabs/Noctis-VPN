@@ -114,7 +114,7 @@ export function SettingsView({
                   onUpdatePrefs((prev) => ({ ...prev, geoSource: v as GeoSource }))
                 }
               >
-                <SelectTrigger className="min-w-0 flex-1">
+                <SelectTrigger aria-label="Источник geo-баз" className="min-w-0 flex-1">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -204,10 +204,16 @@ export function SettingsView({
                   </label>
                   <Input
                     id="lan-user"
+                    spellCheck={false}
                     aria-invalid={Boolean(fieldErrors.lanAuth)}
                     value={lanUserDraft}
                     onChange={(e) => onLanUserDraftChange(e.target.value)}
-                    onBlur={() => onCommitLanAuth(lanUserDraft, lanPassDraft)}
+                    onBlur={(e) => {
+                      if (e.relatedTarget instanceof HTMLElement && e.relatedTarget.id === 'lan-pass') {
+                        return
+                      }
+                      onCommitLanAuth(lanUserDraft, lanPassDraft)
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') onCommitLanAuth(lanUserDraft, lanPassDraft)
                       if (e.key === 'Escape') onRevertLanAuth()
@@ -224,7 +230,12 @@ export function SettingsView({
                     aria-invalid={Boolean(fieldErrors.lanAuth)}
                     value={lanPassDraft}
                     onChange={(e) => onLanPassDraftChange(e.target.value)}
-                    onBlur={() => onCommitLanAuth(lanUserDraft, lanPassDraft)}
+                    onBlur={(e) => {
+                      if (e.relatedTarget instanceof HTMLElement && e.relatedTarget.id === 'lan-user') {
+                        return
+                      }
+                      onCommitLanAuth(lanUserDraft, lanPassDraft)
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') onCommitLanAuth(lanUserDraft, lanPassDraft)
                       if (e.key === 'Escape') onRevertLanAuth()
@@ -286,6 +297,7 @@ export function SettingsView({
               </label>
               <Input
                 id="tun-name"
+                spellCheck={false}
                 aria-invalid={Boolean(fieldErrors.tunName)}
                 className="font-mono-num"
                 value={tunNameDraft}
@@ -395,11 +407,12 @@ export function SettingsView({
             checked={prefs.autoCheckUpdates}
             onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoCheckUpdates: v }))}
           />
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-col gap-2.5 border-t border-border pt-3">
+            <div className="grid grid-cols-2 gap-2">
               <Button
                 variant="outline"
                 size="sm"
+                className="w-full"
                 onClick={onOpenBackup}
                 title="Экспорт и импорт настроек, серверов и подписок с шифрованием по паролю"
               >
@@ -409,6 +422,7 @@ export function SettingsView({
               <Button
                 variant="outline"
                 size="sm"
+                className="w-full"
                 disabled={resettingNetwork}
                 onClick={onResetNetwork}
                 title="Остановить ядро, вернуть системный прокси Windows и очистить DNS-кэш"
@@ -417,22 +431,24 @@ export function SettingsView({
                 {resettingNetwork ? 'Сброс…' : 'Сбросить сеть'}
               </Button>
             </div>
-            <div className="flex items-center gap-2">
-              {updateResult?.updateAvailable && updateResult.latestVersion ? (
-                <Badge variant="default">Доступна v{updateResult.latestVersion}</Badge>
-              ) : updateResult?.message ? (
-                <span className="text-xs text-muted-foreground">{updateResult.message}</span>
-              ) : null}
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={checkingUpdate}
-                onClick={onCheckUpdates}
-              >
-                <RefreshCw className={cn(checkingUpdate && 'animate-spin')} />
-                {checkingUpdate ? 'Проверка…' : 'Проверить обновления'}
-              </Button>
-            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="w-full"
+              disabled={checkingUpdate}
+              onClick={onCheckUpdates}
+            >
+              <RefreshCw className={cn(checkingUpdate && 'animate-spin')} />
+              {checkingUpdate ? 'Проверка…' : 'Проверить обновления'}
+            </Button>
+            {updateResult?.updateAvailable && updateResult.latestVersion ? (
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="text-muted-foreground">Статус обновлений</span>
+                <Badge variant="default">Доступна {formatVer(updateResult.latestVersion)}</Badge>
+              </div>
+            ) : updateResult?.message ? (
+              <p className="text-center text-xs text-muted-foreground">{updateResult.message}</p>
+            ) : null}
           </div>
         </div>
       </div>

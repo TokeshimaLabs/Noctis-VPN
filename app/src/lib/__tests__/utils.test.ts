@@ -95,6 +95,10 @@ describe('settings validators', () => {
       ok: true,
       value: '[2606:4700:4700::1111]',
     })
+    expect(validateDnsValue('2606:4700:4700::1111')).toEqual({
+      ok: true,
+      value: '2606:4700:4700::1111',
+    })
     expect(validateDnsValue('http://1.1.1.1/dns-query').ok).toBe(false)
     expect(validateDnsValue('https://').ok).toBe(false)
     expect(validateDnsValue('1.1.1.1:99999').ok).toBe(false)
@@ -109,6 +113,7 @@ describe('settings validators', () => {
     expect(validateLanAuth('user', '').ok).toBe(false)
     expect(validateLanAuth('', 'pass').ok).toBe(false)
     expect(validateLanAuth('   ', 'pass').ok).toBe(false)
+    expect(validateLanAuth('user', 'dpapi:v1:abc').ok).toBe(false)
   })
 })
 

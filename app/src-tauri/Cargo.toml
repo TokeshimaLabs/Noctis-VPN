@@ -1,6 +1,6 @@
 [package]
 name = "noctis"
-version = "0.4.1"
+version = "0.4.2"
 description = "Noctis — Windows desktop VPN client powered by Xray-core"
 authors = ["Tokeshima"]
 license = "MIT"

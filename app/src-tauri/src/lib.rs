@@ -30,12 +30,12 @@ pub fn run() {
     // - `--reset-network` restores Windows System Proxy and flushes FakeIP DNS cache without touching autostart.
     // - `--uninstall-cleanup` (invoked by NSIS uninstaller) restores network AND cleans HKCU\Run + Scheduled Task.
     if args.iter().any(|a| a == "--reset-network") {
-        let _ = system::restore_system_proxy(store.data_dir());
+        let _ = system::force_reset_system_proxy(store.data_dir());
         system::flush_dns_cache();
         return;
     }
     if args.iter().any(|a| a == "--uninstall-cleanup") {
-        let _ = system::restore_system_proxy(store.data_dir());
+        let _ = system::force_reset_system_proxy(store.data_dir());
         system::flush_dns_cache();
         system::autostart::cleanup_all_autostart_for_uninstall(system::is_elevated());
         return;
@@ -66,13 +66,28 @@ pub fn run() {
             // Everything below runs ONLY in the sole primary instance (after `single-instance`
             // has already terminated any secondary launch), so a second launch can never revert
             // an active System Proxy backup, touch autostart, or trigger a spurious UAC prompt.
-            system::logfile::init_disk_logger(store_for_setup.data_dir());
+            let elevated = system::is_elevated();
+            let elevated_junction_risk = elevated
+                && system::autostart::has_reparse_point_in_data_dir(store_for_setup.data_dir());
+            if !elevated_junction_risk {
+                system::logfile::init_disk_logger(store_for_setup.data_dir());
+            }
             install_panic_hook();
 
-            let elevated = system::is_elevated();
-            let proxy_notice = system::recover_dirty_proxy(store_for_setup.data_dir());
+            let proxy_notice = if elevated_junction_risk {
+                None
+            } else {
+                system::recover_dirty_proxy(store_for_setup.data_dir())
+            };
             let mut loaded = store_for_setup.load_with_recovery();
             let mut extra_notices: Vec<String> = Vec::new();
+            if elevated_junction_risk {
+                loaded.read_only = true;
+                extra_notices.push(
+                    "Обнаружена символьная ссылка/junction в папке данных Noctis при запуске от администратора — запись на диск отключена (режим только для чтения)."
+                        .to_string(),
+                );
+            }
             if let Some(w) = loaded.warning.take() {
                 extra_notices.push(w);
             }
@@ -295,10 +310,10 @@ fn install_panic_hook() {
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SubscriptionsUpdatedEvent {
-    subscriptions: Vec<store::SubscriptionView>,
-    servers: Vec<store::ServerView>,
-    active_server_id: Option<String>,
+pub(crate) struct SubscriptionsUpdatedEvent {
+    pub(crate) subscriptions: Vec<store::SubscriptionView>,
+    pub(crate) servers: Vec<store::ServerView>,
+    pub(crate) active_server_id: Option<String>,
 }
 
 const GEO_AUTO_UPDATE_INTERVAL_SECS: u64 = 7 * 24 * 3600;

@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import {
   ArrowUpDown,
   Copy,
@@ -80,6 +81,19 @@ export function ServersView({
   onShowServerQr,
   onDeleteServer,
 }: ServersViewProps) {
+  const subCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    let manual = 0
+    for (const s of servers) {
+      if (s.subscriptionId === null) {
+        manual += 1
+      } else {
+        counts.set(s.subscriptionId, (counts.get(s.subscriptionId) ?? 0) + 1)
+      }
+    }
+    return { manual, counts }
+  }, [servers])
+
   return (
     <section className="flex flex-1 flex-col gap-4 overflow-y-auto p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -93,7 +107,7 @@ export function ServersView({
           <Button
             variant="outline"
             size="sm"
-            disabled={testingDelays || servers.length === 0}
+            disabled={testingDelays || filteredServers.length === 0}
             onClick={onSelectFastest}
             title="Выбрать сервер с минимальным Real Delay"
           >
@@ -126,6 +140,7 @@ export function ServersView({
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input
               className="pl-8"
+              aria-label="Поиск серверов"
               placeholder="Поиск по имени, адресу или протоколу..."
               value={serverSearch}
               onChange={(e) => onSetServerSearch(e.target.value)}
@@ -149,16 +164,9 @@ export function ServersView({
             {(
               [
                 ['all', `Все (${servers.length})`],
-                [
-                  'manual',
-                  `Вручную (${servers.filter((s) => s.subscriptionId === null).length})`,
-                ],
+                ['manual', `Вручную (${subCounts.manual})`],
                 ...subscriptions.map(
-                  (sub) =>
-                    [
-                      sub.id,
-                      `${sub.name} (${servers.filter((s) => s.subscriptionId === sub.id).length})`,
-                    ] as const,
+                  (sub) => [sub.id, `${sub.name} (${subCounts.counts.get(sub.id) ?? 0})`] as const,
                 ),
               ] as const
             ).map(([id, label]) => (
@@ -178,14 +186,14 @@ export function ServersView({
             ))}
           </div>
 
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+          <div className="grid grid-cols-1 gap-2 lg:grid-cols-2">
             {subscriptions.map((sub) => {
               const used = (sub.upload ?? 0) + (sub.download ?? 0)
               const expireStr = formatExpireDate(sub.expire)
               return (
                 <div
                   key={sub.id}
-                  className="flex items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5"
+                  className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-border bg-card px-3.5 py-2.5"
                 >
                   <div className="flex min-w-0 flex-col gap-0.5">
                     <div className="flex items-center gap-2">
@@ -270,15 +278,23 @@ export function ServersView({
         </div>
       ) : null}
 
-      <div className="overflow-hidden rounded-xl border border-border bg-card">
+      <div className="overflow-x-auto rounded-xl border border-border bg-card">
         <table className="w-full table-fixed border-collapse text-left">
           <thead>
             <tr className="border-b border-border text-xs text-muted-foreground">
-              <th className="w-[28%] px-4 py-2.5 font-medium">Профиль</th>
-              <th className="w-[24%] px-3 py-2.5 font-medium">Протокол</th>
-              <th className="w-[20%] px-3 py-2.5 font-medium">Адрес</th>
-              <th className="w-[12%] px-3 py-2.5 text-right font-medium">Real Delay</th>
-              <th className="w-[16%] px-4 py-2.5 text-right font-medium">Действия</th>
+              <th className="w-[34%] whitespace-nowrap px-4 py-2.5 font-medium lg:w-[27%]">
+                Профиль
+              </th>
+              <th className="whitespace-nowrap px-3 py-2.5 font-medium lg:w-[22%]">Протокол</th>
+              <th className="hidden whitespace-nowrap px-3 py-2.5 font-medium lg:table-cell lg:w-[21%]">
+                Адрес
+              </th>
+              <th className="w-24 whitespace-nowrap px-3 py-2.5 text-right font-medium">
+                Real Delay
+              </th>
+              <th className="w-28 whitespace-nowrap px-3 py-2.5 text-right font-medium">
+                Действия
+              </th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border text-sm">
@@ -304,9 +320,18 @@ export function ServersView({
                 return (
                   <tr
                     key={srv.id}
+                    tabIndex={0}
+                    aria-selected={active}
                     onClick={() => onSelectServer(srv.id)}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        onSelectServer(srv.id)
+                      }
+                    }}
                     className={cn(
-                      'cursor-pointer transition-colors',
+                      'cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-ring',
                       active ? 'bg-turq-soft' : 'hover:bg-elevated',
                     )}
                   >
@@ -327,21 +352,27 @@ export function ServersView({
                         ) : null}
                       </div>
                     </td>
-                    <td className="truncate px-3 py-3 font-mono-num text-xs text-muted-foreground">
+                    <td className="hidden truncate px-3 py-3 font-mono-num text-xs text-muted-foreground lg:table-cell">
                       {srv.address}:{srv.port}
                     </td>
-                    <td className={cn('px-3 py-3 text-right font-mono-num text-xs', pingClass)}>
+                    <td
+                      className={cn(
+                        'whitespace-nowrap px-3 py-3 text-right font-mono-num text-xs',
+                        pingClass,
+                      )}
+                    >
                       {srv.pingMs === null
                         ? '—'
                         : srv.pingMs < 0
                           ? 'Таймаут'
                           : `${srv.pingMs} ms`}
                     </td>
-                    <td className="px-4 py-3 text-right">
+                    <td className="px-3 py-3 text-right">
                       <div className="inline-flex items-center justify-end gap-0.5">
                         <Button
                           variant="ghost"
                           size="icon"
+                          className="size-7"
                           title="Скопировать ссылку профиля"
                           aria-label={`Скопировать ссылку ${srv.name}`}
                           onClick={(e) => {
@@ -354,6 +385,7 @@ export function ServersView({
                         <Button
                           variant="ghost"
                           size="icon"
+                          className="size-7"
                           title="Показать QR-код профиля"
                           aria-label={`QR-код ${srv.name}`}
                           onClick={(e) => {
@@ -371,7 +403,7 @@ export function ServersView({
                             e.stopPropagation()
                             onDeleteServer(srv.id)
                           }}
-                          className="text-muted-foreground hover:text-destructive"
+                          className="size-7 text-muted-foreground hover:text-destructive"
                         >
                           <Trash2 />
                         </Button>

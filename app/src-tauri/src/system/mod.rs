@@ -117,16 +117,34 @@ pub(crate) fn random_hex_128() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Returns the current Unix timestamp in seconds.
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Formats a local `socks5h://` proxy URL with optional percent-encoded LAN credentials.
 pub fn format_local_socks5_url(port: u16, auth: Option<(&str, &str)>) -> String {
+    format_local_proxy_url("socks5h", port, auth)
+}
+
+/// Formats a local `http://` proxy URL with optional percent-encoded LAN credentials
+/// (used by `tauri-plugin-updater` / `reqwest`, which supports HTTP CONNECT natively without `socks`).
+pub fn format_local_http_url(port: u16, auth: Option<(&str, &str)>) -> String {
+    format_local_proxy_url("http", port, auth)
+}
+
+fn format_local_proxy_url(scheme: &str, port: u16, auth: Option<(&str, &str)>) -> String {
     match auth {
         Some((user, pass)) if !user.is_empty() && !pass.is_empty() => {
             use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
             let u = utf8_percent_encode(user, NON_ALPHANUMERIC);
             let p = utf8_percent_encode(pass, NON_ALPHANUMERIC);
-            format!("socks5h://{u}:{p}@127.0.0.1:{port}")
+            format!("{scheme}://{u}:{p}@127.0.0.1:{port}")
         }
-        _ => format!("socks5h://127.0.0.1:{port}"),
+        _ => format!("{scheme}://127.0.0.1:{port}"),
     }
 }
 
@@ -138,7 +156,7 @@ mod win {
         mem::size_of,
         os::windows::{io::AsRawHandle, process::CommandExt},
         process::Command,
-        ptr::{null, null_mut},
+        ptr::null_mut,
     };
     use windows_sys::Win32::{
         Foundation::{
@@ -364,7 +382,6 @@ mod win {
                 MB_OK | MB_ICONERROR,
             );
         }
-        let _ = null::<c_void>();
     }
 
     fn notify_wininet_proxy_changed() {
@@ -464,6 +481,36 @@ mod win {
         let _ = fs::remove_file(&path);
         Ok(true)
     }
+
+    /// Explicit recovery path (`--reset-network`, `reset_network_state`, `--uninstall-cleanup`):
+    /// restores from `proxy-backup.json` when available, and if the backup is missing or corrupt,
+    /// still clears a stuck `127.0.0.1:<port>` Windows System Proxy so the user regains internet.
+    pub fn force_reset_system_proxy(data_dir: &Path) -> Result<bool, String> {
+        match restore_system_proxy(data_dir) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(_) => {
+                let _ = fs::remove_file(backup_path(data_dir));
+            }
+        }
+
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let Ok((key, _)) = hkcu.create_subkey(INTERNET_SETTINGS_PATH) else {
+            return Ok(false);
+        };
+        let enabled = key.get_value::<u32, _>("ProxyEnable").unwrap_or(0);
+        let server = key
+            .get_value::<String, _>("ProxyServer")
+            .unwrap_or_default();
+        if enabled == 1 && server.trim().starts_with("127.0.0.1:") {
+            key.set_value("ProxyEnable", &0u32)
+                .map_err(|e| format!("Не удалось отключить системный прокси Windows: {e}"))?;
+            let _ = key.delete_value("ProxyServer");
+            notify_wininet_proxy_changed();
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(not(windows))]
@@ -504,11 +551,16 @@ mod win {
     pub fn restore_system_proxy(_data_dir: &Path) -> Result<bool, String> {
         Ok(false)
     }
+
+    pub fn force_reset_system_proxy(_data_dir: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 pub use win::{
-    enable_system_proxy, flush_dns_cache, is_elevated, request_uac_relaunch, restore_system_proxy,
-    show_handoff_timeout_error, wait_for_handoff_pid, JobGuard,
+    enable_system_proxy, flush_dns_cache, force_reset_system_proxy, is_elevated,
+    request_uac_relaunch, restore_system_proxy, show_handoff_timeout_error, wait_for_handoff_pid,
+    JobGuard,
 };
 
 /// On startup, checks whether a `proxy-backup.json` was left behind by a previous crash
@@ -568,5 +620,19 @@ mod tests {
         assert!(with_auth.starts_with("socks5h://"));
         assert!(with_auth.ends_with("@127.0.0.1:10808"));
         assert!(ureq::Proxy::new(&with_auth).is_ok());
+    }
+
+    #[test]
+    fn formats_local_http_url_for_signed_updater_proxy() {
+        let plain = format_local_http_url(10809, None);
+        assert_eq!(plain, "http://127.0.0.1:10809");
+        assert!(url::Url::parse(&plain).is_ok());
+
+        let with_auth = format_local_http_url(10809, Some(("lan user", "p@ss:word/2")));
+        assert!(with_auth.starts_with("http://"));
+        assert!(with_auth.ends_with("@127.0.0.1:10809"));
+        let parsed = url::Url::parse(&with_auth).unwrap();
+        assert_eq!(parsed.scheme(), "http");
+        assert_eq!(parsed.port(), Some(10809));
     }
 }

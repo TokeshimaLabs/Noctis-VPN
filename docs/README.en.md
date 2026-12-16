@@ -9,17 +9,17 @@
 </p>
 
 <p align="center">
-  <a href="../README.md">Русский</a> · <strong>English</strong> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Download v0.4.1 Beta</a>
+  <a href="../README.md">Русский</a> · <strong>English</strong> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Download v0.4.2 Beta</a>
 </p>
 
 ---
 
 ## Download
 
-Latest release: **`v0.4.1 Beta`** (Windows 10 / 11, x64) — [view releases](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
+Latest release: **`v0.4.2 Beta`** (Windows 10 / 11, x64) — [view releases](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
 
-- **Installer (`Noctis_0.4.1_x64-setup.exe`)** — standard Windows installer (per-user or `Program Files`), stores configuration in `%APPDATA%\Noctis\` (secrets encrypted with Windows DPAPI), supports signed in-app auto-updates.
-- **Portable (`Noctis-v0.4.1-windows-x64-portable.zip`)** — extract to any folder and run `Noctis.exe`; all settings and databases are stored locally in `.\data\`.
+- **Installer (`Noctis_0.4.2_x64-setup.exe`)** — standard Windows installer (per-user or `Program Files`), stores configuration in `%APPDATA%\Noctis\` (secrets encrypted with Windows DPAPI), supports signed in-app auto-updates.
+- **Portable (`Noctis-v0.4.2-windows-x64-portable.zip`)** — extract to any folder and run `Noctis.exe`; all settings and databases are stored locally in `.\data\`.
 
 ## Features
 

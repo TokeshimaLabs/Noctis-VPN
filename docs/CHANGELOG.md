@@ -2,6 +2,24 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.4.2] - 2026-12-17
+
+### Fixed
+- **Signed in-app auto-updater while connected to VPN:** passed local `http://127.0.0.1:<http_port>` proxy URL (HTTP CONNECT) instead of `socks5h://` to `tauri-plugin-updater` (`reqwest` without `socks` feature) so update checks and signed downloads succeed over an active VPN tunnel.
+- **Xray-core v26.11.9 `allowInsecure` compatibility & resilient Real Delay probing:** stopped emitting removed `allowInsecure` (exit 23 in Xray v26.11+) while preserving the UI badge, added `pcs` (`pinnedPeerCertSha256`) and `vcn` (`verifyPeerCertByName`) URI support, and bisected failing `probe_real_delays` batches so a single malformed or unsupported server in a subscription never breaks ping checks or auto-failover for all other nodes.
+- **TUN auto-failover & Real Delay DNS deadlock:** added direct IP DNS + `sockopt.domainStrategy: "UseIP"` to temporary delay probe configs so domain-based sibling servers resolve directly out the physical NIC even when the active TUN server is down.
+- **TUN + FakeIP IPv6 SSRF false positive:** allowed Xray's `fc00::/18` FakeIPv6 pool alongside `198.18.0.0/15` in `SsrfSafeResolver` only while Noctis's own TUN+FakeIP session is active, keeping `fd00::/8` LANs and literal FakeIP URLs strictly blocked.
+- **QR-code image import under strict CSP:** decoded QR blobs via `createImageBitmap(blob)` (with `data:` URL fallback) instead of `blob:` URLs blocked by `img-src 'self' data:`.
+- **Lifecycle, crash-watcher, tray, netwatch & health monitor races:** moved `bump_generation()` inside `settings.lock()` in `connect_blocking`, held `ConnectingGuard` across `save_preferences`/`select_server` restarts, synchronized crash-watcher cleanup under `lifecycle` + `generation`, preserved live `kill_switch_active` on tray/netwatch errors, tracked `last_seen_gen` + atomic CAS generation checks in `health.rs`, and fixed `u32` overflow on `MIB_IPROUTE_METRIC_UNUSED` IPv6 routes in `netwatch.rs`.
+- **Parser, export, DNS routing & store edge cases:** fixed case-insensitive `Mux`/`Flow` guards, VMess fallback export (`wsSettings.host`, `httpupgrade`/`xhttp`, `"net": "tcp"`), Trojan passwords containing `:`, SIP002 SS `%3D`, literal `+` in URI queries, BOM inside base64 subscriptions, mixed-case `Vmess://`/`Ss://`, `dpapi:` prefix validation in `lan_pass`, and `direct_domains` ignoring process-scoped rules or higher-priority `proxy` rules.
+- **Frontend `readOnly`, async save races & Russian `Ctrl+V`:** enforced `appInfo.readOnly` without bricking Connect/Backup/Geo actions, tracked in-flight `savePreferences` promises for `flushDirtyPrefs` and `validatePresetGeo`, fixed React 19 `StrictMode` startup update timer cancellation, switched global `Ctrl+V` to physical `KeyV` (works in Russian layout), cleared sensitive secrets when closing modals, and enforced a 10 MB size cap on `.noctis` file reads.
+- **Light theme, Settings footer & responsive UI polish:** aligned Settings footer buttons (`grid-cols-2` + full-width update action), boosted light-theme contrast (`#007d6f` / `#ffffff`, semantic danger/warn borders, white Switch thumb), stacked Routing view and redesigned DNS block at `800×600`, hid secondary header badges below `lg:`, widened `SelectContent` (`min-w-`), and added keyboard selection for server rows + missing ARIA labels.
+
+### Security
+- **Blocked `customSockopt` in untrusted outbounds:** added `customSockopt` to `sanitize_outbound_json` to prevent arbitrary Win32 `setsockopt` calls from imported subscriptions or JSON.
+- **Hardened elevated NTFS junction & ancestor DACL checks:** checked all non-root path ancestors plus `data_dir\{geo,backups,diagnostics}` before UAC elevation, in `relaunch_as_admin`, and on elevated startup (switching to `read_only` and skipping disk writes if a junction is present).
+- **Hardened disk logs, diagnostics redaction & network reset:** held `DISK_LOGGER` across log reads/rotation, unified case-insensitive KV redaction (`secret=`, `auth=`) and trailing-colon IPv6 / case-insensitive JSON redaction, fixed `\\?\UNC\` Explorer reveal paths, passed normalized `Url` strings to `explorer.exe`/`ShellExecuteW`, preferred live process paths for active Windows services, and cleared stuck `127.0.0.1` System Proxy in `--reset-network` even when `proxy-backup.json` is missing.
+
 ## [0.4.1] - 2026-12-16
 
 ### Added

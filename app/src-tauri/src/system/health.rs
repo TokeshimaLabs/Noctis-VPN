@@ -7,10 +7,11 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
+    routing::{get_or_load_geo_index, validate_preset_geo_tags},
     store::{ServerView, SubscriptionView},
     system::{netwatch::has_physical_default_route, tray::refresh_tray_status},
     xray::runner::{probe_active_socks5_rtt, probe_real_delays, ConnectionStatus},
-    AppState,
+    AppState, SubscriptionsUpdatedEvent,
 };
 
 const HEALTH_POLL_SECS: u64 = 45;
@@ -18,19 +19,39 @@ const STARTUP_GRACE_SECS: u64 = 20;
 const FAILURE_THRESHOLD: u8 = 3;
 const FAILOVER_COOLDOWN_SECS: u64 = 90;
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct FailoverStatePayload {
-    subscriptions: Vec<SubscriptionView>,
-    servers: Vec<ServerView>,
-    active_server_id: Option<String>,
-}
-
 struct HealthState {
+    last_seen_gen: u64,
     consecutive_failures: u8,
     degraded_notified: bool,
     offline_failover_logged: bool,
     last_failover: Option<Instant>,
+}
+
+impl HealthState {
+    fn new() -> Self {
+        Self {
+            last_seen_gen: 0,
+            consecutive_failures: 0,
+            degraded_notified: false,
+            offline_failover_logged: false,
+            last_failover: None,
+        }
+    }
+
+    fn reset_for_generation(&mut self, gen: u64) {
+        if self.last_seen_gen != gen {
+            self.last_seen_gen = gen;
+            self.consecutive_failures = 0;
+            self.degraded_notified = false;
+            self.offline_failover_logged = false;
+        }
+    }
+
+    fn clear_failures(&mut self) {
+        self.consecutive_failures = 0;
+        self.degraded_notified = false;
+        self.offline_failover_logged = false;
+    }
 }
 
 /// Periodically verifies live tunnel connectivity through Xray's dedicated loopback `health-in`
@@ -43,12 +64,7 @@ pub fn spawn_health_watcher(app: AppHandle) {
     let _ = thread::Builder::new()
         .name("noctis-health".to_string())
         .spawn(move || {
-            let mut hs = HealthState {
-                consecutive_failures: 0,
-                degraded_notified: false,
-                offline_failover_logged: false,
-                last_failover: None,
-            };
+            let mut hs = HealthState::new();
 
             loop {
                 thread::sleep(Duration::from_secs(HEALTH_POLL_SECS));
@@ -65,11 +81,10 @@ pub fn spawn_health_watcher(app: AppHandle) {
 fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
     let state = app.state::<AppState>();
     let start_gen = state.xray.current_generation();
+    hs.reset_for_generation(start_gen);
     let status = state.xray.status();
     if !status.connected {
-        hs.consecutive_failures = 0;
-        hs.degraded_notified = false;
-        hs.offline_failover_logged = false;
+        hs.clear_failures();
         return;
     }
     if state
@@ -85,13 +100,14 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
         return;
     };
 
-    let (auto_failover, tun_name, current_srv_id, current_srv_name) = {
+    let (auto_failover, tun_name, direct_dns, current_srv_id, current_srv_name) = {
         let Ok(guard) = state.settings.lock() else {
             return;
         };
         (
             guard.prefs.auto_failover,
             guard.prefs.tun_name.clone(),
+            guard.prefs.dns.direct_dns.clone(),
             status.server_id.clone(),
             status.server_name.clone().unwrap_or_default(),
         )
@@ -206,8 +222,12 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
     }
 
     let res_dir = app.path().resource_dir().ok();
-    let Ok(delays) = probe_real_delays(state.store.data_dir(), res_dir.as_deref(), &candidates)
-    else {
+    let Ok(delays) = probe_real_delays(
+        state.store.data_dir(),
+        res_dir.as_deref(),
+        &candidates,
+        Some(direct_dns.as_str()),
+    ) else {
         return;
     };
 
@@ -231,17 +251,27 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
         return;
     };
 
-    // Abort failover if the user disconnected, reconnected, or switched server while probing.
-    if state.xray.current_generation() != start_gen || !state.xray.status().connected {
-        hs.consecutive_failures = 0;
-        hs.degraded_notified = false;
-        return;
-    }
-
     let best_id = best_srv.id.clone();
     let best_name = best_srv.name.clone();
-    let updated_payload = {
+    let _connecting = state.xray.begin_connecting();
+    // Atomically verify under `settings` lock that the server still exists AND claim the next
+    // generation via CAS so failover can never override a concurrent Disconnect or server switch.
+    let failover_plan = {
         let Ok(mut guard) = state.settings.lock() else {
+            return;
+        };
+        if !state.xray.status().connected {
+            hs.clear_failures();
+            return;
+        }
+        let Some(target_srv) = guard.servers.iter().find(|s| s.id == best_id).cloned() else {
+            return;
+        };
+        let Some(preset) = guard.prefs.active_preset().cloned() else {
+            return;
+        };
+        let Some(new_gen) = state.xray.try_bump_generation(start_gen) else {
+            hs.clear_failures();
             return;
         };
         for srv in &mut guard.servers {
@@ -249,11 +279,11 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
                 srv.ping_ms = Some(ms);
             }
         }
-        guard.active_server_id = Some(best_id);
+        guard.active_server_id = Some(best_id.clone());
         if !state.read_only {
             let _ = state.store.save(&guard);
         }
-        FailoverStatePayload {
+        let payload = SubscriptionsUpdatedEvent {
             subscriptions: guard
                 .subscriptions
                 .iter()
@@ -261,8 +291,11 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
                 .collect(),
             servers: guard.servers.iter().map(ServerView::from).collect(),
             active_server_id: guard.active_server_id.clone(),
-        }
+        };
+        (new_gen, guard.prefs.clone(), target_srv, preset, payload)
     };
+    let (new_gen, prefs, target_srv, preset, updated_payload) = failover_plan;
+    hs.last_seen_gen = new_gen;
 
     state.xray.push_log(
         Some(app),
@@ -270,10 +303,26 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
         format!("Автопереключение на запасной сервер «{best_name}» ({best_ms} ms)..."),
     );
     let _ = app.emit("subscriptions-updated", updated_payload);
-    match crate::commands::connect_blocking(app, &state) {
+
+    let geo_ok =
+        get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())
+            .map(|(_, idx)| validate_preset_geo_tags(&preset, &idx).is_empty())
+            .unwrap_or(false);
+    if !geo_ok {
+        return;
+    }
+
+    match state.xray.start(
+        app,
+        state.store.data_dir(),
+        res_dir.as_deref(),
+        &prefs,
+        &target_srv,
+        &preset,
+        Some(new_gen),
+    ) {
         Ok(_) => {
-            hs.consecutive_failures = 0;
-            hs.degraded_notified = false;
+            hs.clear_failures();
         }
         Err(err) => {
             state.xray.push_log(
@@ -282,5 +331,31 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
                 format!("Не удалось переключиться на «{best_name}»: {err}"),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resets_failure_counters_when_generation_changes() {
+        let mut hs = HealthState::new();
+        hs.reset_for_generation(1);
+        hs.consecutive_failures = 3;
+        hs.degraded_notified = true;
+        hs.offline_failover_logged = true;
+
+        // Same generation preserves state.
+        hs.reset_for_generation(1);
+        assert_eq!(hs.consecutive_failures, 3);
+        assert!(hs.degraded_notified);
+
+        // Switching servers / reconnecting bumps generation and resets failure state cleanly.
+        hs.reset_for_generation(2);
+        assert_eq!(hs.last_seen_gen, 2);
+        assert_eq!(hs.consecutive_failures, 0);
+        assert!(!hs.degraded_notified);
+        assert!(!hs.offline_failover_logged);
     }
 }

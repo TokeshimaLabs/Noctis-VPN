@@ -153,7 +153,7 @@ mod win {
                     continue;
                 }
                 // Prefer IPv4 default routes slightly on equal metric for deterministic fingerprinting.
-                let sort_metric = row.Metric.saturating_mul(2) + u32::from(family == AF_INET6);
+                let sort_metric = route_sort_metric(row.Metric, family == AF_INET6);
                 match winner {
                     Some((best_metric, _)) if sort_metric >= best_metric => {}
                     _ => winner = Some((sort_metric, (luid, family, hop))),
@@ -353,16 +353,9 @@ fn run_netwatch_tick(
                 "WARN",
                 format!("Автопереключение/переподключение не удалось: {err}"),
             );
-            let cur = state.xray.status();
-            let _ = app.emit(
-                "connection-state",
-                crate::xray::runner::ConnectionStatus {
-                    connected: cur.connected,
-                    kill_switch_active: cur.kill_switch_active,
-                    error: Some(err),
-                    ..Default::default()
-                },
-            );
+            let mut cur = state.xray.status();
+            cur.error = Some(err);
+            let _ = app.emit("connection-state", &cur);
             let now = Instant::now();
             let gen_now = state.xray.current_generation();
             *retry = Some(match retry.take() {
@@ -389,4 +382,22 @@ fn run_netwatch_tick(
     *last_phys_route = win::physical_default_route(fresh_luid);
     *last_net_seq = NET_EVENT_SEQ.load(Ordering::Acquire);
     *last_resume_seq = RESUME_EVENT_SEQ.load(Ordering::Acquire);
+}
+
+#[cfg(any(windows, test))]
+fn route_sort_metric(metric: u32, is_ipv6: bool) -> u32 {
+    metric.saturating_mul(2).saturating_add(u32::from(is_ipv6))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_sort_metric_never_overflows_on_unused_metric() {
+        assert_eq!(route_sort_metric(10, false), 20);
+        assert_eq!(route_sort_metric(10, true), 21);
+        assert_eq!(route_sort_metric(u32::MAX, true), u32::MAX);
+        assert_eq!(route_sort_metric(0x8000_0000, true), u32::MAX);
+    }
 }

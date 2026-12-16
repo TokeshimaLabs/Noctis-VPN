@@ -132,6 +132,7 @@ export interface AppDialogsProps {
   onBackupPasswordChange: (v: string) => void
   onBackupPasswordConfirmChange: (v: string) => void
   onBackupSelectFile: (name: string, content: string) => void
+  onBackupFileError: (msg: string) => void
   onBackupExport: () => void
   onBackupImport: () => void
   onRevealBackup: (path: string) => void
@@ -194,7 +195,7 @@ export function AppDialogs(props: AppDialogsProps) {
           {appInfo.uacSafetyWarning ? (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-lg border border-[rgba(251,191,36,0.38)] bg-elevated p-2.5 text-xs text-warn"
+              className="flex items-start gap-2 rounded-lg border border-[var(--warn-border)] bg-elevated p-2.5 text-xs text-warn"
             >
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
               <span>{appInfo.uacSafetyWarning}</span>
@@ -278,7 +279,7 @@ export function AppDialogs(props: AppDialogsProps) {
                 ))}
               </div>
 
-              <div className="flex items-start gap-2 rounded-lg border border-[rgba(251,191,36,0.3)] bg-elevated p-2.5 text-xs text-muted-foreground">
+              <div className="flex items-start gap-2 rounded-lg border border-[var(--warn-border)] bg-elevated p-2.5 text-xs text-muted-foreground">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
                 <span>{props.diagPreview.warning}</span>
               </div>
@@ -309,7 +310,7 @@ export function AppDialogs(props: AppDialogsProps) {
           {props.diagError ? (
             <div
               role="alert"
-              className="rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+              className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
             >
               {props.diagError}
             </div>
@@ -382,7 +383,7 @@ export function AppDialogs(props: AppDialogsProps) {
               </div>
               <div className="h-1.5 w-full overflow-hidden rounded-full bg-background">
                 <div
-                  className="h-full rounded-full bg-primary transition-all duration-150"
+                  className="h-full rounded-full bg-primary transition-[width] duration-150"
                   style={{ width: `${updatePct ?? 15}%` }}
                 />
               </div>
@@ -435,6 +436,7 @@ export function AppDialogs(props: AppDialogsProps) {
           </DialogHeader>
           <Textarea
             rows={6}
+            aria-label="Ссылки профилей, URL подписок или Xray JSON"
             className="font-mono-num"
             placeholder={
               'vless://uuid@host:443?security=reality&sni=example.com&pbk=...#Server\nhttps://example.com/sub/...'
@@ -470,7 +472,7 @@ export function AppDialogs(props: AppDialogsProps) {
           {props.importFeedback ? (
             <div
               role="alert"
-              className="whitespace-pre-wrap rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+              className="whitespace-pre-wrap rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
             >
               {props.importFeedback}
             </div>
@@ -530,7 +532,7 @@ export function AppDialogs(props: AppDialogsProps) {
             {props.qrWarning ? (
               <div
                 role="alert"
-                className="flex w-full items-start gap-2 rounded-lg border border-[rgba(251,191,36,0.38)] bg-elevated p-2.5 text-xs text-warn"
+                className="flex w-full items-start gap-2 rounded-lg border border-[var(--warn-border)] bg-elevated p-2.5 text-xs text-warn"
               >
                 <AlertTriangle className="mt-0.5 size-4 shrink-0" />
                 <span>{props.qrWarning}</span>
@@ -588,7 +590,7 @@ export function AppDialogs(props: AppDialogsProps) {
                 value={props.subUaPreset}
                 onValueChange={(v) => props.onSubUaPresetChange(v as SubUaPreset)}
               >
-                <SelectTrigger>
+                <SelectTrigger aria-label="User-Agent запроса">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -601,6 +603,7 @@ export function AppDialogs(props: AppDialogsProps) {
               </Select>
               {props.subUaPreset === 'custom' ? (
                 <Input
+                  aria-label="Пользовательский User-Agent"
                   className="font-mono-num"
                   placeholder="Например: MyClient/1.0"
                   value={props.subCustomUa}
@@ -617,7 +620,7 @@ export function AppDialogs(props: AppDialogsProps) {
             {props.subFeedback ? (
               <div
                 role="alert"
-                className="whitespace-pre-wrap rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+                className="whitespace-pre-wrap rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
               >
                 {props.subFeedback}
               </div>
@@ -680,7 +683,7 @@ export function AppDialogs(props: AppDialogsProps) {
                 value={props.draftRuleAction}
                 onValueChange={(v) => props.onDraftRuleActionChange(v as RuleAction)}
               >
-                <SelectTrigger>
+                <SelectTrigger aria-label="Действие правила">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -768,6 +771,7 @@ export function AppDialogs(props: AppDialogsProps) {
             <div className="grid grid-cols-12 gap-2">
               <div className="col-span-6">
                 <Input
+                  aria-label="Поиск процесса или службы"
                   placeholder="Поиск процесса или службы..."
                   value={props.procSearch}
                   onChange={(e) => props.onProcSearchChange(e.target.value)}
@@ -775,6 +779,7 @@ export function AppDialogs(props: AppDialogsProps) {
               </div>
               <div className="col-span-6 flex gap-1.5">
                 <Input
+                  aria-label="Добавить процесс вручную"
                   className="font-mono-num"
                   placeholder="Вручную: Discord или C:/.../Discord/"
                   value={props.draftProcInput}
@@ -789,6 +794,7 @@ export function AppDialogs(props: AppDialogsProps) {
                 <Button
                   type="button"
                   variant="outline"
+                  aria-label="Добавить процесс в правило"
                   onClick={() => {
                     const next = props.draftProcInput.trim()
                     if (next) props.onAddDraftProcess(next)
@@ -801,7 +807,7 @@ export function AppDialogs(props: AppDialogsProps) {
 
             <ProcessChipList items={props.draftProcesses} onRemove={props.onRemoveDraftProcess} />
 
-            <div className="grid max-h-44 grid-cols-2 gap-1.5 overflow-y-auto pr-1">
+            <div className="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2">
               {props.filteredProcCandidates.length === 0 ? (
                 <div className="col-span-2 py-4 text-center text-xs text-muted-foreground">
                   {props.procLoading ? 'Сканирование процессов и служб...' : 'Ничего не найдено.'}
@@ -882,7 +888,17 @@ export function AppDialogs(props: AppDialogsProps) {
             <Button variant="outline" onClick={() => props.onRuleModalOpenChange(false)}>
               Отмена
             </Button>
-            <Button onClick={props.onSaveDraftRule}>Сохранить правило</Button>
+            <Button
+              disabled={
+                !props.draftDomains.trim() &&
+                !props.draftIps.trim() &&
+                props.draftProcesses.length === 0 &&
+                !props.draftProcInput.trim()
+              }
+              onClick={props.onSaveDraftRule}
+            >
+              Сохранить правило
+            </Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -986,7 +1002,16 @@ export function AppDialogs(props: AppDialogsProps) {
                 onChange={(e) => {
                   const file = e.target.files?.[0]
                   if (file) {
-                    void file.text().then((txt) => props.onBackupSelectFile(file.name, txt))
+                    if (file.size > 10 * 1024 * 1024) {
+                      props.onBackupFileError('Размер файла резервной копии превышает лимит 10 МБ.')
+                    } else {
+                      void file
+                        .text()
+                        .then((txt) => props.onBackupSelectFile(file.name, txt))
+                        .catch(() =>
+                          props.onBackupFileError('Не удалось прочитать выбранный файл .noctis.'),
+                        )
+                    }
                   }
                   e.target.value = ''
                 }}
@@ -1016,7 +1041,7 @@ export function AppDialogs(props: AppDialogsProps) {
                   onChange={(e) => props.onBackupPasswordChange(e.target.value)}
                 />
               </div>
-              <div className="flex items-start gap-2 rounded-lg border border-[rgba(251,191,36,0.3)] bg-elevated p-2.5 text-xs text-muted-foreground">
+              <div className="flex items-start gap-2 rounded-lg border border-[var(--warn-border)] bg-elevated p-2.5 text-xs text-muted-foreground">
                 <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
                 <span>
                   Импорт остановит активное подключение и заменит серверы, подписки, DNS и маршруты.
@@ -1030,7 +1055,7 @@ export function AppDialogs(props: AppDialogsProps) {
           {props.backupFeedback ? (
             <div
               role="alert"
-              className="rounded-lg border border-[rgba(248,113,113,0.32)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
+              className="rounded-lg border border-[var(--danger-border)] bg-[var(--danger-soft)] p-2.5 text-xs text-destructive"
             >
               {props.backupFeedback}
             </div>

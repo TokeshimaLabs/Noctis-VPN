@@ -17,7 +17,9 @@
   --turq-border: rgba(0, 223, 200, 0.34);
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.34);
   --warn: #fbbf24;
+  --warn-border: rgba(251, 191, 36, 0.38);
   --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
 
   /* Semantic tokens for shadcn/ui components */
@@ -36,7 +38,6 @@
   --accent: var(--turq-soft);
   --accent-foreground: var(--turq-text);
   --destructive: var(--danger);
-  --destructive-foreground: #060709;
   --border: var(--border-subtle);
   --input: var(--border-strong);
   --ring: var(--turq);
@@ -53,14 +54,17 @@
   --border-strong: #cbd3dc;
   --ink-main: #0b0d10;
   --ink-muted: #5a6572;
-  --turq: #00a896;
+  --turq: #007d6f;
   --turq-text: #007265;
-  --turq-hover: #008f80;
+  --turq-hover: #006b5f;
   --turq-soft: rgba(0, 114, 101, 0.1);
   --turq-border: rgba(0, 114, 101, 0.34);
+  --primary-foreground: #ffffff;
   --danger: #dc2626;
   --danger-soft: rgba(220, 38, 38, 0.1);
+  --danger-border: rgba(220, 38, 38, 0.34);
   --warn: #b45309;
+  --warn-border: rgba(180, 83, 9, 0.36);
 }
 
 @theme inline {

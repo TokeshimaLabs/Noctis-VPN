@@ -304,16 +304,21 @@ fn redact_local_ipv6(input: &str) -> String {
                 end += 1;
             }
             let token = &input[i..end];
-            if token.contains(':') {
-                let lower = token.to_ascii_lowercase();
-                if (lower.starts_with("fe80:")
-                    || lower.starts_with("fd")
-                    || lower.starts_with("fc"))
-                    && token.parse::<std::net::Ipv6Addr>().is_ok()
-                {
-                    out.push_str("[REDACTED_LOCAL_IP]");
-                    i = end;
-                    continue;
+            let (addr_part, trailing) = if token.ends_with(':') && !token.ends_with("::") {
+                (&token[..token.len() - 1], ":")
+            } else {
+                (token, "")
+            };
+            if addr_part.contains(':') {
+                if let Ok(ip) = addr_part.parse::<std::net::Ipv6Addr>() {
+                    let seg0 = ip.segments()[0];
+                    let is_local = (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xfe00) == 0xfc00;
+                    if is_local {
+                        out.push_str("[REDACTED_LOCAL_IP]");
+                        out.push_str(trailing);
+                        i = end;
+                        continue;
+                    }
                 }
             }
             out.push_str(token);
@@ -334,13 +339,19 @@ fn redact_kv_markers(input: &str) -> String {
         "pbk=",
         "sid=",
         "uuid=",
-        "publicKey=",
+        "publickey=",
         "sni=",
         "host=",
         "token=",
+        "secret=",
+        "auth=",
     ] {
         let mut cursor = 0;
-        while let Some(rel) = out[cursor..].find(marker) {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower[cursor..].find(marker) else {
+                break;
+            };
             let start = cursor + rel + marker.len();
             let end = out[start..]
                 .find(['&', ' ', '"', '\'', ',', ';', '\r', '\n'])
@@ -455,7 +466,7 @@ fn redact_json_value(
     match val {
         Value::Object(map) => {
             for (k, v) in map.iter_mut() {
-                if k == "accounts" {
+                if k.eq_ignore_ascii_case("accounts") {
                     *v = Value::String("[REDACTED]".to_string());
                     continue;
                 }
@@ -467,7 +478,8 @@ fn redact_json_value(
                         continue;
                     }
                 }
-                let redact_leaf = is_sensitive_key(k) || (inside_users && k == "id");
+                let redact_leaf =
+                    is_sensitive_key(k) || (inside_users && k.eq_ignore_ascii_case("id"));
                 if redact_leaf {
                     match v {
                         Value::String(s) if !s.is_empty() && !is_safe_literal(s) => {
@@ -485,7 +497,12 @@ fn redact_json_value(
                         _ => {}
                     }
                 } else {
-                    redact_json_value(v, known_secrets, path_replacements, k == "users");
+                    redact_json_value(
+                        v,
+                        known_secrets,
+                        path_replacements,
+                        k.eq_ignore_ascii_case("users"),
+                    );
                 }
             }
         }
@@ -817,14 +834,26 @@ pub fn reveal_diagnostics_file(path: &Path, data_dir: &Path) -> Result<(), Strin
     #[cfg(windows)]
     {
         let explorer = crate::system::windows_dir().join("explorer.exe");
-        let display = canon.to_string_lossy();
-        let trimmed = display.strip_prefix(r"\\?\").unwrap_or(&display);
+        let display = format_explorer_select_path(&canon);
         std::process::Command::new(explorer)
-            .arg(format!("/select,{trimmed}"))
+            .arg(format!("/select,{display}"))
             .spawn()
             .map_err(|e| format!("Не удалось открыть Проводник: {e}"))?;
     }
     Ok(())
+}
+
+/// Converts Windows extended-length canonical paths (`\\?\C:\...` and `\\?\UNC\server\share\...`)
+/// into normal Win32 paths accepted by `explorer.exe /select,`.
+fn format_explorer_select_path(canon: &Path) -> String {
+    let display = canon.to_string_lossy();
+    if let Some(unc) = display.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    display
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&display)
+        .to_string()
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
@@ -1070,5 +1099,34 @@ mod tests {
     fn resolves_known_desktop_folder_via_shell_api() {
         let dir = known_desktop_dir().expect("Windows Shell must resolve FOLDERID_Desktop");
         assert!(dir.is_dir());
+    }
+
+    #[test]
+    fn redacts_case_insensitive_kv_trailing_colon_ipv6_and_formats_unc_explorer_path() {
+        let line = "Password=TopSecret123 secret=MySec auth=Tok123 fe80::1a2b:3c4d:5e6f:7788: connection refused";
+        let cleaned = redact_text_with_paths(line, &[], &[]);
+        assert!(!cleaned.contains("TopSecret123"));
+        assert!(!cleaned.contains("MySec"));
+        assert!(!cleaned.contains("Tok123"));
+        assert!(!cleaned.contains("fe80::1a2b"));
+        assert!(cleaned.contains("[REDACTED_LOCAL_IP]: connection refused"));
+
+        let mut obj = json!({
+            "Users": [{ "ID": "non-uuid-secret-token" }],
+            "Accounts": [{ "user": "u", "pass": "p" }]
+        });
+        redact_json_value(&mut obj, &[], &[], false);
+        let dump = obj.to_string();
+        assert!(!dump.contains("non-uuid-secret-token"));
+        assert!(!dump.contains("\"pass\""));
+
+        assert_eq!(
+            format_explorer_select_path(Path::new(r"\\?\C:\Users\Alice\Desktop\a.zip")),
+            r"C:\Users\Alice\Desktop\a.zip"
+        );
+        assert_eq!(
+            format_explorer_select_path(Path::new(r"\\?\UNC\fileserver\share\Desktop\a.zip")),
+            r"\\fileserver\share\Desktop\a.zip"
+        );
     }
 }

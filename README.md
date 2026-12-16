@@ -9,17 +9,17 @@
 </p>
 
 <p align="center">
-  <strong>Русский</strong> · <a href="./docs/README.en.md">English</a> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Скачать v0.4.1 Beta</a>
+  <strong>Русский</strong> · <a href="./docs/README.en.md">English</a> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Скачать v0.4.2 Beta</a>
 </p>
 
 ---
 
 ## Скачать
 
-Актуальная версия: **`v0.4.1 Beta`** (Windows 10 / 11, x64) — [перейти к релизам](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
+Актуальная версия: **`v0.4.2 Beta`** (Windows 10 / 11, x64) — [перейти к релизам](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
 
-- **Установщик (`Noctis_0.4.1_x64-setup.exe`)** — стандартная установка (для текущего пользователя или в `Program Files`), хранит настройки в `%APPDATA%\Noctis\` (секреты шифруются Windows DPAPI), поддерживает автоматическое обновление внутри приложения.
-- **Portable (`Noctis-v0.4.1-windows-x64-portable.zip`)** — распакуйте в любую папку и запустите `Noctis.exe`; все настройки и базы хранятся рядом в `.\data\`.
+- **Установщик (`Noctis_0.4.2_x64-setup.exe`)** — стандартная установка (для текущего пользователя или в `Program Files`), хранит настройки в `%APPDATA%\Noctis\` (секреты шифруются Windows DPAPI), поддерживает автоматическое обновление внутри приложения.
+- **Portable (`Noctis-v0.4.2-windows-x64-portable.zip`)** — распакуйте в любую папку и запустите `Noctis.exe`; все настройки и базы хранятся рядом в `.\data\`.
 
 ## Возможности
 
