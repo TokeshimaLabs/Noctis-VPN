@@ -1137,6 +1137,13 @@ fn parse_outbound_traffic(vars: &Value) -> (u64, u64) {
 
 fn classify_xray_log_level(line: &str) -> &'static str {
     let lower = line.to_ascii_lowercase();
+    // Demote known benign Windows/Wintun operational noise to DEBUG so normal TUN startups and
+    // short-lived Windows sockets don't spam red [ERROR] lines into `noctis.log` or the UI.
+    if lower.contains("failed to find matching adapter name")
+        || lower.contains("unables to find local process name")
+    {
+        return "DEBUG";
+    }
     // Honor Xray's explicit bracket level tags first (so `[Info] ... failed to lookup AAAA` isn't marked ERROR).
     if lower.contains("[error]") {
         "ERROR"
@@ -1275,6 +1282,18 @@ mod tests {
         );
         assert_eq!(
             classify_xray_log_level("2026/12/14 00:31:13 [Debug] detail"),
+            "DEBUG"
+        );
+        assert_eq!(
+            classify_xray_log_level(
+                "2026/12/24 21:20:21 Failed to find matching adapter name: Элемент не найден. (Code 0x00000490)"
+            ),
+            "DEBUG"
+        );
+        assert_eq!(
+            classify_xray_log_level(
+                "2026/12/24 21:24:23 [Error] app/router: Unables to find local process name: common/net: not found"
+            ),
             "DEBUG"
         );
     }

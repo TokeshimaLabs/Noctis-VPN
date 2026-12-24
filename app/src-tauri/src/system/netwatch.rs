@@ -251,13 +251,14 @@ fn run_netwatch_tick(
         .unwrap_or((false, String::new(), String::new()));
 
     // Clear pending retry if user manually disconnected/reconnected, disabled the option,
-    // left TUN mode, or exceeded retry limits.
+    // switched to Manual mode, or exceeded retry limits.
+    let mode_supported = matches!(proxy_mode.as_str(), "tun" | "system");
     if let Some(ref r) = retry {
         let user_acted = state.xray.current_generation() != r.expected_gen;
         if status.connected
             || user_acted
             || !enabled
-            || proxy_mode != "tun"
+            || !mode_supported
             || r.attempts >= RETRY_MAX_ATTEMPTS
             || r.started_at.elapsed() >= Duration::from_secs(RETRY_MAX_WINDOW_SECS)
         {
@@ -318,8 +319,8 @@ fn run_netwatch_tick(
             } else {
                 *pending = None;
                 let can_reconnect = enabled
-                    && proxy_mode == "tun"
-                    && ((status.connected && status.proxy_mode == "tun") || retry.is_some());
+                    && mode_supported
+                    && ((status.connected && status.proxy_mode == proxy_mode) || retry.is_some());
                 can_reconnect.then_some(reason)
             }
         } else if let Some(ref r) = retry {
@@ -338,10 +339,17 @@ fn run_netwatch_tick(
         return;
     };
 
+    let mode_label = if proxy_mode == "tun" {
+        "TUN"
+    } else {
+        "System Proxy"
+    };
     state.xray.push_log(
         Some(app),
         "INFO",
-        format!("Обнаружено событие ({reason}) — переподключение Xray-core (TUN)..."),
+        format!(
+            "Обнаружено событие ({reason}) — сброс сокетов и переподключение Xray-core ({mode_label})..."
+        ),
     );
     match crate::commands::connect_blocking(app, &state) {
         Ok(_) => {

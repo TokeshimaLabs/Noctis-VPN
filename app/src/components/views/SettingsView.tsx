@@ -374,8 +374,8 @@ export function SettingsView({
             onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoConnectOnStart: v }))}
           />
           <SettingRow
-            title="Переподключаться после сна и смены сети (TUN)"
-            desc="Перезапускает Xray в TUN при выходе ПК из сна или смене основного маршрута сети"
+            title="Переподключаться после сна и смены сети"
+            desc="Перезапускает Xray и сбрасывает зависшие сокеты при выходе ПК из сна или смене основного маршрута сети"
             checked={prefs.autoReconnectNetwork}
             onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, autoReconnectNetwork: v }))}
           />

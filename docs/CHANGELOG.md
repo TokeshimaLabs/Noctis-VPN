@@ -2,6 +2,17 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.4.3] - 2026-12-24
+
+### Added & Improved
+- **Automatic stale-socket self-healing (`health.rs`):** when 3 consecutive liveness probes fail while the PC has an active physical upstream route, Noctis automatically performs a one-shot silent session restart on the current server (dropping half-open TCP / wedged gRPC HTTP/2 sockets in ~0.5 s while keeping WFP Kill Switch locked in TUN mode, with a 120 s anti-flap cooldown), verifies recovery immediately, and seamlessly falls through to `auto_failover` if the server itself is genuinely unreachable.
+- **Xray TCP keepalive & gRPC anti-stall defaults (`xray/config.rs`):** injects safe default `sockopt.tcpKeepAliveIdle: 30` / `tcpKeepAliveInterval: 15` on proxy outbounds and `grpcSettings` keepalive/window tuning (`idle_timeout: 60`, `health_check_timeout: 20`, `permit_without_stream: false`, `initial_windows_size: 524288`) whenever a profile does not specify them explicitly, preventing silent NAT drops and collapsed HTTP/2 flow-control windows.
+- **Sleep & network-change socket reset in `System Proxy` mode (`netwatch.rs`):** extends automatic post-sleep / route-change reconnect to both `TUN` and `System Proxy` sessions so stale sockets are cleared immediately after waking Windows or switching Wi-Fi.
+
+### Fixed
+- **Suppressed Xray access-log disk spam when Debug mode is off:** sets `"access": "none"` in Xray's `"log"` block whenever `debugMode` is disabled so visited domains are never spammed to stdout or persisted to `noctis.log` during normal use.
+- **Eliminated false `[ERROR]` log noise in TUN mode:** demoted benign Wintun first-create adapter probe (`Failed to find matching adapter name`) and short-lived Windows socket PID lookup warnings (`Unables to find local process name`) to `DEBUG`.
+
 ## [0.4.2] - 2026-12-17
 
 ### Fixed

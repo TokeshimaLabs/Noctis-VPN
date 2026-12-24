@@ -17,6 +17,8 @@ use crate::{
 const HEALTH_POLL_SECS: u64 = 45;
 const STARTUP_GRACE_SECS: u64 = 20;
 const FAILURE_THRESHOLD: u8 = 3;
+const SELF_HEAL_COOLDOWN_SECS: u64 = 120;
+const SELF_HEAL_SETTLE_MS: u64 = 1500;
 const FAILOVER_COOLDOWN_SECS: u64 = 90;
 
 struct HealthState {
@@ -24,6 +26,8 @@ struct HealthState {
     consecutive_failures: u8,
     degraded_notified: bool,
     offline_failover_logged: bool,
+    self_heal_attempted: bool,
+    last_self_heal: Option<Instant>,
     last_failover: Option<Instant>,
 }
 
@@ -34,6 +38,8 @@ impl HealthState {
             consecutive_failures: 0,
             degraded_notified: false,
             offline_failover_logged: false,
+            self_heal_attempted: false,
+            last_self_heal: None,
             last_failover: None,
         }
     }
@@ -44,6 +50,7 @@ impl HealthState {
             self.consecutive_failures = 0;
             self.degraded_notified = false;
             self.offline_failover_logged = false;
+            self.self_heal_attempted = false;
         }
     }
 
@@ -51,6 +58,14 @@ impl HealthState {
         self.consecutive_failures = 0;
         self.degraded_notified = false;
         self.offline_failover_logged = false;
+        self.self_heal_attempted = false;
+    }
+
+    fn can_attempt_self_heal(&self) -> bool {
+        !self.self_heal_attempted
+            && !self
+                .last_self_heal
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(SELF_HEAL_COOLDOWN_SECS))
     }
 }
 
@@ -80,7 +95,7 @@ pub fn spawn_health_watcher(app: AppHandle) {
 
 fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
     let state = app.state::<AppState>();
-    let start_gen = state.xray.current_generation();
+    let mut start_gen = state.xray.current_generation();
     hs.reset_for_generation(start_gen);
     let status = state.xray.status();
     if !status.connected {
@@ -133,9 +148,7 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
             let st = state.xray.status();
             let _ = app.emit("connection-state", &st);
         }
-        hs.consecutive_failures = 0;
-        hs.degraded_notified = false;
-        hs.offline_failover_logged = false;
+        hs.clear_failures();
         return;
     }
 
@@ -146,9 +159,100 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
 
     // Re-check generation before flagging degraded in case user disconnected or switched server.
     if state.xray.current_generation() != start_gen || !state.xray.status().connected {
-        hs.consecutive_failures = 0;
-        hs.degraded_notified = false;
+        hs.clear_failures();
         return;
+    }
+
+    // Self-heal stalled/half-open sockets (e.g. wedged gRPC HTTP/2 or NAT-dropped TCP) once per
+    // outage when the PC has a working physical route, keeping WFP Kill Switch locked in TUN mode.
+    if hs.can_attempt_self_heal() && has_physical_default_route(&tun_name) {
+        let res_dir = app.path().resource_dir().ok();
+        let _connecting = state.xray.begin_connecting();
+        let heal_plan = {
+            let Ok(guard) = state.settings.lock() else {
+                return;
+            };
+            if !state.xray.status().connected {
+                hs.clear_failures();
+                return;
+            }
+            let target_srv = current_srv_id
+                .as_deref()
+                .and_then(|cid| guard.servers.iter().find(|s| s.id == cid))
+                .cloned();
+            let preset = guard.prefs.active_preset().cloned();
+            match (target_srv, preset) {
+                (Some(srv), Some(preset)) => state
+                    .xray
+                    .try_bump_generation(start_gen)
+                    .map(|new_gen| (new_gen, guard.prefs.clone(), srv, preset)),
+                _ => None,
+            }
+        };
+
+        if let Some((new_gen, prefs, srv, preset)) = heal_plan {
+            hs.last_seen_gen = new_gen;
+            hs.last_self_heal = Some(Instant::now());
+            hs.self_heal_attempted = true;
+            hs.degraded_notified = false;
+            start_gen = new_gen;
+            state.xray.push_log(
+                Some(app),
+                "WARN",
+                format!(
+                    "Сервер «{current_srv_name}» не отвечает — сброс зависших сокетов и переподключение..."
+                ),
+            );
+            let geo_ok =
+                get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())
+                    .map(|(_, idx)| validate_preset_geo_tags(&preset, &idx).is_empty())
+                    .unwrap_or(false);
+            if geo_ok
+                && state
+                    .xray
+                    .start(
+                        app,
+                        state.store.data_dir(),
+                        res_dir.as_deref(),
+                        &prefs,
+                        &srv,
+                        &preset,
+                        Some(new_gen),
+                    )
+                    .is_ok()
+            {
+                drop(_connecting);
+                thread::sleep(Duration::from_millis(SELF_HEAL_SETTLE_MS));
+                if state.xray.current_generation() != start_gen || !state.xray.status().connected {
+                    hs.clear_failures();
+                    return;
+                }
+                if let Some((hp, pass)) = state.xray.health_probe_endpoint() {
+                    let probe_addr: SocketAddr = ([127, 0, 0, 1], hp).into();
+                    if probe_active_socks5_rtt(
+                        probe_addr,
+                        Some(("health", pass.as_str())),
+                        Duration::from_secs(5),
+                    )
+                    .is_some()
+                    {
+                        state.xray.set_degraded(false);
+                        state.xray.push_log(
+                            Some(app),
+                            "INFO",
+                            format!(
+                                "Соединение через «{current_srv_name}» восстановлено после сброса зависших сокетов."
+                            ),
+                        );
+                        refresh_tray_status(app, true, Some(&current_srv_name), false);
+                        let st = state.xray.status();
+                        let _ = app.emit("connection-state", &st);
+                        hs.clear_failures();
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     if !hs.degraded_notified {
@@ -357,5 +461,15 @@ mod tests {
         assert_eq!(hs.consecutive_failures, 0);
         assert!(!hs.degraded_notified);
         assert!(!hs.offline_failover_logged);
+        assert!(!hs.self_heal_attempted);
+        assert!(hs.can_attempt_self_heal());
+
+        // Once self-heal runs for an outage, it must not loop until recovery or cooldown.
+        hs.self_heal_attempted = true;
+        hs.last_self_heal = Some(Instant::now());
+        assert!(!hs.can_attempt_self_heal());
+        hs.clear_failures();
+        // Cooldown still protects against rapid flapping even after recovery.
+        assert!(!hs.can_attempt_self_heal());
     }
 }

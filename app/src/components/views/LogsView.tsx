@@ -104,7 +104,7 @@ export function LogsView({
         <div className="flex flex-col gap-0.5">
           <h2 className="text-base font-semibold">Логи и диагностика</h2>
           <p className="text-xs text-muted-foreground">
-            Переключение режима Debug перезапустит ядро Xray с уровнем логирования debug.
+            Включите режим Debug, чтобы видеть все подключения (включая кнопки + Proxy / + Direct).
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">

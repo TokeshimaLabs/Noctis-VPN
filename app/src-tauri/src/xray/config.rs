@@ -145,6 +145,60 @@ fn get_ci<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
         .map(|(_, v)| v)
 }
 
+fn has_key_ci(obj: &Map<String, Value>, name: &str) -> bool {
+    obj.keys().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+/// Applies non-invasive socket keepalive and gRPC anti-stall defaults to the proxy outbound
+/// (only when the imported profile did not already specify those fields) so half-open TCP or
+/// stalled HTTP/2 gRPC connections after NAT drops or packet loss are detected and replaced.
+fn apply_socket_stability_defaults(proxy_obj: &mut Map<String, Value>) {
+    let stream = proxy_obj
+        .entry("streamSettings".to_string())
+        .or_insert_with(|| json!({}));
+    let Some(stream_obj) = stream.as_object_mut() else {
+        return;
+    };
+
+    let sockopt = stream_obj
+        .entry("sockopt".to_string())
+        .or_insert_with(|| json!({}));
+    if let Some(sockopt_obj) = sockopt.as_object_mut() {
+        if !has_key_ci(sockopt_obj, "tcpKeepAliveIdle") {
+            sockopt_obj.insert("tcpKeepAliveIdle".to_string(), json!(30));
+        }
+        if !has_key_ci(sockopt_obj, "tcpKeepAliveInterval") {
+            sockopt_obj.insert("tcpKeepAliveInterval".to_string(), json!(15));
+        }
+    }
+
+    let is_grpc = get_ci(stream_obj, "network")
+        .and_then(Value::as_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case("grpc"));
+    if is_grpc {
+        let grpc_key = stream_obj
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("grpcSettings"))
+            .cloned()
+            .unwrap_or_else(|| "grpcSettings".to_string());
+        let grpc = stream_obj.entry(grpc_key).or_insert_with(|| json!({}));
+        if let Some(grpc_obj) = grpc.as_object_mut() {
+            if !has_key_ci(grpc_obj, "idle_timeout") {
+                grpc_obj.insert("idle_timeout".to_string(), json!(60));
+            }
+            if !has_key_ci(grpc_obj, "health_check_timeout") {
+                grpc_obj.insert("health_check_timeout".to_string(), json!(20));
+            }
+            if !has_key_ci(grpc_obj, "permit_without_stream") {
+                grpc_obj.insert("permit_without_stream".to_string(), Value::Bool(false));
+            }
+            if !has_key_ci(grpc_obj, "initial_windows_size") {
+                grpc_obj.insert("initial_windows_size".to_string(), json!(524288));
+            }
+        }
+    }
+}
+
 fn has_any_flow(outbound: &Map<String, Value>) -> bool {
     get_ci(outbound, "settings")
         .and_then(Value::as_object)
@@ -190,6 +244,7 @@ pub fn build_xray_config(
     };
     proxy_obj.insert("tag".to_string(), Value::String("proxy".to_string()));
     sanitize_outbound_json(proxy_obj);
+    apply_socket_stability_defaults(proxy_obj);
 
     // Mux breaks XTLS Vision flow; strip any casing of `mux` first (Go JSON is case-insensitive).
     proxy_obj.retain(|k, _| !k.eq_ignore_ascii_case("mux"));
@@ -514,10 +569,16 @@ pub fn build_xray_config(
         "outboundTag": preset.default_outbound
     }));
 
+    let log_block = if prefs.debug_mode {
+        json!({ "loglevel": "debug" })
+    } else {
+        // Silence per-connection access logs when Debug is off so visited domains are never
+        // spammed to stdout/disk `noctis.log` during normal operation.
+        json!({ "loglevel": "warning", "access": "none" })
+    };
+
     Ok(json!({
-        "log": {
-            "loglevel": if prefs.debug_mode { "debug" } else { "warning" }
-        },
+        "log": log_block,
         "stats": {},
         "policy": {
             "system": {
@@ -1289,5 +1350,48 @@ mod tests {
             probe_cfg.pointer("/outbounds/0/streamSettings/sockopt/domainStrategy"),
             Some(&json!("UseIP"))
         );
+    }
+
+    #[test]
+    fn applies_keepalive_grpc_anti_stall_defaults_and_access_log_suppression() {
+        let grpc_srv = parse_single_uri(
+            "trojan://pass@edge.example.com:443?type=grpc&security=tls&serviceName=grpc#TrGrpc",
+        )
+        .unwrap();
+        let prefs = Preferences::default();
+        let preset = prefs.active_preset().unwrap().clone();
+        let cfg = build_xray_config(&prefs, &grpc_srv, &preset, 19003, None, None).unwrap();
+
+        assert_eq!(cfg.pointer("/log/access"), Some(&json!("none")));
+        assert_eq!(cfg.pointer("/log/loglevel"), Some(&json!("warning")));
+        assert_eq!(
+            cfg.pointer("/outbounds/0/streamSettings/sockopt/tcpKeepAliveIdle"),
+            Some(&json!(30))
+        );
+        assert_eq!(
+            cfg.pointer("/outbounds/0/streamSettings/sockopt/tcpKeepAliveInterval"),
+            Some(&json!(15))
+        );
+        assert_eq!(
+            cfg.pointer("/outbounds/0/streamSettings/grpcSettings/idle_timeout"),
+            Some(&json!(60))
+        );
+        assert_eq!(
+            cfg.pointer("/outbounds/0/streamSettings/grpcSettings/health_check_timeout"),
+            Some(&json!(20))
+        );
+        assert_eq!(
+            cfg.pointer("/outbounds/0/streamSettings/grpcSettings/initial_windows_size"),
+            Some(&json!(524288))
+        );
+
+        let debug_prefs = Preferences {
+            debug_mode: true,
+            ..Default::default()
+        };
+        let debug_cfg =
+            build_xray_config(&debug_prefs, &grpc_srv, &preset, 19004, None, None).unwrap();
+        assert!(debug_cfg.pointer("/log/access").is_none());
+        assert_eq!(debug_cfg.pointer("/log/loglevel"), Some(&json!("debug")));
     }
 }
