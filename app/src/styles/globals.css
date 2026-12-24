@@ -41,30 +41,30 @@
   --border: var(--border-subtle);
   --input: var(--border-strong);
   --ring: var(--turq);
-  --radius: 0.5rem;
 }
 
 .light {
   color-scheme: light;
-  --bg-app: #f5f7f9;
-  --bg-sidebar: #ffffff;
-  --bg-surface: #ffffff;
-  --bg-elevated: #edf1f5;
-  --border-subtle: #e1e6ec;
-  --border-strong: #cbd3dc;
-  --ink-main: #0b0d10;
-  --ink-muted: #5a6572;
-  --turq: #007d6f;
-  --turq-text: #007265;
-  --turq-hover: #006b5f;
-  --turq-soft: rgba(0, 114, 101, 0.1);
-  --turq-border: rgba(0, 114, 101, 0.34);
-  --primary-foreground: #ffffff;
-  --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.1);
-  --danger-border: rgba(220, 38, 38, 0.34);
-  --warn: #b45309;
-  --warn-border: rgba(180, 83, 9, 0.36);
+  /* Warm Crème Brûlée palette — low-glare custard cream surfaces with WCAG AA >= 4.5:1 contrast */
+  --bg-app: #f3ead8;
+  --bg-sidebar: #ede1cb;
+  --bg-surface: #f8f2e6;
+  --bg-elevated: #e9dcc5;
+  --border-subtle: #dfd0b6;
+  --border-strong: #c7b494;
+  --ink-main: #231d16;
+  --ink-muted: #5d503f;
+  --turq: #0b7569;
+  --turq-text: #08655b;
+  --turq-hover: #075c53;
+  --turq-soft: rgba(11, 117, 105, 0.11);
+  --turq-border: rgba(11, 117, 105, 0.38);
+  --primary-foreground: #fdf9f1;
+  --danger: #b42318;
+  --danger-soft: rgba(180, 35, 24, 0.1);
+  --danger-border: rgba(180, 35, 24, 0.36);
+  --warn: #8c3c0c;
+  --warn-border: rgba(140, 60, 12, 0.38);
 }
 
 @theme inline {
@@ -96,40 +96,42 @@
   --color-warn: var(--warn);
 }
 
-* {
-  box-sizing: border-box;
-  border-color: var(--border-subtle);
-}
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-subtle);
+  }
 
-html,
-body,
-#root {
-  height: 100%;
-  margin: 0;
-  padding: 0;
-}
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+  }
 
-body {
-  background-color: var(--bg-app);
-  color: var(--ink-main);
-  font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 14px;
-  line-height: 1.45;
-  -webkit-font-smoothing: antialiased;
-  user-select: none;
-}
+  body {
+    background-color: var(--bg-app);
+    color: var(--ink-main);
+    font-family: "Segoe UI Variable", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
 
-input,
-textarea,
-pre,
-code {
-  user-select: text;
-}
+  input,
+  textarea,
+  pre,
+  code {
+    user-select: text;
+  }
 
-button:focus-visible,
-[role="button"]:focus-visible {
-  outline: 2px solid var(--ring);
-  outline-offset: 2px;
+  button:focus-visible,
+  [role="button"]:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
 }
 
 .font-mono-num {

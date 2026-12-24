@@ -12,6 +12,7 @@ type LogLevelFilter = 'ALL' | 'INFO' | 'WARN' | 'ERROR' | 'DEBUG'
 
 interface LogsViewProps {
   debugMode: boolean
+  actionNotice: string | null
   onToggleDebugMode: (v: boolean) => void
   onClearLogs: () => void
   onOpenDiagnostics: () => void
@@ -43,7 +44,7 @@ const LogRow = memo(function LogRow({ entry, onAddDomainRule }: LogRowProps) {
       </span>
       <span className="min-w-0 flex-1 text-foreground">{entry.message}</span>
       {domain ? (
-        <span className="flex shrink-0 items-center gap-1 opacity-75 transition-opacity group-hover:opacity-100">
+        <span className="flex shrink-0 items-center gap-1 select-none">
           <button
             type="button"
             title={`Направить ${domain} через VPN (добавить в текущий пресет)`}
@@ -56,7 +57,7 @@ const LogRow = memo(function LogRow({ entry, onAddDomainRule }: LogRowProps) {
             type="button"
             title={`Направить ${domain} напрямую (добавить в текущий пресет)`}
             onClick={() => onAddDomainRule(domain, 'direct')}
-            className="rounded border border-border bg-card px-1.5 py-px text-[10px] font-medium text-muted-foreground cursor-pointer hover:text-foreground"
+            className="rounded border border-border-strong bg-card px-1.5 py-px text-[10px] font-medium text-foreground cursor-pointer hover:bg-elevated"
           >
             + Direct
           </button>
@@ -68,6 +69,7 @@ const LogRow = memo(function LogRow({ entry, onAddDomainRule }: LogRowProps) {
 
 export function LogsView({
   debugMode,
+  actionNotice,
   onToggleDebugMode,
   onClearLogs,
   onOpenDiagnostics,
@@ -128,28 +130,40 @@ export function LogsView({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5">
-        {(['ALL', 'INFO', 'WARN', 'ERROR', 'DEBUG'] as const).map((lvl) => (
-          <button
-            key={lvl}
-            type="button"
-            onClick={() => setLogFilter(lvl)}
-            className={cn(
-              'h-7 rounded-lg border px-2.5 font-mono-num text-xs font-medium cursor-pointer transition-colors',
-              logFilter === lvl
-                ? 'border-turq-border bg-turq-soft text-turq-text'
-                : 'border-border bg-card text-muted-foreground hover:text-foreground',
-            )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(['ALL', 'INFO', 'WARN', 'ERROR', 'DEBUG'] as const).map((lvl) => (
+            <button
+              key={lvl}
+              type="button"
+              aria-pressed={logFilter === lvl}
+              onClick={() => setLogFilter(lvl)}
+              className={cn(
+                'h-7 rounded-lg border px-2.5 font-mono-num text-xs font-medium cursor-pointer transition-colors',
+                logFilter === lvl
+                  ? 'border-turq-border bg-turq-soft text-turq-text'
+                  : 'border-border bg-card text-muted-foreground hover:text-foreground',
+              )}
+            >
+              {lvl === 'ALL' ? `Все (${logs.length})` : lvl}
+            </button>
+          ))}
+        </div>
+        {actionNotice ? (
+          <span
+            role="status"
+            aria-live="polite"
+            className="rounded-lg border border-turq-border bg-turq-soft px-2.5 py-1 text-xs font-medium text-turq-text"
           >
-            {lvl === 'ALL' ? `Все (${logs.length})` : lvl}
-          </button>
-        ))}
+            {actionNotice}
+          </span>
+        ) : null}
       </div>
 
       <div
         ref={containerRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto rounded-xl border border-border bg-sidebar p-4 font-mono-num text-xs leading-relaxed"
+        className="flex-1 select-text overflow-y-auto rounded-xl border border-border bg-sidebar p-4 font-mono-num text-xs leading-relaxed"
       >
         {filteredLogs.length === 0 ? (
           <div className="text-muted-foreground">Нет записей лога для выбранного фильтра.</div>

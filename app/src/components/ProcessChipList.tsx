@@ -18,7 +18,11 @@ export function ProcessChipList({ items, onRemove }: ProcessChipListProps) {
   const measureOverflow = useCallback(() => {
     const el = containerRef.current
     if (!el) return
-    setOverflowsTwoRows(el.scrollHeight > TWO_ROW_MAX_PX + 2)
+    const nextOverflows = el.scrollHeight > TWO_ROW_MAX_PX + 2
+    setOverflowsTwoRows(nextOverflows)
+    if (!nextOverflows) {
+      setExpanded(false)
+    }
   }, [])
 
   useLayoutEffect(() => {
@@ -40,15 +44,15 @@ export function ProcessChipList({ items, onRemove }: ProcessChipListProps) {
           maxHeight: expanded ? `${FIVE_ROW_MAX_PX}px` : `${TWO_ROW_MAX_PX}px`,
         }}
         className={cn(
-          'flex flex-wrap gap-1.5 transition-[max-height] duration-150',
-          expanded ? 'overflow-y-auto pr-1' : 'overflow-hidden',
+          'flex flex-wrap gap-1.5 overflow-y-auto pr-1 transition-[max-height] duration-150',
         )}
       >
         {items.map((item) => (
           <button
             key={item}
             type="button"
-            title={item}
+            title={`Удалить ${item}`}
+            aria-label={`Удалить процесс ${item}`}
             onClick={() => onRemove(item)}
             className="inline-flex h-[26px] max-w-full items-center gap-1.5 rounded-md border border-turq-border bg-turq-soft px-2 font-mono-num text-xs text-turq-text cursor-pointer"
           >

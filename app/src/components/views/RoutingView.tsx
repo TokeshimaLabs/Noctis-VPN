@@ -103,6 +103,7 @@ export function RoutingView({
               <button
                 key={preset.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onSelectPreset(preset.id)}
                 className={cn(
                   'btn-tactile flex flex-col gap-1 rounded-xl border p-3 text-left cursor-pointer',
@@ -133,6 +134,7 @@ export function RoutingView({
                   <div className="flex min-w-0 flex-1 items-center gap-1.5">
                     <Input
                       autoFocus
+                      aria-label="Новое имя пресета"
                       className="h-7 text-sm font-semibold"
                       value={presetNameDraft}
                       onChange={(e) => setPresetNameDraft(e.target.value)}
@@ -320,10 +322,12 @@ export function RoutingView({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex min-w-0 flex-wrap gap-1.5">
                     {rule.domains.map((d) => (
                       <Badge
                         key={`d-${d}`}
+                        title={d}
+                        className="max-w-full truncate"
                         variant={invalidGeoTagSet.has(`${rule.id}::${d}`) ? 'destructive' : 'muted'}
                       >
                         dom: {d}
@@ -332,6 +336,8 @@ export function RoutingView({
                     {rule.ips.map((ip) => (
                       <Badge
                         key={`ip-${ip}`}
+                        title={ip}
+                        className="max-w-full truncate"
                         variant={
                           invalidGeoTagSet.has(`${rule.id}::${ip}`) ? 'destructive' : 'muted'
                         }
@@ -340,7 +346,12 @@ export function RoutingView({
                       </Badge>
                     ))}
                     {rule.processes.map((proc) => (
-                      <Badge key={`p-${proc}`} variant="default">
+                      <Badge
+                        key={`p-${proc}`}
+                        title={proc}
+                        className="max-w-full truncate"
+                        variant="default"
+                      >
                         exe: {proc}
                       </Badge>
                     ))}
@@ -362,6 +373,7 @@ export function RoutingView({
               id="remote-dns"
               spellCheck={false}
               aria-invalid={Boolean(fieldErrors.remoteDns)}
+              aria-describedby={fieldErrors.remoteDns ? 'remote-dns-error' : undefined}
               className="font-mono-num"
               value={remoteDnsDraft}
               onChange={(e) => onRemoteDnsDraftChange(e.target.value)}
@@ -372,7 +384,9 @@ export function RoutingView({
               }}
             />
             {fieldErrors.remoteDns ? (
-              <span className="text-xs text-destructive">{fieldErrors.remoteDns}</span>
+              <span id="remote-dns-error" role="alert" className="text-xs text-destructive">
+                {fieldErrors.remoteDns}
+              </span>
             ) : null}
           </div>
 
@@ -384,6 +398,7 @@ export function RoutingView({
               id="direct-dns"
               spellCheck={false}
               aria-invalid={Boolean(fieldErrors.directDns)}
+              aria-describedby={fieldErrors.directDns ? 'direct-dns-error' : undefined}
               className="font-mono-num"
               value={directDnsDraft}
               onChange={(e) => onDirectDnsDraftChange(e.target.value)}
@@ -394,7 +409,9 @@ export function RoutingView({
               }}
             />
             {fieldErrors.directDns ? (
-              <span className="text-xs text-destructive">{fieldErrors.directDns}</span>
+              <span id="direct-dns-error" role="alert" className="text-xs text-destructive">
+                {fieldErrors.directDns}
+              </span>
             ) : null}
           </div>
         </div>

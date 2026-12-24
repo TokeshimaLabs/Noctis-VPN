@@ -16,6 +16,42 @@ fn normalize_win_path(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+const PROTECTED_SIDECARS: &[&str] = &[
+    "xray.exe",
+    "xray-x86_64-pc-windows-msvc.exe",
+    "binaries\\xray-x86_64-pc-windows-msvc.exe",
+    "wintun.dll",
+];
+
+/// Verifies owner + DACL protection on `exe`, every ancestor directory (up to `stop_root` if
+/// provided, otherwise every non-root ancestor), and colocated elevated sidecar binaries.
+fn is_exe_tree_dacl_protected(exe: &Path, stop_root: Option<&str>) -> bool {
+    if !win::is_path_dacl_protected(exe) {
+        return false;
+    }
+    let Some(install_dir) = exe.parent() else {
+        return false;
+    };
+    for anc in install_dir.ancestors() {
+        if stop_root.is_none() && anc.parent().is_none() {
+            break;
+        }
+        if !win::is_path_dacl_protected(anc) {
+            return false;
+        }
+        if stop_root.is_some_and(|root| normalize_win_path(anc) == root) {
+            break;
+        }
+    }
+    for sidecar in PROTECTED_SIDECARS {
+        let p = install_dir.join(sidecar);
+        if p.exists() && !win::is_path_dacl_protected(&p) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Returns `true` only when `exe` is inside Program Files AND the actual Windows owner + DACL
 /// on `exe`, every ancestor directory up to the Program Files root, and colocated `xray.exe` /
 /// `wintun.dll` (when present) block write/modify/delete for non-admin principals.
@@ -23,39 +59,7 @@ pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
     let Some(matched_root) = matching_program_files_root(exe) else {
         return false;
     };
-    if !win::is_path_dacl_protected(exe) {
-        return false;
-    }
-
-    // Verify every ancestor directory up to and including the matched Program Files root so a
-    // relaxed intermediate parent cannot allow renaming the install directory out of the way.
-    let Some(install_dir) = exe.parent() else {
-        return false;
-    };
-    let mut cur = Some(install_dir);
-    while let Some(dir) = cur {
-        if !win::is_path_dacl_protected(dir) {
-            return false;
-        }
-        if normalize_win_path(dir) == matched_root {
-            break;
-        }
-        cur = dir.parent();
-    }
-
-    // Also verify elevated sidecar binaries in the install directory if present.
-    for sidecar in [
-        "xray.exe",
-        "xray-x86_64-pc-windows-msvc.exe",
-        "binaries\\xray-x86_64-pc-windows-msvc.exe",
-        "wintun.dll",
-    ] {
-        let p = install_dir.join(sidecar);
-        if p.exists() && !win::is_path_dacl_protected(&p) {
-            return false;
-        }
-    }
-    true
+    is_exe_tree_dacl_protected(exe, Some(&matched_root))
 }
 
 /// Checks whether elevating `exe` (and writing into `data_dir`) carries local privilege risks:
@@ -122,34 +126,7 @@ fn has_reparse_point_in_paths(exe: &Path, data_dir: &Path) -> bool {
 }
 
 fn is_exe_and_sidecars_dacl_protected(exe: &Path) -> bool {
-    if !win::is_path_dacl_protected(exe) {
-        return false;
-    }
-    let Some(install_dir) = exe.parent() else {
-        return false;
-    };
-    // Every non-root ancestor directory must be DACL-protected so an unprivileged user
-    // cannot rename a parent folder and swap the elevated executable.
-    for anc in install_dir.ancestors() {
-        if anc.parent().is_none() {
-            break;
-        }
-        if !win::is_path_dacl_protected(anc) {
-            return false;
-        }
-    }
-    for sidecar in [
-        "xray.exe",
-        "xray-x86_64-pc-windows-msvc.exe",
-        "binaries\\xray-x86_64-pc-windows-msvc.exe",
-        "wintun.dll",
-    ] {
-        let p = install_dir.join(sidecar);
-        if p.exists() && !win::is_path_dacl_protected(&p) {
-            return false;
-        }
-    }
-    true
+    is_exe_tree_dacl_protected(exe, None)
 }
 
 fn matching_program_files_root(exe: &Path) -> Option<String> {

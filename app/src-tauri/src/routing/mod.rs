@@ -64,9 +64,6 @@ fn ensure_geo_files_with_version(
     resource_dir: Option<&Path>,
     bundled_version: &str,
 ) -> Result<(PathBuf, bool), String> {
-    let geo_dir = data_dir.join("geo");
-    fs::create_dir_all(&geo_dir).map_err(|e| format!("Не удалось создать папку geo: {e}"))?;
-
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Some(res) = resource_dir {
         search_dirs.push(res.join("resources"));
@@ -82,6 +79,26 @@ fn ensure_geo_files_with_version(
     {
         search_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
     }
+
+    // Never write into a user-planted NTFS junction/symlink under `data_dir` when running as Admin:
+    // read bundled `geoip.dat`/`geosite.dat` directly from the install resource directory instead.
+    if crate::system::is_elevated()
+        && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)
+    {
+        if let Some(bundled) = search_dirs
+            .iter()
+            .find(|d| d.join("geoip.dat").exists() && d.join("geosite.dat").exists())
+        {
+            return Ok((bundled.clone(), false));
+        }
+        return Err(
+            "Запись в папку geo заблокирована из-за символьной ссылки/junction при запуске от администратора."
+                .to_string(),
+        );
+    }
+
+    let geo_dir = data_dir.join("geo");
+    fs::create_dir_all(&geo_dir).map_err(|e| format!("Не удалось создать папку geo: {e}"))?;
 
     let meta_path = geo_dir.join(GEO_META_FILE);
     let marker_path = geo_dir.join(BUNDLED_VERSION_MARKER);

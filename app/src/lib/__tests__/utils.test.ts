@@ -99,7 +99,16 @@ describe('settings validators', () => {
       ok: true,
       value: '2606:4700:4700::1111',
     })
+    expect(validateDnsValue('udp://77.88.8.8:5353')).toEqual({
+      ok: true,
+      value: 'udp://77.88.8.8:5353',
+    })
     expect(validateDnsValue('http://1.1.1.1/dns-query').ok).toBe(false)
+    expect(validateDnsValue('https+local://1.1.1.1/dns-query').ok).toBe(false)
+    expect(validateDnsValue('77.88.8.8:5353').ok).toBe(false)
+    expect(validateDnsValue('1.1.1.1/dns-query').ok).toBe(false)
+    expect(validateDnsValue('localhost').ok).toBe(false)
+    expect(validateDnsValue('fakedns').ok).toBe(false)
     expect(validateDnsValue('https://').ok).toBe(false)
     expect(validateDnsValue('1.1.1.1:99999').ok).toBe(false)
     expect(validateDnsValue('dns.google:abc').ok).toBe(false)
@@ -131,6 +140,7 @@ describe('server filtering, sorting, and token splitting', () => {
       makeServer({ id: 'fast', pingMs: 38 }),
     ]
     expect(pickFastestServer(list)?.id).toBe('fast')
+    expect(pickFastestServer([makeServer({ id: 'zero', pingMs: 0 }), list[3]])?.id).toBe('zero')
     expect(pickFastestServer([list[0], list[2]])).toBeNull()
   })
 

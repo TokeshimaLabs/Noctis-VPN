@@ -28,6 +28,7 @@ interface SettingsViewProps {
   fieldErrors: Record<string, string>
   updatingGeo: boolean
   checkingUpdate: boolean
+  installingUpdate: boolean
   resettingNetwork: boolean
   updateResult: UpdateCheckResult | null
   onUpdatePrefs: (updater: (prev: Preferences) => Preferences) => void
@@ -66,6 +67,7 @@ export function SettingsView({
   fieldErrors,
   updatingGeo,
   checkingUpdate,
+  installingUpdate,
   resettingNetwork,
   updateResult,
   onUpdatePrefs,
@@ -94,7 +96,7 @@ export function SettingsView({
       <div className="flex flex-col gap-0.5">
         <h2 className="text-base font-semibold">Настройки ядра, системы и обновлений</h2>
         <p className="text-xs text-muted-foreground">
-          Хранилище: <span className="font-mono-num">{appInfo.dataDir}</span>
+          Хранилище: <span className="select-text font-mono-num">{appInfo.dataDir}</span>
         </p>
       </div>
 
@@ -153,6 +155,7 @@ export function SettingsView({
                 id="socks-port"
                 inputMode="numeric"
                 aria-invalid={Boolean(fieldErrors.socksPort)}
+                aria-describedby={fieldErrors.socksPort ? 'socks-port-error' : undefined}
                 className="font-mono-num"
                 value={socksDraft}
                 onChange={(e) => onSocksDraftChange(e.target.value)}
@@ -163,7 +166,9 @@ export function SettingsView({
                 }}
               />
               {fieldErrors.socksPort ? (
-                <span className="text-xs text-destructive">{fieldErrors.socksPort}</span>
+                <span id="socks-port-error" role="alert" className="text-xs text-destructive">
+                  {fieldErrors.socksPort}
+                </span>
               ) : null}
             </div>
             <div className="flex flex-col gap-1.5">
@@ -174,6 +179,7 @@ export function SettingsView({
                 id="http-port"
                 inputMode="numeric"
                 aria-invalid={Boolean(fieldErrors.httpPort)}
+                aria-describedby={fieldErrors.httpPort ? 'http-port-error' : undefined}
                 className="font-mono-num"
                 value={httpDraft}
                 onChange={(e) => onHttpDraftChange(e.target.value)}
@@ -184,7 +190,9 @@ export function SettingsView({
                 }}
               />
               {fieldErrors.httpPort ? (
-                <span className="text-xs text-destructive">{fieldErrors.httpPort}</span>
+                <span id="http-port-error" role="alert" className="text-xs text-destructive">
+                  {fieldErrors.httpPort}
+                </span>
               ) : null}
             </div>
           </div>
@@ -244,7 +252,9 @@ export function SettingsView({
                 </div>
               </div>
               {fieldErrors.lanAuth ? (
-                <span className="text-xs text-destructive">{fieldErrors.lanAuth}</span>
+                <span id="lan-auth-error" role="alert" className="text-xs text-destructive">
+                  {fieldErrors.lanAuth}
+                </span>
               ) : !prefs.lanUser ? (
                 <span className="text-xs text-warn">
                   Без логина и пароля прокси доступен любому устройству в вашей LAN.
@@ -269,7 +279,7 @@ export function SettingsView({
 
         <div className="flex min-w-0 flex-col gap-4 rounded-xl border border-border bg-card p-4">
           <div className="flex items-center justify-between gap-2">
-            <span className="min-w-0 truncate text-sm font-medium">TUN, система и обновления</span>
+            <span className="min-w-0 truncate text-sm font-medium">TUN и система</span>
             {appInfo.isElevated ? (
               <Badge variant="default">
                 <ShieldCheck className="mr-1 size-3 shrink-0" />
@@ -287,7 +297,7 @@ export function SettingsView({
             )}
           </div>
 
-          <div className="grid grid-cols-2 items-end gap-3">
+          <div className="grid grid-cols-2 items-start gap-3">
             <div className="flex min-w-0 flex-col gap-1.5">
               <label
                 htmlFor="tun-name"
@@ -299,6 +309,7 @@ export function SettingsView({
                 id="tun-name"
                 spellCheck={false}
                 aria-invalid={Boolean(fieldErrors.tunName)}
+                aria-describedby={fieldErrors.tunName ? 'tun-name-error' : undefined}
                 className="font-mono-num"
                 value={tunNameDraft}
                 onChange={(e) => onTunNameDraftChange(e.target.value)}
@@ -309,7 +320,9 @@ export function SettingsView({
                 }}
               />
               {fieldErrors.tunName ? (
-                <span className="text-xs text-destructive">{fieldErrors.tunName}</span>
+                <span id="tun-name-error" role="alert" className="text-xs text-destructive">
+                  {fieldErrors.tunName}
+                </span>
               ) : null}
             </div>
             <div className="flex min-w-0 flex-col gap-1.5">
@@ -323,6 +336,7 @@ export function SettingsView({
                 id="tun-mtu"
                 inputMode="numeric"
                 aria-invalid={Boolean(fieldErrors.tunMtu)}
+                aria-describedby={fieldErrors.tunMtu ? 'tun-mtu-error' : undefined}
                 className="font-mono-num"
                 value={mtuDraft}
                 onChange={(e) => onMtuDraftChange(e.target.value)}
@@ -333,7 +347,9 @@ export function SettingsView({
                 }}
               />
               {fieldErrors.tunMtu ? (
-                <span className="text-xs text-destructive">{fieldErrors.tunMtu}</span>
+                <span id="tun-mtu-error" role="alert" className="text-xs text-destructive">
+                  {fieldErrors.tunMtu}
+                </span>
               ) : null}
             </div>
           </div>
@@ -435,11 +451,15 @@ export function SettingsView({
               variant="outline"
               size="sm"
               className="w-full"
-              disabled={checkingUpdate}
+              disabled={checkingUpdate || installingUpdate}
               onClick={onCheckUpdates}
             >
-              <RefreshCw className={cn(checkingUpdate && 'animate-spin')} />
-              {checkingUpdate ? 'Проверка…' : 'Проверить обновления'}
+              <RefreshCw className={cn((checkingUpdate || installingUpdate) && 'animate-spin')} />
+              {installingUpdate
+                ? 'Установка обновления…'
+                : checkingUpdate
+                  ? 'Проверка…'
+                  : 'Проверить обновления'}
             </Button>
             {updateResult?.updateAvailable && updateResult.latestVersion ? (
               <div className="flex items-center justify-between gap-2 text-xs">

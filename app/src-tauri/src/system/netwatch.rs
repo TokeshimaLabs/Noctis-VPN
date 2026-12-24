@@ -237,6 +237,7 @@ fn run_netwatch_tick(
     retry: &mut Option<RetryState>,
 ) {
     let state = app.state::<AppState>();
+    let observed_gen = state.xray.current_generation();
     let status = state.xray.status();
     let (enabled, tun_name, proxy_mode) = state
         .settings
@@ -339,6 +340,11 @@ fn run_netwatch_tick(
         return;
     };
 
+    let expected_gen = retry
+        .as_ref()
+        .map(|r| r.expected_gen)
+        .unwrap_or(observed_gen);
+
     let mode_label = if proxy_mode == "tun" {
         "TUN"
     } else {
@@ -351,11 +357,15 @@ fn run_netwatch_tick(
             "Обнаружено событие ({reason}) — сброс сокетов и переподключение Xray-core ({mode_label})..."
         ),
     );
-    match crate::commands::connect_blocking(app, &state) {
-        Ok(_) => {
+    match crate::commands::connect_blocking_if_gen(app, &state, expected_gen) {
+        crate::commands::CasConnectOutcome::Connected
+        | crate::commands::CasConnectOutcome::Superseded => {
             *retry = None;
         }
-        Err(err) => {
+        crate::commands::CasConnectOutcome::Failed {
+            claimed_gen,
+            error: err,
+        } => {
             state.xray.push_log(
                 Some(app),
                 "WARN",
@@ -364,22 +374,30 @@ fn run_netwatch_tick(
             let mut cur = state.xray.status();
             cur.error = Some(err);
             let _ = app.emit("connection-state", &cur);
-            let now = Instant::now();
-            let gen_now = state.xray.current_generation();
-            *retry = Some(match retry.take() {
-                Some(prev) => RetryState {
-                    started_at: prev.started_at,
-                    last_attempt: now,
-                    attempts: prev.attempts.saturating_add(1),
-                    expected_gen: gen_now,
-                },
-                None => RetryState {
-                    started_at: now,
-                    last_attempt: now,
-                    attempts: 1,
-                    expected_gen: gen_now,
-                },
-            });
+            if let Some(my_gen) = claimed_gen {
+                // Only schedule retry if the user did not manually disconnect while start() ran.
+                if state.xray.current_generation() == my_gen {
+                    let now = Instant::now();
+                    *retry = Some(match retry.take() {
+                        Some(prev) => RetryState {
+                            started_at: prev.started_at,
+                            last_attempt: now,
+                            attempts: prev.attempts.saturating_add(1),
+                            expected_gen: my_gen,
+                        },
+                        None => RetryState {
+                            started_at: now,
+                            last_attempt: now,
+                            attempts: 1,
+                            expected_gen: my_gen,
+                        },
+                    });
+                } else {
+                    *retry = None;
+                }
+            } else {
+                *retry = None;
+            }
         }
     }
 

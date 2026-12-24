@@ -79,7 +79,7 @@ pub fn run() {
             } else {
                 system::recover_dirty_proxy(store_for_setup.data_dir())
             };
-            let mut loaded = store_for_setup.load_with_recovery();
+            let mut loaded = store_for_setup.load_with_recovery_opts(elevated_junction_risk);
             let mut extra_notices: Vec<String> = Vec::new();
             if elevated_junction_risk {
                 loaded.read_only = true;

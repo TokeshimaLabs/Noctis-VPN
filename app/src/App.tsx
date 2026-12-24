@@ -14,6 +14,7 @@ import {
 import {
   AppDialogs,
   type BackupTab,
+  type ConfirmDialogState,
   type ProcKindFilter,
   type SubUaPreset,
 } from '@/components/AppDialogs'
@@ -131,7 +132,7 @@ export default function App() {
   const [connection, setConnection] = useState<ConnectionStatus>(EMPTY_CONNECTION)
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: '0.4.1',
+    version: '0.4.4',
     xrayVersion: 'v26.11.9',
     isPortable: false,
     isElevated: false,
@@ -150,6 +151,11 @@ export default function App() {
   const [updatingGeo, setUpdatingGeo] = useState(false)
   const [resettingNetwork, setResettingNetwork] = useState(false)
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null)
+  const [copiedServerId, setCopiedServerId] = useState<string | null>(null)
+  const [deletingServerId, setDeletingServerId] = useState<string | null>(null)
+  const [deletingSubId, setDeletingSubId] = useState<string | null>(null)
+  const [logActionNotice, setLogActionNotice] = useState<string | null>(null)
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null)
   const [serverFilter, setServerFilter] = useState<string>('all')
   const [serverSearch, setServerSearch] = useState<string>('')
   const [sortByPing, setSortByPing] = useState<boolean>(false)
@@ -160,14 +166,17 @@ export default function App() {
   const saveTimerRef = useRef<number | null>(null)
   const inFlightSaveRef = useRef<Promise<void> | null>(null)
   const latestPrefsRef = useRef(prefs)
+  const latestConnectionRef = useRef(connection)
   const latestReadOnlyRef = useRef(appInfo.readOnly)
-  const latestActiveServerIdRef = useRef(activeServerId)
+  const confirmedActiveServerIdRef = useRef(activeServerId)
   const latestServerFilterRef = useRef(serverFilter)
   const latestServerSearchRef = useRef(serverSearch)
   const latestSortByPingRef = useRef(sortByPing)
   const selectSeqRef = useRef(0)
   const qrSeqRef = useRef(0)
   const diagSeqRef = useRef(0)
+  const copyTimerRef = useRef<number | null>(null)
+  const logNoticeTimerRef = useRef<number | null>(null)
 
   // String drafts for validated inputs (commit onBlur/Enter, revert on Escape)
   const [socksDraft, setSocksDraft] = useState(String(DEFAULT_PREFS.socksPort))
@@ -230,6 +239,8 @@ export default function App() {
   const [qrUri, setQrUri] = useState('')
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null)
   const [qrWarning, setQrWarning] = useState<string | null>(null)
+  const [qrCopied, setQrCopied] = useState(false)
+  const [qrError, setQrError] = useState<string | null>(null)
 
   const [ruleModalOpen, setRuleModalOpen] = useState(false)
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null)
@@ -241,6 +252,7 @@ export default function App() {
   const [draftProcInput, setDraftProcInput] = useState('')
   const [procCandidates, setProcCandidates] = useState<ProcessCandidate[]>([])
   const [procLoading, setProcLoading] = useState(false)
+  const [procError, setProcError] = useState<string | null>(null)
   const [procSearch, setProcSearch] = useState('')
   const [procKindFilter, setProcKindFilter] = useState<ProcKindFilter>('all')
 
@@ -254,7 +266,11 @@ export default function App() {
       try {
         const fn = await subscribeCoreEvents({
           onConnection: (status) => {
+            latestConnectionRef.current = status
             setConnection(status)
+            if (!status.connected) {
+              resetTrafficStore()
+            }
             if (status.error) {
               setBannerError(status.error)
               setStatusMessage(status.error)
@@ -264,7 +280,6 @@ export default function App() {
                 `Подключено: ${status.serverName ?? ''} (${modeLabel(status.proxyMode)}).`,
               )
             } else {
-              resetTrafficStore()
               setStatusMessage('Отключено.')
             }
           },
@@ -278,6 +293,8 @@ export default function App() {
             setUpdateProgress(progress)
           },
           onSubscriptionsUpdated: (payload) => {
+            selectSeqRef.current += 1
+            confirmedActiveServerIdRef.current = payload.activeServerId
             setSubscriptions(payload.subscriptions)
             setServers(payload.servers)
             setActiveServerId(payload.activeServerId)
@@ -301,7 +318,9 @@ export default function App() {
         setPrefs(boot.prefs)
         setServers(boot.servers)
         setSubscriptions(boot.subscriptions)
+        confirmedActiveServerIdRef.current = boot.activeServerId
         setActiveServerId(boot.activeServerId)
+        latestConnectionRef.current = boot.connection
         setConnection(boot.connection)
         seedTrafficStore(boot.traffic)
         seedLogsStore(boot.logs)
@@ -339,12 +358,12 @@ export default function App() {
   }, [prefs])
 
   useEffect(() => {
-    latestReadOnlyRef.current = appInfo.readOnly
-  }, [appInfo.readOnly])
+    latestConnectionRef.current = connection
+  }, [connection])
 
   useEffect(() => {
-    latestActiveServerIdRef.current = activeServerId
-  }, [activeServerId])
+    latestReadOnlyRef.current = appInfo.readOnly
+  }, [appInfo.readOnly])
 
   useEffect(() => {
     latestServerFilterRef.current = serverFilter
@@ -413,7 +432,7 @@ export default function App() {
       root.classList.toggle('light', preferLight)
       document
         .querySelector('meta[name="theme-color"]')
-        ?.setAttribute('content', preferLight ? '#f5f7f9' : '#060709')
+        ?.setAttribute('content', preferLight ? '#f3ead8' : '#060709')
     }
     applyTheme(prefs.theme)
     if (prefs.theme !== 'system') return
@@ -433,9 +452,9 @@ export default function App() {
       void checkForUpdates()
         .then((res) => {
           setUpdateResult(res)
-          if (res.updateAvailable && res.latestVersion) {
+          if (res.updateAvailable && res.latestVersion && !latestConnectionRef.current.connected) {
             setStatusMessage(
-              `Доступно обновление Noctis v${res.latestVersion} (откройте «Настройки»).`,
+              `Доступно обновление Noctis ${formatVer(res.latestVersion)} (откройте «Настройки»).`,
             )
           }
         })
@@ -450,7 +469,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (latestReadOnlyRef.current) return
-      if (!(e.ctrlKey || e.metaKey) || e.code !== 'KeyV') return
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || e.code !== 'KeyV') return
       if (
         importOpen ||
         subOpen ||
@@ -460,7 +479,8 @@ export default function App() {
         diagOpen ||
         updateOpen ||
         qrModalOpen ||
-        backupOpen
+        backupOpen ||
+        confirmDialog !== null
       )
         return
       const el = document.activeElement
@@ -498,10 +518,14 @@ export default function App() {
     updateOpen,
     qrModalOpen,
     backupOpen,
+    confirmDialog,
   ])
 
   const activePreset = useMemo(
-    () => prefs.presets.find((p) => p.id === prefs.activePresetId) ?? prefs.presets[0],
+    () =>
+      prefs.presets.find((p) => p.id === prefs.activePresetId) ??
+      prefs.presets[0] ??
+      DEFAULT_PREFS.presets[0],
     [prefs.presets, prefs.activePresetId],
   )
 
@@ -577,6 +601,12 @@ export default function App() {
   }
 
   function commitPort(field: 'socksPort' | 'httpPort', raw: string) {
+    if (latestReadOnlyRef.current) {
+      setSocksDraft(String(prefs.socksPort))
+      setHttpDraft(String(prefs.httpPort))
+      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      return
+    }
     const otherField = field === 'socksPort' ? 'httpPort' : 'socksPort'
     const otherVal = prefs[otherField]
     const res = validatePort(raw, otherVal)
@@ -607,6 +637,11 @@ export default function App() {
   }
 
   function commitMtu(raw: string) {
+    if (latestReadOnlyRef.current) {
+      setMtuDraft(String(prefs.tunMtu))
+      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      return
+    }
     const res = validateMtu(raw)
     if (!res.ok) {
       setFieldErrors((prev) => ({ ...prev, tunMtu: res.error }))
@@ -619,6 +654,11 @@ export default function App() {
   }
 
   function commitTunName(raw: string) {
+    if (latestReadOnlyRef.current) {
+      setTunNameDraft(prefs.tunName)
+      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      return
+    }
     const res = validateTunName(raw)
     if (!res.ok) {
       setFieldErrors((prev) => ({ ...prev, tunName: res.error }))
@@ -631,6 +671,12 @@ export default function App() {
   }
 
   function commitDns(field: 'remoteDns' | 'directDns', raw: string) {
+    if (latestReadOnlyRef.current) {
+      setRemoteDnsDraft(prefs.dns.remoteDns)
+      setDirectDnsDraft(prefs.dns.directDns)
+      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      return
+    }
     const res = validateDnsValue(raw)
     if (!res.ok) {
       setFieldErrors((prev) => ({ ...prev, [field]: res.error }))
@@ -643,6 +689,12 @@ export default function App() {
   }
 
   function commitLanAuth(userRaw: string, passRaw: string) {
+    if (latestReadOnlyRef.current) {
+      setLanUserDraft(prefs.lanUser)
+      setLanPassDraft(prefs.lanPass)
+      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      return
+    }
     const res = validateLanAuth(userRaw, passRaw)
     if (!res.ok) {
       setFieldErrors((prev) => ({ ...prev, lanAuth: res.error }))
@@ -675,40 +727,45 @@ export default function App() {
 
   async function flushDirtyPrefs() {
     if (latestReadOnlyRef.current) return
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current)
-      saveTimerRef.current = null
-    }
-    if (inFlightSaveRef.current) {
-      await inFlightSaveRef.current
-    }
-    if (!dirtyRef.current) return
-    dirtyRef.current = false
-    const seq = ++saveSeqRef.current
-    const run = (async () => {
-      try {
-        const nextConn = await savePreferences(latestPrefsRef.current)
-        if (seq === saveSeqRef.current) {
-          setBannerError(nextConn.error ?? null)
-          setConnection(nextConn)
-          if (nextConn.needsElevatedTaskRemoval) {
-            setTaskDeleteOpen(true)
-          }
-        }
-      } catch (err) {
-        if (seq === saveSeqRef.current) {
-          dirtyRef.current = true
-        }
-        throw err
+    // Loop so concurrent callers wait until EVERY pending debounced or in-flight save completes.
+    while (saveTimerRef.current !== null || inFlightSaveRef.current || dirtyRef.current) {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
       }
-    })()
-    const tracked = run.catch(() => {})
-    inFlightSaveRef.current = tracked
-    try {
-      await run
-    } finally {
-      if (inFlightSaveRef.current === tracked) {
-        inFlightSaveRef.current = null
+      if (inFlightSaveRef.current) {
+        await inFlightSaveRef.current
+        continue
+      }
+      if (!dirtyRef.current) break
+      dirtyRef.current = false
+      const seq = ++saveSeqRef.current
+      const run = (async () => {
+        try {
+          const nextConn = await savePreferences(latestPrefsRef.current)
+          if (seq === saveSeqRef.current) {
+            setBannerError(nextConn.error ?? null)
+            latestConnectionRef.current = nextConn
+            setConnection(nextConn)
+            if (nextConn.needsElevatedTaskRemoval) {
+              setTaskDeleteOpen(true)
+            }
+          }
+        } catch (err) {
+          if (seq === saveSeqRef.current) {
+            dirtyRef.current = true
+          }
+          throw err
+        }
+      })()
+      const tracked = run.catch(() => {})
+      inFlightSaveRef.current = tracked
+      try {
+        await run
+      } finally {
+        if (inFlightSaveRef.current === tracked) {
+          inFlightSaveRef.current = null
+        }
       }
     }
   }
@@ -854,7 +911,11 @@ export default function App() {
 
   async function handleToggleConnection() {
     if (connecting) return
-    if (!connection.connected && prefs.proxyMode === 'tun' && !appInfo.isElevated) {
+    if (
+      !latestConnectionRef.current.connected &&
+      latestPrefsRef.current.proxyMode === 'tun' &&
+      !appInfo.isElevated
+    ) {
       setUacActivateTun(true)
       setUacOpen(true)
       return
@@ -863,23 +924,32 @@ export default function App() {
     setBannerError(null)
     try {
       await flushDirtyPrefs()
-      saveSeqRef.current += 1
-      if (connection.connected) {
+      // Re-read latest refs after awaiting `flushDirtyPrefs()` so a mode change or disconnect
+      // triggered during preference persistence never runs the stale branch.
+      const wasConnected = latestConnectionRef.current.connected
+      const curMode = latestPrefsRef.current.proxyMode
+      if (wasConnected) {
+        setStatusMessage('Отключение…')
         const next = await disconnectCore()
+        latestConnectionRef.current = next
         setConnection(next)
+        resetTrafficStore()
         setStatusMessage('Отключено.')
       } else {
         setStatusMessage(
-          prefs.proxyMode === 'tun'
-            ? 'Запуск Xray-core и поднятие интерфейса Wintun...'
-            : 'Запуск Xray-core...',
+          curMode === 'tun'
+            ? 'Запуск Xray-core и поднятие интерфейса Wintun…'
+            : 'Запуск Xray-core…',
         )
         const next = await connectCore()
+        latestConnectionRef.current = next
         setConnection(next)
         if (next.connected) {
           setStatusMessage(`Подключено: ${next.serverName ?? ''} (${modeLabel(next.proxyMode)}).`)
         } else if (next.error) {
           setStatusMessage(next.error)
+        } else {
+          setStatusMessage('Отключено.')
         }
       }
     } catch (err) {
@@ -893,9 +963,11 @@ export default function App() {
 
   async function handleReleaseKillSwitch() {
     try {
-      saveSeqRef.current += 1
+      await flushDirtyPrefs()
       const next = await disconnectCore()
+      latestConnectionRef.current = next
       setConnection(next)
+      resetTrafficStore()
       setBannerError(null)
       setStatusMessage('Блокировка Kill Switch снята.')
     } catch (err) {
@@ -904,33 +976,41 @@ export default function App() {
   }
 
   async function handleSelectServer(id: string): Promise<boolean> {
-    const prevId = latestActiveServerIdRef.current
     const req = ++selectSeqRef.current
-    saveSeqRef.current += 1
     setActiveServerId(id)
     try {
+      await flushDirtyPrefs()
       const next = await selectServer(id)
       if (req !== selectSeqRef.current) return false
+      confirmedActiveServerIdRef.current = id
+      latestConnectionRef.current = next
       setConnection(next)
       setBannerError(null)
       return true
     } catch (err) {
       if (req !== selectSeqRef.current) return false
-      setActiveServerId(prevId)
+      setActiveServerId(confirmedActiveServerIdRef.current)
       setBannerError(extractErr(err))
       return false
     }
   }
 
   async function handleDeleteServer(id: string) {
+    if (deletingServerId !== null || refreshingSubId !== null) return
+    setDeletingServerId(id)
+    selectSeqRef.current += 1
     try {
       const res = await deleteServer(id)
       setServers(res.servers)
+      confirmedActiveServerIdRef.current = res.activeServerId
       setActiveServerId(res.activeServerId)
+      latestConnectionRef.current = res.connection
       setConnection(res.connection)
       setBannerError(null)
     } catch (err) {
       setBannerError(extractErr(err))
+    } finally {
+      setDeletingServerId(null)
     }
   }
 
@@ -942,7 +1022,10 @@ export default function App() {
       const res = await importConfigs(importText)
       setServers(res.servers)
       setSubscriptions(res.subscriptions)
+      confirmedActiveServerIdRef.current = res.activeServerId
       setActiveServerId(res.activeServerId)
+      setServerFilter('all')
+      setServerSearch('')
       setBannerError(res.warning)
       const summary =
         res.subscriptionsCount > 0
@@ -979,7 +1062,10 @@ export default function App() {
       const res = await addSubscription(subName, subUrl, subViaTunnel, resolvedUa)
       setSubscriptions(res.subscriptions)
       setServers(res.servers)
+      confirmedActiveServerIdRef.current = res.activeServerId
       setActiveServerId(res.activeServerId)
+      setServerFilter('all')
+      setServerSearch('')
       setBannerError(res.warning)
       if (res.errors.length > 0) {
         setSubName('')
@@ -1007,16 +1093,27 @@ export default function App() {
   }
 
   async function handleRefreshSubscription(id: string) {
-    if (refreshingSubId) return
+    if (refreshingSubId || deletingSubId) return
     setRefreshingSubId(id)
     setBannerError(null)
     try {
       const res = await refreshSubscription(id)
+      selectSeqRef.current += 1
       setSubscriptions(res.subscriptions)
       setServers(res.servers)
+      confirmedActiveServerIdRef.current = res.activeServerId
       setActiveServerId(res.activeServerId)
-      if (res.connection) setConnection(res.connection)
-      if (res.warning) setBannerError(res.warning)
+      if (res.connection) {
+        latestConnectionRef.current = res.connection
+        setConnection(res.connection)
+      }
+      const errSummary =
+        res.errors.length > 0
+          ? `Некоторые строки подписки пропущены (${res.errors.length}): ${res.errors.slice(0, 3).join('; ')}`
+          : null
+      if (res.warning || errSummary) {
+        setBannerError([res.warning, errSummary].filter(Boolean).join(' '))
+      }
       setStatusMessage(`Подписка обновлена (${res.importedCount} серверов).`)
     } catch (err) {
       setBannerError(extractErr(err))
@@ -1056,14 +1153,6 @@ export default function App() {
 
   async function handleExportBackup() {
     if (backupBusy) return
-    if (backupPassword.length < 8) {
-      setBackupFeedback('Пароль должен содержать минимум 8 символов.')
-      return
-    }
-    if (backupPassword !== backupPasswordConfirm) {
-      setBackupFeedback('Пароли не совпадают.')
-      return
-    }
     setBackupBusy(true)
     setBackupFeedback(null)
     setBackupExportResult(null)
@@ -1146,8 +1235,18 @@ export default function App() {
     const curPreset = cur.presets.find((p) => p.id === cur.activePresetId) ?? cur.presets[0]
     if (!curPreset) return
     const existingRule = curPreset.rules.find((r) => r.name === ruleName && r.action === action)
+    const showLogNotice = (text: string) => {
+      setStatusMessage(text)
+      setLogActionNotice(text)
+      if (logNoticeTimerRef.current !== null) {
+        window.clearTimeout(logNoticeTimerRef.current)
+      }
+      logNoticeTimerRef.current = window.setTimeout(() => {
+        setLogActionNotice(null)
+      }, 3000)
+    }
     if (existingRule && existingRule.enabled && existingRule.domains.includes(token)) {
-      setStatusMessage(
+      showLogNotice(
         `Домен ${domain} уже есть в «${curPreset.name}» (${action === 'proxy' ? 'Proxy' : 'Direct'}).`,
       )
       return
@@ -1189,21 +1288,41 @@ export default function App() {
         }),
       }
     })
-    setStatusMessage(
+    showLogNotice(
       `Домен ${domain} добавлен в «${curPreset.name}» (${action === 'proxy' ? 'Proxy' : 'Direct'}).`,
     )
   }, [])
 
+  function requestDeleteSubscription(id: string) {
+    if (refreshingSubId || deletingSubId) return
+    const sub = subscriptions.find((s) => s.id === id)
+    setConfirmDialog({
+      title: 'Удалить подписку?',
+      description: `Подписка «${sub?.name ?? ''}» и все её серверы будут удалены. Если подключён сервер из этой подписки, VPN остановится.`,
+      confirmLabel: 'Удалить подписку',
+      onConfirm: () => void handleDeleteSubscription(id),
+    })
+  }
+
   async function handleDeleteSubscription(id: string) {
+    if (refreshingSubId || deletingSubId) return
+    setDeletingSubId(id)
+    selectSeqRef.current += 1
     try {
       const res = await deleteSubscription(id)
       setSubscriptions(res.subscriptions)
       setServers(res.servers)
+      confirmedActiveServerIdRef.current = res.activeServerId
       setActiveServerId(res.activeServerId)
-      if (res.connection) setConnection(res.connection)
+      if (res.connection) {
+        latestConnectionRef.current = res.connection
+        setConnection(res.connection)
+      }
       if (serverFilter === id) setServerFilter('all')
     } catch (err) {
       setBannerError(extractErr(err))
+    } finally {
+      setDeletingSubId(null)
     }
   }
 
@@ -1223,6 +1342,9 @@ export default function App() {
       await navigator.clipboard.writeText(exported.uri)
       setBannerError(exported.warning)
       setStatusMessage(`Ссылка профиля «${srv.name}» скопирована в буфер обмена.`)
+      setCopiedServerId(srv.id)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopiedServerId(null), 2000)
     } catch (err) {
       setBannerError(extractErr(err))
     }
@@ -1234,6 +1356,8 @@ export default function App() {
     setQrUri('')
     setQrDataUrl(null)
     setQrWarning(null)
+    setQrCopied(false)
+    setQrError(null)
     setQrModalOpen(true)
     try {
       const exported = await exportServerUri(srv.id)
@@ -1252,11 +1376,14 @@ export default function App() {
 
   async function handleCopyQrUri() {
     if (!qrUri) return
+    setQrError(null)
     try {
       await navigator.clipboard.writeText(qrUri)
+      setQrCopied(true)
       setStatusMessage(`Ссылка профиля «${qrServerName}» скопирована в буфер обмена.`)
+      window.setTimeout(() => setQrCopied(false), 2000)
     } catch (err) {
-      setBannerError(extractErr(err))
+      setQrError(extractErr(err))
     }
   }
 
@@ -1343,11 +1470,12 @@ export default function App() {
   async function refreshProcessList() {
     if (procLoading) return
     setProcLoading(true)
+    setProcError(null)
     try {
       const items = await listProcesses()
       setProcCandidates(items)
     } catch (err) {
-      setBannerError(extractErr(err))
+      setProcError(extractErr(err))
     } finally {
       setProcLoading(false)
     }
@@ -1418,11 +1546,20 @@ export default function App() {
     }))
   }
 
-  function deleteActivePreset() {
+  function requestDeleteActivePreset() {
     if (!activePreset || activePreset.builtin) return
-    updatePrefs((prev) => {
-      const presets = prev.presets.filter((p) => p.id !== activePreset.id)
-      return { ...prev, presets, activePresetId: presets[0]?.id ?? 'bypass-ru' }
+    const targetId = activePreset.id
+    const targetName = activePreset.name
+    setConfirmDialog({
+      title: 'Удалить пресет маршрутизации?',
+      description: `Пресет «${targetName}» и все его правила будут удалены без возможности отмены.`,
+      confirmLabel: 'Удалить пресет',
+      onConfirm: () => {
+        updatePrefs((prev) => {
+          const presets = prev.presets.filter((p) => p.id !== targetId)
+          return { ...prev, presets, activePresetId: presets[0]?.id ?? 'bypass-ru' }
+        })
+      },
     })
   }
 
@@ -1536,9 +1673,9 @@ export default function App() {
             <NoctisLogo className="size-8" />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="truncate text-sm font-semibold leading-tight tracking-tight">
+                <h1 className="truncate text-sm font-semibold leading-tight tracking-tight">
                   Noctis
-                </span>
+                </h1>
                 {isBeta ? (
                   <span className="rounded border border-turq-border bg-turq-soft px-1 py-px font-mono-num text-[10px] font-semibold uppercase tracking-wider text-turq-text">
                     Beta
@@ -1601,9 +1738,11 @@ export default function App() {
             <ClipboardPaste />
             Вставить конфиг
           </Button>
-          <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
-            <span>{prefs.proxyMode === 'tun' ? `TUN (${prefs.tunName})` : 'SOCKS / HTTP'}</span>
-            <span className="font-mono-num">
+          <div className="flex items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
+            <span className="min-w-0 truncate">
+              {prefs.proxyMode === 'tun' ? `TUN (${prefs.tunName})` : 'SOCKS / HTTP'}
+            </span>
+            <span className="shrink-0 whitespace-nowrap font-mono-num">
               {prefs.socksPort} / {prefs.httpPort}
             </span>
           </div>
@@ -1741,6 +1880,9 @@ export default function App() {
             sortByPing={sortByPing}
             testingDelays={testingDelays}
             refreshingSubId={refreshingSubId}
+            copiedServerId={copiedServerId}
+            deletingServerId={deletingServerId}
+            deletingSubId={deletingSubId}
             onSetServerFilter={setServerFilter}
             onSetServerSearch={setServerSearch}
             onToggleSortByPing={() => setSortByPing((v) => !v)}
@@ -1757,7 +1899,7 @@ export default function App() {
             onToggleSubViaTunnel={(id, v) => void handleToggleSubViaTunnel(id, v)}
             onChangeSubUserAgent={(id, ua) => void handleChangeSubUserAgent(id, ua)}
             onRefreshSubscription={(id) => void handleRefreshSubscription(id)}
-            onDeleteSubscription={(id) => void handleDeleteSubscription(id)}
+            onDeleteSubscription={requestDeleteSubscription}
             onSelectServer={(id) => void handleSelectServer(id)}
             onCopyServerUri={(srv) => void handleCopyServerUri(srv)}
             onShowServerQr={(srv) => void handleShowServerQr(srv)}
@@ -1777,7 +1919,7 @@ export default function App() {
             onAddPreset={addPreset}
             onSelectPreset={(id) => updatePrefs((prev) => ({ ...prev, activePresetId: id }))}
             onRenameActivePreset={renameActivePreset}
-            onDeleteActivePreset={deleteActivePreset}
+            onDeleteActivePreset={requestDeleteActivePreset}
             onOpenRuleModal={openRuleModal}
             onEditRule={openEditRuleModal}
             onChangeDomainStrategy={(val: DomainStrategy) =>
@@ -1828,6 +1970,7 @@ export default function App() {
             fieldErrors={fieldErrors}
             updatingGeo={updatingGeo}
             checkingUpdate={checkingUpdate}
+            installingUpdate={installingUpdate}
             resettingNetwork={resettingNetwork}
             updateResult={updateResult}
             onUpdatePrefs={updatePrefs}
@@ -1873,6 +2016,7 @@ export default function App() {
         {tab === 'logs' ? (
           <LogsView
             debugMode={prefs.debugMode}
+            actionNotice={logActionNotice}
             onToggleDebugMode={(v) => updatePrefs((prev) => ({ ...prev, debugMode: v }))}
             onClearLogs={() => {
               void clearCoreLogs().catch((err: unknown) => setBannerError(extractErr(err)))
@@ -1931,6 +2075,8 @@ export default function App() {
         qrUri={qrUri}
         qrDataUrl={qrDataUrl}
         qrWarning={qrWarning}
+        qrCopied={qrCopied}
+        qrError={qrError}
         onQrModalOpenChange={(open) => {
           setQrModalOpen(open)
           if (!open) {
@@ -1938,6 +2084,8 @@ export default function App() {
             setQrUri('')
             setQrDataUrl(null)
             setQrWarning(null)
+            setQrCopied(false)
+            setQrError(null)
           }
         }}
         onCopyQrUri={() => void handleCopyQrUri()}
@@ -1954,6 +2102,8 @@ export default function App() {
           if (!open) {
             setSubName('')
             setSubUrl('')
+            setSubViaTunnel(false)
+            setSubUaPreset('default')
             setSubCustomUa('')
             setSubFeedback(null)
           }
@@ -2016,9 +2166,13 @@ export default function App() {
         draftProcInput={draftProcInput}
         filteredProcCandidates={filteredProcCandidates}
         procLoading={procLoading}
+        procError={procError}
         procSearch={procSearch}
         procKindFilter={procKindFilter}
-        onRuleModalOpenChange={setRuleModalOpen}
+        onRuleModalOpenChange={(open) => {
+          setRuleModalOpen(open)
+          if (!open) setProcError(null)
+        }}
         onDraftRuleNameChange={setDraftRuleName}
         onDraftRuleActionChange={setDraftRuleAction}
         onDraftDomainsChange={setDraftDomains}
@@ -2028,9 +2182,7 @@ export default function App() {
         onProcKindFilterChange={setProcKindFilter}
         onRefreshProcessList={() => void refreshProcessList()}
         onAddDraftProcess={(token) => {
-          if (!draftProcesses.includes(token)) {
-            setDraftProcesses((prev) => [...prev, token])
-          }
+          setDraftProcesses((prev) => (prev.includes(token) ? prev : [...prev, token]))
           setDraftProcInput('')
         }}
         onRemoveDraftProcess={(item) =>
@@ -2038,6 +2190,8 @@ export default function App() {
         }
         onToggleProcessToken={toggleProcessToken}
         onSaveDraftRule={saveDraftRule}
+        confirmDialog={confirmDialog}
+        onConfirmDialogClose={() => setConfirmDialog(null)}
       />
     </div>
   )

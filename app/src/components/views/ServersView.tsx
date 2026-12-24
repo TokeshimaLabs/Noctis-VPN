@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import {
   ArrowUpDown,
+  Check,
   Copy,
   Link2,
   Plus,
@@ -38,6 +39,9 @@ interface ServersViewProps {
   sortByPing: boolean
   testingDelays: boolean
   refreshingSubId: string | null
+  copiedServerId: string | null
+  deletingServerId: string | null
+  deletingSubId: string | null
   onSetServerFilter: (filter: string) => void
   onSetServerSearch: (query: string) => void
   onToggleSortByPing: () => void
@@ -65,6 +69,9 @@ export function ServersView({
   sortByPing,
   testingDelays,
   refreshingSubId,
+  copiedServerId,
+  deletingServerId,
+  deletingSubId,
   onSetServerFilter,
   onSetServerSearch,
   onToggleSortByPing,
@@ -121,7 +128,7 @@ export function ServersView({
             onClick={onTestDelays}
           >
             <RefreshCw className={cn(testingDelays && 'animate-spin')} />
-            {testingDelays ? 'Замер...' : 'Проверить пинг'}
+            {testingDelays ? 'Замер…' : 'Проверить пинг'}
           </Button>
           <Button variant="outline" size="sm" onClick={onOpenSubModal}>
             <Link2 />
@@ -141,7 +148,7 @@ export function ServersView({
             <Input
               className="pl-8"
               aria-label="Поиск серверов"
-              placeholder="Поиск по имени, адресу или протоколу..."
+              placeholder="Поиск по имени, адресу или протоколу…"
               value={serverSearch}
               onChange={(e) => onSetServerSearch(e.target.value)}
             />
@@ -149,6 +156,7 @@ export function ServersView({
           <Button
             variant={sortByPing ? 'subtle' : 'outline'}
             size="sm"
+            aria-pressed={sortByPing}
             onClick={onToggleSortByPing}
             className={cn(sortByPing && 'border-turq-border text-turq-text')}
           >
@@ -173,6 +181,7 @@ export function ServersView({
               <button
                 key={id}
                 type="button"
+                aria-pressed={serverFilter === id}
                 onClick={() => onSetServerFilter(id)}
                 className={cn(
                   'h-7 rounded-lg border px-2.5 text-xs font-medium cursor-pointer transition-colors',
@@ -228,7 +237,7 @@ export function ServersView({
                       >
                         <SelectTrigger
                           aria-label={`User-Agent для ${sub.name}`}
-                          className="h-6 w-auto gap-1 px-2 text-[11px]"
+                          className="h-6 w-auto max-w-44 gap-1 px-2 text-[11px]"
                         >
                           <SelectValue />
                         </SelectTrigger>
@@ -245,17 +254,20 @@ export function ServersView({
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-2">
-                    <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <span>Через туннель</span>
+                    <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <label htmlFor={`sub-tunnel-${sub.id}`} className="cursor-pointer">
+                        Через туннель
+                      </label>
                       <Switch
+                        id={`sub-tunnel-${sub.id}`}
                         checked={sub.viaTunnel}
                         onCheckedChange={(v) => onToggleSubViaTunnel(sub.id, v)}
                       />
-                    </label>
+                    </div>
                     <Button
                       variant="ghost"
                       size="icon"
-                      disabled={refreshingSubId !== null}
+                      disabled={refreshingSubId !== null || deletingSubId !== null}
                       aria-label={`Обновить подписку ${sub.name}`}
                       onClick={() => onRefreshSubscription(sub.id)}
                     >
@@ -264,6 +276,7 @@ export function ServersView({
                     <Button
                       variant="ghost"
                       size="icon"
+                      disabled={refreshingSubId !== null || deletingSubId !== null}
                       aria-label={`Удалить подписку ${sub.name}`}
                       onClick={() => onDeleteSubscription(sub.id)}
                       className="text-muted-foreground hover:text-destructive"
@@ -321,7 +334,7 @@ export function ServersView({
                   <tr
                     key={srv.id}
                     tabIndex={0}
-                    aria-selected={active}
+                    aria-current={active ? 'true' : undefined}
                     onClick={() => onSelectServer(srv.id)}
                     onKeyDown={(e) => {
                       if (e.target !== e.currentTarget) return
@@ -331,12 +344,12 @@ export function ServersView({
                       }
                     }}
                     className={cn(
-                      'cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-ring',
+                      'cursor-pointer transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring',
                       active ? 'bg-turq-soft' : 'hover:bg-elevated',
                     )}
                   >
                     <td className="truncate px-4 py-3 font-medium">{srv.name}</td>
-                    <td className="px-3 py-3">
+                    <td className="overflow-hidden px-3 py-3">
                       <div className="flex flex-wrap items-center gap-1">
                         <ProtocolBadges protocol={srv.protocol} security={srv.security} />
                         {srv.transport !== 'TCP' && srv.transport !== srv.security ? (
@@ -372,15 +385,17 @@ export function ServersView({
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="size-7"
-                          title="Скопировать ссылку профиля"
+                          className={cn('size-7', copiedServerId === srv.id && 'text-turq-text')}
+                          title={
+                            copiedServerId === srv.id ? 'Скопировано' : 'Скопировать ссылку профиля'
+                          }
                           aria-label={`Скопировать ссылку ${srv.name}`}
                           onClick={(e) => {
                             e.stopPropagation()
                             onCopyServerUri(srv)
                           }}
                         >
-                          <Copy />
+                          {copiedServerId === srv.id ? <Check /> : <Copy />}
                         </Button>
                         <Button
                           variant="ghost"
@@ -398,6 +413,7 @@ export function ServersView({
                         <Button
                           variant="ghost"
                           size="icon"
+                          disabled={deletingServerId === srv.id || refreshingSubId !== null}
                           aria-label={`Удалить профиль ${srv.name}`}
                           onClick={(e) => {
                             e.stopPropagation()

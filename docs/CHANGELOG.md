@@ -2,6 +2,25 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.4.4] - 2026-12-25
+
+### Added & Improved
+- **Direct DNS bootstrap for domain-based VPN servers (`xray/config.rs`):** enforces `sockopt.domainStrategy: "UseIP"` on the proxy outbound (and nested XHTTP `downloadSettings`) and prepends a dedicated `dns-bootstrap` chain routed directly out the physical NIC (`Direct DNS` -> encrypted IPv4/IPv6 DoH `8.8.8.8` / `1.1.1.1` / `2606:4700:4700::1111` -> UDP `8.8.8.8`, plus last-resort OS `"localhost"` fallback in System Proxy / Manual mode) with `unexpectedIPs` sinkhole/FakeIPv4+v6 filtering and `finalQuery: true`. Eliminates 15–60 minute Windows `Dnscache` negative/FakeIP poisoning and TUN DNS loops for domain-based VPN servers, and flushes Windows DNS cache on every TUN stop/crash.
+- **Warm Crème Brûlée light theme (`globals.css`):** replaced stark white light-mode surfaces with soft low-glare custard cream tones (`#f3ead8` / `#f8f2e6` / `#ede1cb`) and WCAG AA (>= 4.5:1) espresso/teal/crimson/amber text contrast.
+- **UI feedback, log copy & confirmations:** enabled text selection in Logs/paths/QR URI, added instant visual confirmation on server URI copy and Logs `+ Proxy` / `+ Direct` actions, added confirmation dialogs before deleting subscriptions or custom presets, and wrapped Subscription/Backup dialogs in `<form>` with inline password hints.
+
+### Fixed
+- **CSS Cascade Layers border override (`globals.css`):** wrapped base reset rules inside `@layer base` so Tailwind v4 utility `border-*` colors (active turquoise accents, error/warning borders, input outlines) are no longer overridden to `--border-subtle`.
+- **Real Delay probe DNS deadlock (`xray/config.rs`):** placed `direct` at `outbounds[0]` and added `dns-probe -> direct` routing in `build_delay_probe_config` so domain-based servers never deadlock or fail through `p-0` during delay checks or `auto_failover`.
+- **Hardened DNS validation & routing rules (`xray/config.rs`, `validators.ts`):** rejected bare `ip:port` / schemeless paths (Xray exit 23), `*+local://` schemes (Remote DNS leak / TUN stall), and `"localhost"`/`"fakedns"`; fixed `proxy` rules placed between two `direct` rules (e.g. between LAN and RU) so they resolve via Remote DNS; handled mixed-case `StreamSettings`/`Sockopt` without duplicating keys.
+- **Transparent PNG QR-code decoding (`qr.ts`):** painted an opaque white canvas background before drawing QR images so transparent PNGs no longer decode as solid black in `jsQR`.
+- **Health self-heal, netwatch & tray concurrency (`health.rs`, `netwatch.rs`, `tray.rs`):** preserved `auto_failover` and accurate tray status if self-heal fails, validated geo tags before mutating `active_server_id`, and guarded `netwatch` / tray reconnects with generation CAS so manual Disconnect is never undone.
+- **UI layout, disconnect state, a11y & state races (`App.tsx`, `views/*`, `AppDialogs.tsx`):** fixed disconnect showing `"Запуск..."` + snapping ring backward + stale traffic on crash, fixed `ProtocolBadges` and long process-folder badge overflows, fixed `focus-visible:-outline-offset-2` and `aria-current` on server rows, aligned Wintun/MTU inputs (`items-start`), fixed `flushDirtyPrefs` / Refresh-vs-Delete races, prevented closing busy dialogs mid-request, and synced dependency updates (`tauri`, `tauri-build`, `@radix-ui/*`, `lucide-react`, `@playwright/test`, `@tauri-apps/cli`, `typescript-eslint`, GitHub Actions).
+
+### Security
+- **Mixed-case server hostname redaction (`diagnostics.rs`):** matched known secrets case-insensitively and explicitly redacted `dns-bootstrap` domain lists in `xray-config-redacted.json`.
+- **Complete elevated NTFS junction read-only guard (`lib.rs`, `store/mod.rs`, `routing/mod.rs`, `system_ops.rs`):** prevented any settings/geo disk writes or renames when running as Administrator with a junction in `data_dir`, reading bundled geo databases directly from `resource_dir` and enforcing `ensure_writable` in `update_geo_files`.
+
 ## [0.4.3] - 2026-12-24
 
 ### Added & Improved

@@ -491,9 +491,22 @@ impl Store {
     }
 
     pub fn load_with_recovery(&self) -> LoadOutcome {
+        self.load_with_recovery_opts(false)
+    }
+
+    /// Loads settings; when `force_read_only` is `true` (e.g. elevated launch with an NTFS
+    /// junction in `data_dir`), never creates, writes, migrates, or renames any file on disk.
+    pub fn load_with_recovery_opts(&self, force_read_only: bool) -> LoadOutcome {
         let path = self.settings_path();
         if !path.exists() {
             let defaults = NoctisSettings::default();
+            if force_read_only {
+                return LoadOutcome {
+                    settings: defaults,
+                    warning: None,
+                    read_only: true,
+                };
+            }
             let warning = self
                 .save(&defaults)
                 .err()
@@ -563,7 +576,7 @@ impl Store {
                 }
                 let migrated = migrate(parsed);
                 let mut warning = None;
-                if needs_dpapi_migration {
+                if needs_dpapi_migration && !force_read_only {
                     if let Err(save_err) = self.save(&migrated) {
                         warning = Some(format!(
                             "Не удалось автоматически зашифровать settings.json (DPAPI): {save_err}"
@@ -573,10 +586,19 @@ impl Store {
                 LoadOutcome {
                     settings: migrated,
                     warning,
-                    read_only: false,
+                    read_only: force_read_only,
                 }
             }
             Err(err) => {
+                if force_read_only {
+                    return LoadOutcome {
+                        settings: NoctisSettings::default(),
+                        warning: Some(format!(
+                            "Ошибка чтения settings.json ({err}). Загружены настройки по умолчанию (режим только для чтения)."
+                        )),
+                        read_only: true,
+                    };
+                }
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_secs())

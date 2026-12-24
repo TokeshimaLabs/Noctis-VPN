@@ -165,6 +165,7 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
 
     // Self-heal stalled/half-open sockets (e.g. wedged gRPC HTTP/2 or NAT-dropped TCP) once per
     // outage when the PC has a working physical route, keeping WFP Kill Switch locked in TUN mode.
+    let mut self_heal_stopped_session = false;
     if hs.can_attempt_self_heal() && has_physical_default_route(&tun_name) {
         let res_dir = app.path().resource_dir().ok();
         let _connecting = state.xray.begin_connecting();
@@ -207,48 +208,59 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
                 get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())
                     .map(|(_, idx)| validate_preset_geo_tags(&preset, &idx).is_empty())
                     .unwrap_or(false);
-            if geo_ok
-                && state
-                    .xray
-                    .start(
-                        app,
-                        state.store.data_dir(),
-                        res_dir.as_deref(),
-                        &prefs,
-                        &srv,
-                        &preset,
-                        Some(new_gen),
-                    )
-                    .is_ok()
-            {
-                drop(_connecting);
-                thread::sleep(Duration::from_millis(SELF_HEAL_SETTLE_MS));
-                if state.xray.current_generation() != start_gen || !state.xray.status().connected {
-                    hs.clear_failures();
-                    return;
-                }
-                if let Some((hp, pass)) = state.xray.health_probe_endpoint() {
-                    let probe_addr: SocketAddr = ([127, 0, 0, 1], hp).into();
-                    if probe_active_socks5_rtt(
-                        probe_addr,
-                        Some(("health", pass.as_str())),
-                        Duration::from_secs(5),
-                    )
-                    .is_some()
-                    {
-                        state.xray.set_degraded(false);
+            if geo_ok {
+                match state.xray.start(
+                    app,
+                    state.store.data_dir(),
+                    res_dir.as_deref(),
+                    &prefs,
+                    &srv,
+                    &preset,
+                    Some(new_gen),
+                ) {
+                    Ok(_) => {
+                        drop(_connecting);
+                        thread::sleep(Duration::from_millis(SELF_HEAL_SETTLE_MS));
+                        if state.xray.current_generation() != start_gen
+                            || !state.xray.status().connected
+                        {
+                            hs.clear_failures();
+                            return;
+                        }
+                        if let Some((hp, pass)) = state.xray.health_probe_endpoint() {
+                            let probe_addr: SocketAddr = ([127, 0, 0, 1], hp).into();
+                            if probe_active_socks5_rtt(
+                                probe_addr,
+                                Some(("health", pass.as_str())),
+                                Duration::from_secs(5),
+                            )
+                            .is_some()
+                            {
+                                state.xray.set_degraded(false);
+                                state.xray.push_log(
+                                    Some(app),
+                                    "INFO",
+                                    format!(
+                                        "Соединение через «{current_srv_name}» восстановлено после сброса зависших сокетов."
+                                    ),
+                                );
+                                refresh_tray_status(app, true, Some(&current_srv_name), false);
+                                let st = state.xray.status();
+                                let _ = app.emit("connection-state", &st);
+                                hs.clear_failures();
+                                return;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self_heal_stopped_session = true;
                         state.xray.push_log(
                             Some(app),
-                            "INFO",
+                            "WARN",
                             format!(
-                                "Соединение через «{current_srv_name}» восстановлено после сброса зависших сокетов."
+                                "Переподключение «{current_srv_name}» при сбросе сокетов не удалось: {err}"
                             ),
                         );
-                        refresh_tray_status(app, true, Some(&current_srv_name), false);
-                        let st = state.xray.status();
-                        let _ = app.emit("connection-state", &st);
-                        hs.clear_failures();
-                        return;
                     }
                 }
             }
@@ -257,12 +269,18 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
 
     if !hs.degraded_notified {
         hs.degraded_notified = true;
-        state.xray.set_degraded(true);
+        let still_connected = state.xray.status().connected;
+        state.xray.set_degraded(still_connected);
         let msg = format!(
             "Сервер «{current_srv_name}» не отвечает ({FAILURE_THRESHOLD} проверки подряд)."
         );
         state.xray.push_log(Some(app), "WARN", msg.clone());
-        refresh_tray_status(app, true, Some(&current_srv_name), true);
+        refresh_tray_status(
+            app,
+            still_connected,
+            still_connected.then_some(current_srv_name.as_str()),
+            still_connected,
+        );
         let mut st: ConnectionStatus = state.xray.status();
         st.error = Some(msg);
         let _ = app.emit("connection-state", &st);
@@ -355,16 +373,35 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
         return;
     };
 
+    // Validate active preset geo tags BEFORE mutating `active_server_id` or claiming generation.
+    let active_preset_check = {
+        let Ok(guard) = state.settings.lock() else {
+            return;
+        };
+        guard.prefs.active_preset().cloned()
+    };
+    let Some(preset_check) = active_preset_check else {
+        return;
+    };
+    let geo_ok =
+        get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())
+            .map(|(_, idx)| validate_preset_geo_tags(&preset_check, &idx).is_empty())
+            .unwrap_or(false);
+    if !geo_ok {
+        return;
+    }
+
     let best_id = best_srv.id.clone();
     let best_name = best_srv.name.clone();
     let _connecting = state.xray.begin_connecting();
     // Atomically verify under `settings` lock that the server still exists AND claim the next
     // generation via CAS so failover can never override a concurrent Disconnect or server switch.
+    // Allow proceeding when `self_heal_stopped_session` is true (still guarded by `try_bump_generation`).
     let failover_plan = {
         let Ok(mut guard) = state.settings.lock() else {
             return;
         };
-        if !state.xray.status().connected {
+        if !state.xray.status().connected && !self_heal_stopped_session {
             hs.clear_failures();
             return;
         }
@@ -407,14 +444,6 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
         format!("Автопереключение на запасной сервер «{best_name}» ({best_ms} ms)..."),
     );
     let _ = app.emit("subscriptions-updated", updated_payload);
-
-    let geo_ok =
-        get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())
-            .map(|(_, idx)| validate_preset_geo_tags(&preset, &idx).is_empty())
-            .unwrap_or(false);
-    if !geo_ok {
-        return;
-    }
 
     match state.xray.start(
         app,

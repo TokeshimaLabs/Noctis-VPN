@@ -467,7 +467,7 @@ impl XrayManager {
                 drop(job);
                 let _ = child.kill();
                 let _ = child.wait();
-                if is_tun && prefs.dns.fake_ip {
+                if is_tun {
                     flush_dns_cache();
                 }
                 let _ = app.emit("connection-state", self.status());
@@ -560,9 +560,9 @@ impl XrayManager {
                             if !Arc::ptr_eq(&active.stop_flag, &stop_watch) {
                                 None
                             } else if let Ok(Some(st)) = active.child.try_wait() {
-                                let had_fake_ip = active.fake_ip_used;
+                                let was_tun = active.proxy_mode == "tun";
                                 guard.take();
-                                Some((st, had_fake_ip))
+                                Some((st, was_tun))
                             } else {
                                 None
                             }
@@ -570,11 +570,11 @@ impl XrayManager {
                             None
                         }
                     };
-                    let Some((st, had_fake_ip)) = exited else {
+                    let Some((st, was_tun)) = exited else {
                         break;
                     };
                     let _ = restore_system_proxy(&data_dir_watch);
-                    if had_fake_ip {
+                    if was_tun {
                         flush_dns_cache();
                     }
                     let ks_still_on = ks_arc.lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -665,7 +665,7 @@ impl XrayManager {
             let _ = active.child.kill();
             let _ = active.child.wait();
             drop(active._job);
-            if active.fake_ip_used {
+            if active.proxy_mode == "tun" {
                 flush_dns_cache();
             }
             self.push_log(app, "INFO", "Подключение остановлено.");

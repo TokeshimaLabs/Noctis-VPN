@@ -445,9 +445,7 @@ pub fn redact_text_with_paths(
         out = replace_case_insensitive(&out, prefix, placeholder);
     }
     for secret in known_secrets {
-        if out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), "[REDACTED]");
-        }
+        out = replace_case_insensitive(&out, secret.as_str(), "[REDACTED]");
     }
     out = redact_kv_markers(&out);
     out = redact_uuids(&out);
@@ -465,7 +463,15 @@ fn redact_json_value(
 ) {
     match val {
         Value::Object(map) => {
+            let is_dns_bootstrap = map
+                .get("tag")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("dns-bootstrap"));
             for (k, v) in map.iter_mut() {
+                if is_dns_bootstrap && k.eq_ignore_ascii_case("domains") {
+                    *v = Value::String("[REDACTED]".to_string());
+                    continue;
+                }
                 if k.eq_ignore_ascii_case("accounts") {
                     *v = Value::String("[REDACTED]".to_string());
                     continue;
@@ -949,17 +955,17 @@ mod tests {
             protocol: "VLESS".to_string(),
             security: "REALITY".to_string(),
             transport: "TCP".to_string(),
-            address: "secret-node.example.net".to_string(),
+            address: "Secret-Node.Example.Net".to_string(),
             port: 443,
             ping_ms: Some(42),
             subscription_id: Some("sub-1".to_string()),
             allow_insecure: false,
-            raw_uri: Some("vless://11111111-2222-3333-4444-555555555555@secret-node.example.net:443?pbk=MyRealityPubKeyValue123456".to_string()),
+            raw_uri: Some("vless://11111111-2222-3333-4444-555555555555@Secret-Node.Example.Net:443?pbk=MyRealityPubKeyValue123456".to_string()),
             outbound: json!({
                 "protocol": "vless",
                 "settings": {
                     "vnext": [{
-                        "address": "secret-node.example.net",
+                        "address": "Secret-Node.Example.Net",
                         "port": 443,
                         "users": [{ "id": "11111111-2222-3333-4444-555555555555", "encryption": "none" }]
                     }]
@@ -1031,8 +1037,10 @@ mod tests {
         assert!(raw.windows(4).any(|w| w == b"PK\x05\x06"));
 
         let text = String::from_utf8_lossy(&raw);
+        let text_lower = text.to_ascii_lowercase();
         for forbidden in [
             "secret-node.example.net",
+            "Secret-Node.Example.Net",
             "11111111-2222-3333-4444-555555555555",
             "hidden-sni.example.org",
             "MyRealityPubKeyValue123456",
@@ -1047,7 +1055,7 @@ mod tests {
             "SecretWinUser",
         ] {
             assert!(
-                !text.contains(forbidden),
+                !text.contains(forbidden) && !text_lower.contains(&forbidden.to_ascii_lowercase()),
                 "leaked sensitive token `{forbidden}` in diagnostics archive"
             );
         }

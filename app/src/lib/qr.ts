@@ -68,6 +68,9 @@ export async function decodeQrFromImageBlob(blob: Blob): Promise<string> {
     if (!ctx) {
       throw new Error('Canvas 2D недоступен для декодирования QR-кода.')
     }
+    // Paint opaque white before drawing so transparent-background PNG QR codes don't turn black in jsQR.
+    ctx.fillStyle = '#FFFFFF'
+    ctx.fillRect(0, 0, width, height)
     ctx.drawImage(source, 0, 0, width, height)
     const imageData = ctx.getImageData(0, 0, width, height)
     const { default: jsQR } = await import('jsqr')

@@ -57,19 +57,7 @@ export function validateTunName(
   return { ok: true, value: trimmed }
 }
 
-const ALLOWED_DNS_SCHEMES = new Set([
-  'https:',
-  'tls:',
-  'quic:',
-  'udp:',
-  'tcp:',
-  'h2c:',
-  'https+local:',
-  'tls+local:',
-  'quic+local:',
-  'udp+local:',
-  'tcp+local:',
-])
+const ALLOWED_DNS_SCHEMES = new Set(['https:', 'tls:', 'quic:', 'udp:', 'tcp:', 'h2c:'])
 
 export function validateDnsValue(
   raw: string,
@@ -79,12 +67,27 @@ export function validateDnsValue(
     return { ok: false, error: 'Укажите IP, хост или https://-адрес DoH без пробелов.' }
   }
   const hasScheme = trimmed.includes('://')
-  // Support bare IPv6 DNS addresses (e.g. `2606:4700:4700::1111`) matching Rust `dns_host`.
+  // Support bare IPv6 DNS addresses (e.g. `2606:4700:4700::1111` or `[2606:4700:4700::1111]`).
+  const isBracketedIpv6 =
+    !hasScheme && trimmed.startsWith('[') && trimmed.endsWith(']') && trimmed.includes(':')
   const isBareIpv6 =
     !hasScheme &&
     !trimmed.startsWith('[') &&
     trimmed.indexOf(':') !== trimmed.lastIndexOf(':') &&
     /^[0-9a-fA-F:]+$/.test(trimmed)
+  if (
+    !hasScheme &&
+    !isBracketedIpv6 &&
+    !isBareIpv6 &&
+    (/[:/?#]/.test(trimmed) ||
+      trimmed.toLowerCase() === 'localhost' ||
+      trimmed.toLowerCase() === 'fakedns')
+  ) {
+    return {
+      ok: false,
+      error: 'Укажите IP, домен или полный URL со схемой (например, udp://77.88.8.8:5353 или https://1.1.1.1/dns-query).',
+    }
+  }
   const candidate = hasScheme ? trimmed : isBareIpv6 ? `https://[${trimmed}]` : `https://${trimmed}`
   let parsed: URL
   try {
@@ -93,11 +96,14 @@ export function validateDnsValue(
     return { ok: false, error: 'Некорректный адрес DNS (проверьте хост и порт).' }
   }
   if (hasScheme && !ALLOWED_DNS_SCHEMES.has(parsed.protocol.toLowerCase())) {
-    return { ok: false, error: 'Допустимы IP, домен или https:// / tls:// / quic:// / udp://.' }
+    return {
+      ok: false,
+      error: 'Допустимы IP, домен или https:// / tls:// / quic:// / udp:// / tcp:// (без +local).',
+    }
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, '')
-  if (!host) {
-    return { ok: false, error: 'Укажите IP-адрес или домен DNS-сервера.' }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (!host || host === 'localhost' || host === 'fakedns') {
+    return { ok: false, error: 'Укажите IP-адрес или внешний домен DNS-сервера.' }
   }
   return { ok: true, value: trimmed }
 }
@@ -127,7 +133,7 @@ export function validateLanAuth(
 export function pickFastestServer(servers: ServerView[]): ServerView | null {
   let best: ServerView | null = null
   for (const srv of servers) {
-    if (srv.pingMs === null || srv.pingMs <= 0) continue
+    if (srv.pingMs === null || srv.pingMs < 0) continue
     if (!best || (best.pingMs !== null && srv.pingMs < best.pingMs)) {
       best = srv
     }

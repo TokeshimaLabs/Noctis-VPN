@@ -15,6 +15,8 @@ pub enum DnsHost {
 
 /// Extracts the host/IP from a DNS server string (`1.1.1.1`, `https://1.1.1.1/dns-query`,
 /// `https://dns.google/dns-query`, `tls://1.1.1.1`, `[2606:4700:4700::1111]`, etc.).
+/// Rejects bare `ip:port` / schemeless paths (which cause Xray exit 23), `*+local://` schemes
+/// (which bypass Xray's Router and leak Remote DNS or stall in TUN), and `"localhost"`/`"fakedns"`.
 pub fn dns_host(raw: &str) -> Option<DnsHost> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
@@ -31,6 +33,20 @@ pub fn dns_host(raw: &str) -> Option<DnsHost> {
     }
 
     let has_scheme = trimmed.contains("://");
+    if !has_scheme {
+        // Reject schemeless ports/paths/queries (e.g. `77.88.8.8:5353`, `1.1.1.1/dns-query`)
+        // which Xray rejects with exit 23, and reserved Xray keywords (`localhost`, `fakedns`).
+        if trimmed.contains(':')
+            || trimmed.contains('/')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.eq_ignore_ascii_case("localhost")
+            || trimmed.eq_ignore_ascii_case("fakedns")
+        {
+            return None;
+        }
+    }
+
     let candidate = if has_scheme {
         trimmed.to_string()
     } else {
@@ -40,17 +56,7 @@ pub fn dns_host(raw: &str) -> Option<DnsHost> {
     if has_scheme
         && !matches!(
             parsed.scheme(),
-            "https"
-                | "tls"
-                | "quic"
-                | "udp"
-                | "tcp"
-                | "h2c"
-                | "https+local"
-                | "tls+local"
-                | "quic+local"
-                | "udp+local"
-                | "tcp+local"
+            "https" | "tls" | "quic" | "udp" | "tcp" | "h2c"
         )
     {
         return None;
@@ -60,7 +66,10 @@ pub fn dns_host(raw: &str) -> Option<DnsHost> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    if bare.is_empty() {
+    if bare.is_empty()
+        || bare.eq_ignore_ascii_case("localhost")
+        || bare.eq_ignore_ascii_case("fakedns")
+    {
         return None;
     }
     if let Ok(ip) = bare.parse::<IpAddr>() {
@@ -149,21 +158,215 @@ fn has_key_ci(obj: &Map<String, Value>, name: &str) -> bool {
     obj.keys().any(|k| k.eq_ignore_ascii_case(name))
 }
 
-/// Applies non-invasive socket keepalive and gRPC anti-stall defaults to the proxy outbound
-/// (only when the imported profile did not already specify those fields) so half-open TCP or
-/// stalled HTTP/2 gRPC connections after NAT drops or packet loss are detected and replaced.
+fn entry_object_ci<'a>(
+    obj: &'a mut Map<String, Value>,
+    canonical: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    let key = obj
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(canonical))
+        .cloned()
+        .unwrap_or_else(|| canonical.to_string());
+    obj.entry(key).or_insert_with(|| json!({})).as_object_mut()
+}
+
+fn ensure_use_ip_domain_strategy(stream_obj: &mut Map<String, Value>) {
+    let Some(sockopt_obj) = entry_object_ci(stream_obj, "sockopt") else {
+        return;
+    };
+    let existing_key = sockopt_obj
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("domainStrategy"))
+        .cloned();
+    let is_unset_or_asis = !existing_key
+        .as_deref()
+        .and_then(|k| sockopt_obj.get(k))
+        .and_then(Value::as_str)
+        .is_some_and(|v| !v.trim().is_empty() && !v.eq_ignore_ascii_case("AsIs"));
+    if is_unset_or_asis {
+        if let Some(k) = existing_key {
+            sockopt_obj.remove(&k);
+        }
+        // Force Xray's built-in DNS instead of Windows GetAddrInfoW (avoids 15-60m Dnscache
+        // negative/FakeIP poisoning and TUN DNS loops for domain-based VPN servers).
+        sockopt_obj.insert(
+            "domainStrategy".to_string(),
+            Value::String("UseIP".to_string()),
+        );
+    }
+}
+
+fn ensure_nested_download_use_ip(stream_obj: &mut Map<String, Value>) {
+    let Some(xhttp_key) = stream_obj
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case("xhttpSettings"))
+        .cloned()
+    else {
+        return;
+    };
+    if let Some(xhttp_obj) = stream_obj
+        .get_mut(&xhttp_key)
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(extra_key) = xhttp_obj
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("extra"))
+            .cloned()
+        {
+            if let Some(extra_obj) = xhttp_obj.get_mut(&extra_key).and_then(Value::as_object_mut) {
+                if let Some(dl_key) = extra_obj
+                    .keys()
+                    .find(|k| k.eq_ignore_ascii_case("downloadSettings"))
+                    .cloned()
+                {
+                    if let Some(dl_obj) = extra_obj.get_mut(&dl_key).and_then(Value::as_object_mut)
+                    {
+                        ensure_use_ip_domain_strategy(dl_obj);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_domain_if_hostname(raw: &str, out: &mut Vec<String>) {
+    let trimmed = raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw.trim())
+        .trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.parse::<IpAddr>().is_ok()
+    {
+        return;
+    }
+    let rule = format!("full:{}", trimmed.to_ascii_lowercase());
+    if !out.iter().any(|existing| existing == &rule) {
+        out.push(rule);
+    }
+}
+
+/// Extracts all non-IP server hostnames dialed by the active `proxy` outbound (including XHTTP
+/// `downloadSettings.address`) so Xray always resolves them via direct bootstrap DNS.
+fn collect_proxy_bootstrap_domains(
+    server: &ServerProfile,
+    proxy_obj: &Map<String, Value>,
+) -> Vec<String> {
+    let mut domains = Vec::new();
+    push_domain_if_hostname(&server.address, &mut domains);
+
+    if let Some(settings) = get_ci(proxy_obj, "settings").and_then(Value::as_object) {
+        if let Some(addr) = get_ci(settings, "address").and_then(Value::as_str) {
+            push_domain_if_hostname(addr, &mut domains);
+        }
+        for list_key in ["vnext", "servers"] {
+            if let Some(items) = get_ci(settings, list_key).and_then(Value::as_array) {
+                for item in items {
+                    if let Some(addr) = item
+                        .as_object()
+                        .and_then(|o| get_ci(o, "address"))
+                        .and_then(Value::as_str)
+                    {
+                        push_domain_if_hostname(addr, &mut domains);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(dl_addr) = get_ci(proxy_obj, "streamSettings")
+        .and_then(Value::as_object)
+        .and_then(|s| get_ci(s, "xhttpSettings"))
+        .and_then(Value::as_object)
+        .and_then(|x| get_ci(x, "extra"))
+        .and_then(Value::as_object)
+        .and_then(|e| get_ci(e, "downloadSettings"))
+        .and_then(Value::as_object)
+        .and_then(|d| get_ci(d, "address"))
+        .and_then(Value::as_str)
+    {
+        push_domain_if_hostname(dl_addr, &mut domains);
+    }
+
+    domains
+}
+
+const UNEXPECTED_BOOTSTRAP_IPS: [&str; 4] = ["0.0.0.0/8", "198.18.0.0/15", "::/128", "fc00::/18"];
+
+/// Appends dedicated `dns-bootstrap` entries (user direct DNS -> encrypted IP DoH IPv4/IPv6 ->
+/// plain IP, plus OS `"localhost"` fallback in non-TUN modes) with `skipFallback: true`,
+/// `unexpectedIPs`, and `finalQuery: true` on the last entry so the VPN server's own domain
+/// can never fall through to `fakedns` or deadlock through `proxy`.
+fn push_bootstrap_dns_entries(
+    dns_servers: &mut Vec<Value>,
+    domains: Vec<String>,
+    primary_direct: Option<&str>,
+    allow_localhost_fallback: bool,
+) {
+    if domains.is_empty() {
+        return;
+    }
+    let mut resolvers: Vec<String> = Vec::new();
+    if let Some(primary) = primary_direct.map(str::trim).filter(|s| !s.is_empty()) {
+        let disallowed_in_bootstrap = primary.eq_ignore_ascii_case("fakedns")
+            || (!allow_localhost_fallback && primary.eq_ignore_ascii_case("localhost"));
+        if !disallowed_in_bootstrap {
+            resolvers.push(primary.to_string());
+        }
+    }
+    for fallback in [
+        "https://8.8.8.8/dns-query",
+        "https://1.1.1.1/dns-query",
+        "https://[2606:4700:4700::1111]/dns-query",
+        "8.8.8.8",
+    ] {
+        if !resolvers
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(fallback))
+        {
+            resolvers.push(fallback.to_string());
+        }
+    }
+    if allow_localhost_fallback
+        && !resolvers
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case("localhost"))
+    {
+        // Last-resort OS/DHCP DNS fallback for restricted corporate/hotel Wi-Fi in System Proxy
+        // or Manual mode; disabled in TUN mode where Windows DNS points back into `tun-in`.
+        resolvers.push("localhost".to_string());
+    }
+
+    let last_idx = resolvers.len() - 1;
+    for (idx, addr) in resolvers.into_iter().enumerate() {
+        let mut entry = json!({
+            "tag": "dns-bootstrap",
+            "address": addr,
+            "domains": domains,
+            "unexpectedIPs": UNEXPECTED_BOOTSTRAP_IPS,
+            "skipFallback": true
+        });
+        if idx == last_idx {
+            entry["finalQuery"] = Value::Bool(true);
+        }
+        dns_servers.push(entry);
+    }
+}
+
+/// Applies non-invasive socket keepalive, `UseIP` DNS strategy, and gRPC anti-stall defaults to
+/// the proxy outbound (only when the imported profile did not already specify those fields) so
+/// half-open TCP / stalled HTTP/2 gRPC connections and OS DNS cache poisoning are prevented.
 fn apply_socket_stability_defaults(proxy_obj: &mut Map<String, Value>) {
-    let stream = proxy_obj
-        .entry("streamSettings".to_string())
-        .or_insert_with(|| json!({}));
-    let Some(stream_obj) = stream.as_object_mut() else {
+    let Some(stream_obj) = entry_object_ci(proxy_obj, "streamSettings") else {
         return;
     };
 
-    let sockopt = stream_obj
-        .entry("sockopt".to_string())
-        .or_insert_with(|| json!({}));
-    if let Some(sockopt_obj) = sockopt.as_object_mut() {
+    ensure_use_ip_domain_strategy(stream_obj);
+
+    if let Some(sockopt_obj) = entry_object_ci(stream_obj, "sockopt") {
         if !has_key_ci(sockopt_obj, "tcpKeepAliveIdle") {
             sockopt_obj.insert("tcpKeepAliveIdle".to_string(), json!(30));
         }
@@ -172,17 +375,14 @@ fn apply_socket_stability_defaults(proxy_obj: &mut Map<String, Value>) {
         }
     }
 
+    // Also enforce UseIP on nested XHTTP downloadSettings if present.
+    ensure_nested_download_use_ip(stream_obj);
+
     let is_grpc = get_ci(stream_obj, "network")
         .and_then(Value::as_str)
         .is_some_and(|n| n.eq_ignore_ascii_case("grpc"));
     if is_grpc {
-        let grpc_key = stream_obj
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case("grpcSettings"))
-            .cloned()
-            .unwrap_or_else(|| "grpcSettings".to_string());
-        let grpc = stream_obj.entry(grpc_key).or_insert_with(|| json!({}));
-        if let Some(grpc_obj) = grpc.as_object_mut() {
+        if let Some(grpc_obj) = entry_object_ci(stream_obj, "grpcSettings") {
             if !has_key_ci(grpc_obj, "idle_timeout") {
                 grpc_obj.insert("idle_timeout".to_string(), json!(60));
             }
@@ -245,6 +445,7 @@ pub fn build_xray_config(
     proxy_obj.insert("tag".to_string(), Value::String("proxy".to_string()));
     sanitize_outbound_json(proxy_obj);
     apply_socket_stability_defaults(proxy_obj);
+    let server_bootstrap_domains = collect_proxy_bootstrap_domains(server, proxy_obj);
 
     // Mux breaks XTLS Vision flow; strip any casing of `mux` first (Go JSON is case-insensitive).
     proxy_obj.retain(|k, _| !k.eq_ignore_ascii_case("mux"));
@@ -258,14 +459,8 @@ pub fn build_xray_config(
 
     if prefs.tls_fragment {
         // Xray v26.11+: use streamSettings.finalmask.tcp (Freedom fragment is deprecated).
-        let stream = proxy_obj
-            .entry("streamSettings".to_string())
-            .or_insert_with(|| json!({}));
-        if let Some(stream_obj) = stream.as_object_mut() {
-            let finalmask = stream_obj
-                .entry("finalmask".to_string())
-                .or_insert_with(|| json!({}));
-            if let Some(fm_obj) = finalmask.as_object_mut() {
+        if let Some(stream_obj) = entry_object_ci(proxy_obj, "streamSettings") {
+            if let Some(fm_obj) = entry_object_ci(stream_obj, "finalmask") {
                 fm_obj.insert(
                     "tcp".to_string(),
                     json!([{
@@ -413,24 +608,27 @@ pub fn build_xray_config(
     }
 
     // Collect direct domains from non-process-scoped enabled rules for Direct DNS with skipFallback.
-    // Track any higher-priority non-process `proxy` domains that appear BEFORE a `direct` rule so
-    // they resolve via Remote DNS instead of leaking to Direct DNS.
+    // Track every higher-priority non-process `proxy` domain appearing BEFORE the last `direct`
+    // rule (e.g. a custom proxy override placed between built-in LAN direct and RU direct) so it
+    // resolves via Remote DNS instead of leaking to Direct DNS.
+    let last_direct_idx = preset
+        .rules
+        .iter()
+        .rposition(|r| r.enabled && r.processes.is_empty() && r.action == "direct");
     let mut direct_domains: Vec<String> = Vec::new();
     let mut proxy_before_direct: Vec<String> = Vec::new();
-    let mut saw_direct_rule = false;
-    for rule in &preset.rules {
+    for (idx, rule) in preset.rules.iter().enumerate() {
         if !rule.enabled || !rule.processes.is_empty() {
             continue;
         }
         if rule.action == "direct" {
-            saw_direct_rule = true;
             for d in &rule.domains {
                 let d = d.trim();
                 if !d.is_empty() && !direct_domains.iter().any(|x| x == d) {
                     direct_domains.push(d.to_string());
                 }
             }
-        } else if rule.action == "proxy" && !saw_direct_rule {
+        } else if rule.action == "proxy" && last_direct_idx.is_some_and(|last| idx < last) {
             for d in &rule.domains {
                 let d = d.trim();
                 if !d.is_empty() && !proxy_before_direct.iter().any(|x| x == d) {
@@ -443,6 +641,28 @@ pub fn build_xray_config(
     let mut dns_servers: Vec<Value> = Vec::new();
     let remote_dns = prefs.dns.remote_dns.trim();
     let direct_dns = prefs.dns.direct_dns.trim();
+    let mut has_dns_bootstrap = false;
+
+    // If direct_dns itself is a domain (e.g. https://common.dot.dns.yandex.net/dns-query),
+    // bootstrap its hostname via IP-only direct resolvers first so it can never deadlock.
+    if let Some(DnsHost::Domain(direct_dns_dom)) = dns_host(direct_dns) {
+        let mut doms = Vec::new();
+        push_domain_if_hostname(&direct_dns_dom, &mut doms);
+        if !doms.is_empty() {
+            push_bootstrap_dns_entries(&mut dns_servers, doms, None, !is_tun);
+            has_dns_bootstrap = true;
+        }
+    }
+
+    if !server_bootstrap_domains.is_empty() {
+        push_bootstrap_dns_entries(
+            &mut dns_servers,
+            server_bootstrap_domains,
+            Some(direct_dns),
+            !is_tun,
+        );
+        has_dns_bootstrap = true;
+    }
 
     if !direct_domains.is_empty() && !proxy_before_direct.is_empty() {
         dns_servers.push(json!({
@@ -488,6 +708,14 @@ pub fn build_xray_config(
             "inboundTag": ["tun-in"],
             "port": 53,
             "outboundTag": "dns-out"
+        }));
+    }
+    if has_dns_bootstrap {
+        // Always route VPN server / Direct DNS bootstrap lookups directly over the physical NIC
+        // so they never collide with `dns-in` Remote DNS rules or loop through `proxy`.
+        rules.push(json!({
+            "inboundTag": ["dns-bootstrap"],
+            "outboundTag": "direct"
         }));
     }
 
@@ -626,8 +854,18 @@ pub fn build_delay_probe_config(
     direct_dns: Option<&str>,
 ) -> (Value, Vec<(String, String)>) {
     let mut outbounds: Vec<Value> = Vec::with_capacity(servers.len() + 1);
+    // Keep `direct` at `outbounds[0]` so unmatched internal traffic (including DNS lookups)
+    // can NEVER fall back to `p-0` and deadlock on a domain-based or dead first server.
+    outbounds.push(json!({
+        "tag": "direct",
+        "protocol": "freedom"
+    }));
     let mut accounts: Vec<Value> = Vec::with_capacity(servers.len());
-    let mut rules: Vec<Value> = Vec::with_capacity(servers.len());
+    let mut rules: Vec<Value> = Vec::with_capacity(servers.len() + 1);
+    rules.push(json!({
+        "inboundTag": ["dns-probe"],
+        "outboundTag": "direct"
+    }));
     let mut tag_map: Vec<(String, String)> = Vec::with_capacity(servers.len());
 
     for (idx, srv) in servers.iter().enumerate() {
@@ -636,19 +874,9 @@ pub fn build_delay_probe_config(
             obj.insert("tag".to_string(), Value::String(tag.clone()));
             sanitize_outbound_json(&mut obj);
             // Force Xray's built-in IP DNS instead of Windows GetAddrInfoW (which loops into dead TUN).
-            let stream = obj
-                .entry("streamSettings".to_string())
-                .or_insert_with(|| json!({}));
-            if let Some(stream_obj) = stream.as_object_mut() {
-                let sockopt = stream_obj
-                    .entry("sockopt".to_string())
-                    .or_insert_with(|| json!({}));
-                if let Some(sockopt_obj) = sockopt.as_object_mut() {
-                    sockopt_obj.insert(
-                        "domainStrategy".to_string(),
-                        Value::String("UseIP".to_string()),
-                    );
-                }
+            if let Some(stream_obj) = entry_object_ci(&mut obj, "streamSettings") {
+                ensure_use_ip_domain_strategy(stream_obj);
+                ensure_nested_download_use_ip(stream_obj);
             }
             outbounds.push(Value::Object(obj));
             accounts.push(json!({ "user": tag, "pass": probe_pass }));
@@ -660,27 +888,43 @@ pub fn build_delay_probe_config(
             tag_map.push((tag, srv.id.clone()));
         }
     }
-    outbounds.push(json!({
-        "tag": "direct",
-        "protocol": "freedom"
-    }));
 
-    // Build an IP-only DNS list so the probe never needs external DNS to bootstrap itself.
-    let mut probe_dns: Vec<Value> = Vec::new();
+    // Build an IP-only DNS list (direct DNS -> encrypted IP DoH IPv4/IPv6 -> plain IP) with
+    // sinkhole filtering so Real Delay probing stays resilient if ISP UDP/53 drops or poisons domains.
+    let mut probe_addrs: Vec<String> = Vec::new();
     if let Some(raw) = direct_dns.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(DnsHost::Ip(ip)) = dns_host(raw) {
-            probe_dns.push(Value::String(ip));
+        if let Some(DnsHost::Ip(_)) = dns_host(raw) {
+            probe_addrs.push(raw.to_string());
         }
     }
-    for fallback in ["1.1.1.1", "8.8.8.8"] {
-        if !probe_dns.iter().any(|v| v.as_str() == Some(fallback)) {
-            probe_dns.push(Value::String(fallback.to_string()));
+    for fallback in [
+        "https://8.8.8.8/dns-query",
+        "https://1.1.1.1/dns-query",
+        "https://[2606:4700:4700::1111]/dns-query",
+        "8.8.8.8",
+        "1.1.1.1",
+    ] {
+        if !probe_addrs
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(fallback))
+        {
+            probe_addrs.push(fallback.to_string());
         }
     }
+    let probe_dns: Vec<Value> = probe_addrs
+        .into_iter()
+        .map(|addr| {
+            json!({
+                "address": addr,
+                "unexpectedIPs": UNEXPECTED_BOOTSTRAP_IPS
+            })
+        })
+        .collect();
 
     let config = json!({
         "log": { "loglevel": "warning" },
         "dns": {
+            "tag": "dns-probe",
             "servers": probe_dns
         },
         "inbounds": [
@@ -766,13 +1010,36 @@ mod tests {
             Some(&json!(true))
         );
         assert_eq!(cfg.pointer("/dns/tag"), Some(&json!("dns-in")));
+        // Domain-based server `example.com` in System Proxy mode gets direct bootstrap DNS chain
+        // (6 entries: direct_dns, DoH 8.8.8.8, DoH 1.1.1.1, IPv6 DoH, UDP 8.8.8.8, localhost)
+        // with finalQuery on the last one before preset Direct DNS.
         assert_eq!(
-            cfg.pointer("/dns/servers/0/skipFallback"),
+            cfg.pointer("/dns/servers/0/tag"),
+            Some(&json!("dns-bootstrap"))
+        );
+        assert_eq!(
+            cfg.pointer("/dns/servers/0/domains"),
+            Some(&json!(["full:example.com"]))
+        );
+        assert_eq!(
+            cfg.pointer("/dns/servers/5/address"),
+            Some(&json!("localhost"))
+        );
+        assert_eq!(cfg.pointer("/dns/servers/5/finalQuery"), Some(&json!(true)));
+        assert_eq!(
+            cfg.pointer("/dns/servers/6/skipFallback"),
             Some(&json!(true))
         );
-        // Priority DNS rules must be strictly bound to inboundTag: ["dns-in"].
+        // Bootstrap rule comes first, followed by priority DNS rules bound strictly to inboundTag: ["dns-in"].
         assert_eq!(
             cfg.pointer("/routing/rules/0"),
+            Some(&json!({
+                "inboundTag": ["dns-bootstrap"],
+                "outboundTag": "direct"
+            }))
+        );
+        assert_eq!(
+            cfg.pointer("/routing/rules/1"),
             Some(&json!({
                 "inboundTag": ["dns-in"],
                 "ip": ["1.1.1.1"],
@@ -780,7 +1047,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            cfg.pointer("/routing/rules/1"),
+            cfg.pointer("/routing/rules/2"),
             Some(&json!({
                 "inboundTag": ["dns-in"],
                 "ip": ["77.88.8.8"],
@@ -1334,20 +1601,41 @@ mod tests {
             .pointer("/streamSettings/sockopt/customSockopt")
             .is_none());
 
-        // Higher-priority `proxy` rule domain appears in `dns.servers[0]` (Remote DNS) BEFORE Direct DNS,
-        // and process-scoped `steampowered.com` must NOT leak into Direct DNS.
+        // Higher-priority `proxy` rule domain appears in Remote DNS BEFORE Direct DNS (after the 4
+        // `dns-bootstrap` entries for `example.com`), and process-scoped `steampowered.com` must NOT leak.
         let dns_servers = cfg.pointer("/dns/servers").unwrap().as_array().unwrap();
-        assert_eq!(dns_servers[0]["domains"], json!(["domain:blocked.ru"]));
-        assert_eq!(dns_servers[1]["domains"], json!(["geosite:category-ru"]));
+        let non_bootstrap: Vec<&Value> = dns_servers
+            .iter()
+            .filter(|s| s.get("tag").and_then(Value::as_str) != Some("dns-bootstrap"))
+            .collect();
+        assert_eq!(non_bootstrap[0]["domains"], json!(["domain:blocked.ru"]));
+        assert_eq!(non_bootstrap[1]["domains"], json!(["geosite:category-ru"]));
 
-        // Probe config must include IP DNS and `sockopt.domainStrategy: "UseIP"` for TUN resilience.
+        // Probe config must keep `direct` at outbounds[0] + `dns-probe -> direct` rule so DNS
+        // never routes into `p-0`, and include IP/DoH IPv4+IPv6 DNS with `UseIP`.
         let (probe_cfg, _) = build_delay_probe_config(&[srv], 19002, "pass", Some("77.88.8.8"));
         assert_eq!(
-            probe_cfg.pointer("/dns/servers/0"),
+            probe_cfg.pointer("/outbounds/0/tag"),
+            Some(&json!("direct"))
+        );
+        assert_eq!(probe_cfg.pointer("/dns/tag"), Some(&json!("dns-probe")));
+        assert_eq!(
+            probe_cfg.pointer("/routing/rules/0"),
+            Some(&json!({
+                "inboundTag": ["dns-probe"],
+                "outboundTag": "direct"
+            }))
+        );
+        assert_eq!(
+            probe_cfg.pointer("/dns/servers/0/address"),
             Some(&json!("77.88.8.8"))
         );
         assert_eq!(
-            probe_cfg.pointer("/outbounds/0/streamSettings/sockopt/domainStrategy"),
+            probe_cfg.pointer("/dns/servers/1/address"),
+            Some(&json!("https://8.8.8.8/dns-query"))
+        );
+        assert_eq!(
+            probe_cfg.pointer("/outbounds/1/streamSettings/sockopt/domainStrategy"),
             Some(&json!("UseIP"))
         );
     }
@@ -1393,5 +1681,229 @@ mod tests {
             build_xray_config(&debug_prefs, &grpc_srv, &preset, 19004, None, None).unwrap();
         assert!(debug_cfg.pointer("/log/access").is_none());
         assert_eq!(debug_cfg.pointer("/log/loglevel"), Some(&json!("debug")));
+    }
+
+    #[test]
+    fn bootstraps_domain_vpn_server_dns_directly_without_fakedns_or_proxy_loop() {
+        let mut domain_srv = parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@NL1.Example.Com:443?type=xhttp&security=tls#Dom",
+        )
+        .unwrap();
+        domain_srv.outbound["streamSettings"]["xhttpSettings"]["extra"] = json!({
+            "downloadSettings": {
+                "address": "cdn.example.com",
+                "port": 443,
+                "network": "xhttp"
+            }
+        });
+
+        let mut prefs = Preferences {
+            proxy_mode: "tun".to_string(),
+            ..Default::default()
+        };
+        prefs.dns.fake_ip = true;
+        prefs.dns.direct_dns = "https://common.dot.dns.yandex.net/dns-query".to_string();
+        let preset = prefs.active_preset().unwrap().clone();
+
+        let cfg = build_xray_config(&prefs, &domain_srv, &preset, 19009, None, None).unwrap();
+        assert_eq!(
+            cfg.pointer("/outbounds/0/streamSettings/sockopt/domainStrategy"),
+            Some(&json!("UseIP"))
+        );
+        assert_eq!(
+            cfg.pointer(
+                "/outbounds/0/streamSettings/xhttpSettings/extra/downloadSettings/sockopt/domainStrategy"
+            ),
+            Some(&json!("UseIP"))
+        );
+
+        let dns_servers = cfg.pointer("/dns/servers").unwrap().as_array().unwrap();
+        // First 4 entries: IP-only bootstrap (DoH 8.8.8.8, DoH 1.1.1.1, IPv6 DoH, UDP 8.8.8.8)
+        // for domain-based direct_dns.
+        assert_eq!(
+            dns_servers[0]["domains"],
+            json!(["full:common.dot.dns.yandex.net"])
+        );
+        assert_eq!(
+            dns_servers[0]["address"],
+            json!("https://8.8.8.8/dns-query")
+        );
+        assert_eq!(
+            dns_servers[0]["unexpectedIPs"],
+            json!(["0.0.0.0/8", "198.18.0.0/15", "::/128", "fc00::/18"])
+        );
+        assert_eq!(dns_servers[3]["finalQuery"], json!(true));
+        // Next 5 entries: server domain + downloadSettings domain bootstrap.
+        assert_eq!(
+            dns_servers[4]["domains"],
+            json!(["full:nl1.example.com", "full:cdn.example.com"])
+        );
+        assert_eq!(
+            dns_servers[4]["address"],
+            json!("https://common.dot.dns.yandex.net/dns-query")
+        );
+        assert_eq!(dns_servers[8]["finalQuery"], json!(true));
+        // TUN mode must NOT include OS `"localhost"` DNS (would loop back into `tun-in`).
+        assert!(!dns_servers
+            .iter()
+            .any(|s| s.get("address").and_then(Value::as_str) == Some("localhost")));
+
+        // System Proxy / Manual mode MUST include `"localhost"` as the final bootstrap fallback
+        // so restricted corporate/hotel networks blocking external DNS still resolve the server.
+        let sys_prefs = Preferences {
+            proxy_mode: "system".to_string(),
+            ..Default::default()
+        };
+        let sys_preset = sys_prefs.active_preset().unwrap().clone();
+        let sys_cfg =
+            build_xray_config(&sys_prefs, &domain_srv, &sys_preset, 19011, None, None).unwrap();
+        let sys_bootstrap: Vec<&Value> = sys_cfg
+            .pointer("/dns/servers")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s.get("tag").and_then(Value::as_str) == Some("dns-bootstrap"))
+            .collect();
+        assert_eq!(
+            sys_bootstrap.last().and_then(|v| v.get("address")),
+            Some(&json!("localhost"))
+        );
+        assert_eq!(
+            sys_bootstrap.last().and_then(|v| v.get("finalQuery")),
+            Some(&json!(true))
+        );
+
+        let rules = cfg.pointer("/routing/rules").unwrap().as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r == &json!({
+                "inboundTag": ["dns-bootstrap"],
+                "outboundTag": "direct"
+            })
+        }));
+
+        // IP-based server with IP direct_dns must not emit unnecessary dns-bootstrap entries.
+        let ip_srv = parse_single_uri(
+            "trojan://pass@5.34.213.134:443?security=tls&sni=edge.example.com#IpOnly",
+        )
+        .unwrap();
+        let ip_prefs = Preferences::default();
+        let ip_preset = ip_prefs.active_preset().unwrap().clone();
+        let ip_cfg = build_xray_config(&ip_prefs, &ip_srv, &ip_preset, 19010, None, None).unwrap();
+        let ip_dns = ip_cfg.pointer("/dns/servers").unwrap().as_array().unwrap();
+        assert!(!ip_dns
+            .iter()
+            .any(|s| s.get("tag").and_then(Value::as_str) == Some("dns-bootstrap")));
+    }
+
+    #[test]
+    fn rejects_unsafe_dns_formats_and_handles_proxy_between_direct_rules_and_mixed_case_stream() {
+        // Bare ip:port, schemeless paths, *+local://, localhost, and fakedns must be rejected.
+        for bad in [
+            "77.88.8.8:5353",
+            "[2606:4700:4700::1111]:5353",
+            "1.1.1.1/dns-query",
+            "https+local://1.1.1.1/dns-query",
+            "udp+local://77.88.8.8",
+            "localhost",
+            "fakedns",
+            "https://localhost/dns-query",
+        ] {
+            assert_eq!(
+                dns_host(bad),
+                None,
+                "dns_host unexpectedly accepted `{bad}`"
+            );
+        }
+        // Valid IP, IPv6, domain, and explicit non-local schemes must pass.
+        assert_eq!(dns_host("77.88.8.8"), Some(DnsHost::Ip("77.88.8.8".into())));
+        assert_eq!(
+            dns_host("2606:4700:4700::1111"),
+            Some(DnsHost::Ip("2606:4700:4700::1111".into()))
+        );
+        assert_eq!(
+            dns_host("https://[2606:4700:4700::1111]/dns-query"),
+            Some(DnsHost::Ip("2606:4700:4700::1111".into()))
+        );
+        assert_eq!(
+            dns_host("udp://77.88.8.8:5353"),
+            Some(DnsHost::Ip("77.88.8.8".into()))
+        );
+
+        // Proxy rule placed between two direct rules (LAN direct -> custom Proxy -> RU direct)
+        // must still land in Remote DNS before Direct DNS.
+        let mut srv = sample_vless();
+        srv.outbound = json!({
+            "protocol": "trojan",
+            "settings": { "servers": [{ "address": "edge.example.com", "port": 443, "password": "p" }] },
+            "StreamSettings": {
+                "network": "grpc",
+                "security": "tls",
+                "Sockopt": { "tcpKeepAliveIdle": 45 }
+            }
+        });
+        let prefs = Preferences::default();
+        let mut preset = prefs.active_preset().unwrap().clone();
+        preset.rules = vec![
+            crate::store::RoutingRule {
+                id: "d1".into(),
+                name: "LAN".into(),
+                action: "direct".into(),
+                enabled: true,
+                domains: vec!["geosite:private".into()],
+                ips: vec![],
+                processes: vec![],
+            },
+            crate::store::RoutingRule {
+                id: "p1".into(),
+                name: "Blocked RU override".into(),
+                action: "proxy".into(),
+                enabled: true,
+                domains: vec!["domain:override.ru".into()],
+                ips: vec![],
+                processes: vec![],
+            },
+            crate::store::RoutingRule {
+                id: "d2".into(),
+                name: "RU".into(),
+                action: "direct".into(),
+                enabled: true,
+                domains: vec!["geosite:category-ru".into()],
+                ips: vec![],
+                processes: vec![],
+            },
+        ];
+
+        let cfg = build_xray_config(&prefs, &srv, &preset, 19015, None, None).unwrap();
+        let proxy_val = cfg.pointer("/outbounds/0").unwrap();
+        let proxy = proxy_val.as_object().unwrap();
+        // No duplicate lowercase `streamSettings` key created alongside `StreamSettings`.
+        assert!(!proxy.contains_key("streamSettings"));
+        assert_eq!(
+            proxy_val.pointer("/StreamSettings/Sockopt/domainStrategy"),
+            Some(&json!("UseIP"))
+        );
+        assert_eq!(
+            proxy_val.pointer("/StreamSettings/Sockopt/tcpKeepAliveIdle"),
+            Some(&json!(45))
+        );
+        assert_eq!(
+            proxy_val.pointer("/StreamSettings/grpcSettings/idle_timeout"),
+            Some(&json!(60))
+        );
+
+        let non_bootstrap: Vec<&Value> = cfg
+            .pointer("/dns/servers")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s.get("tag").and_then(Value::as_str) != Some("dns-bootstrap"))
+            .collect();
+        assert_eq!(non_bootstrap[0]["domains"], json!(["domain:override.ru"]));
+        assert_eq!(
+            non_bootstrap[1]["domains"],
+            json!(["geosite:private", "geosite:category-ru"])
+        );
     }
 }

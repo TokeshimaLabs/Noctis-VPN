@@ -76,7 +76,7 @@ export function ConnectView({
           className={cn(
             'relative flex size-44 items-center justify-center',
             connection.connected && 'core-connected',
-            connecting && 'core-connecting',
+            connecting && !connection.connected && 'core-connecting',
           )}
         >
           <svg
@@ -130,7 +130,13 @@ export function ConnectView({
                 connection.connected ? 'text-turq-text' : 'text-muted-foreground',
               )}
             >
-              {connecting ? 'Запуск...' : connection.connected ? 'Отключить' : 'Подключить'}
+              {connecting
+                ? connection.connected
+                  ? 'Отключение…'
+                  : 'Запуск…'
+                : connection.connected
+                  ? 'Отключить'
+                  : 'Подключить'}
             </span>
           </button>
         </div>
@@ -139,7 +145,9 @@ export function ConnectView({
           <div className="font-mono-num text-2xl font-semibold tracking-tight">
             {connection.connected ? formatDuration(connection.startedAt, nowSec) : '00:00:00'}
           </div>
-          <div className="max-w-md text-xs text-muted-foreground">{statusMessage}</div>
+          <div className="max-w-md text-xs text-muted-foreground" aria-live="polite">
+            {statusMessage}
+          </div>
           {!connection.connected && connection.killSwitchActive ? (
             <Button variant="destructive" size="sm" onClick={onReleaseKillSwitch}>
               <ShieldAlert />
@@ -184,8 +192,8 @@ export function ConnectView({
         </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-3">
-        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+        <div className="col-span-2 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
           <div className="flex items-center justify-between gap-1 text-xs text-muted-foreground">
             <span className="truncate">Трафик</span>
             <span className="shrink-0 font-mono-num text-turq-text">
@@ -213,7 +221,7 @@ export function ConnectView({
           </div>
         </div>
 
-        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+        <div className="col-span-2 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
           <span className="text-xs text-muted-foreground">Маршрутизация</span>
           <span className="truncate text-sm font-medium">{activePreset.name}</span>
           <div className="flex items-center justify-between gap-1 text-xs">
@@ -230,7 +238,7 @@ export function ConnectView({
           </div>
         </div>
 
-        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
+        <div className="col-span-2 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
           <span className="text-xs text-muted-foreground">Быстрый импорт</span>
           <span className="text-xs text-muted-foreground">
             URI, подписка или сырой Xray JSON

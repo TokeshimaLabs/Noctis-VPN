@@ -142,7 +142,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.4.3',
+        version: '0.4.4',
         xrayVersion: 'v26.11.9',
         isPortable: false,
         isElevated: false,
@@ -362,8 +362,8 @@ export async function importEncryptedBackup(raw: string, password: string): Prom
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: '0.4.3',
-      latestVersion: '0.4.3',
+      currentVersion: '0.4.4',
+      latestVersion: '0.4.4',
       updateAvailable: false,
       isPortable: false,
       canAutoInstall: false,
@@ -395,24 +395,28 @@ export async function subscribeCoreEvents(handlers: {
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {}
   const { listen } = await import('@tauri-apps/api/event')
-  const unlistenConn = await listen<ConnectionStatus>('connection-state', (e) =>
-    handlers.onConnection(e.payload),
-  )
-  const unlistenTraffic = await listen<TrafficStats>('xray-traffic', (e) =>
-    handlers.onTraffic(e.payload),
-  )
-  const unlistenLog = await listen<LogEntry>('xray-log', (e) => handlers.onLog(e.payload))
-  const unlistenProgress = await listen<UpdateProgress>('update-progress', (e) =>
-    handlers.onUpdateProgress(e.payload),
-  )
-  const unlistenSubs = await listen<SubscriptionsUpdatedPayload>('subscriptions-updated', (e) =>
-    handlers.onSubscriptionsUpdated(e.payload),
-  )
+  const unlisteners: (() => void)[] = []
+  try {
+    unlisteners.push(
+      await listen<ConnectionStatus>('connection-state', (e) => handlers.onConnection(e.payload)),
+    )
+    unlisteners.push(
+      await listen<TrafficStats>('xray-traffic', (e) => handlers.onTraffic(e.payload)),
+    )
+    unlisteners.push(await listen<LogEntry>('xray-log', (e) => handlers.onLog(e.payload)))
+    unlisteners.push(
+      await listen<UpdateProgress>('update-progress', (e) => handlers.onUpdateProgress(e.payload)),
+    )
+    unlisteners.push(
+      await listen<SubscriptionsUpdatedPayload>('subscriptions-updated', (e) =>
+        handlers.onSubscriptionsUpdated(e.payload),
+      ),
+    )
+  } catch (err) {
+    for (const fn of unlisteners) fn()
+    throw err
+  }
   return () => {
-    unlistenConn()
-    unlistenTraffic()
-    unlistenLog()
-    unlistenProgress()
-    unlistenSubs()
+    for (const fn of unlisteners) fn()
   }
 }

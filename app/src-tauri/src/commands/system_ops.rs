@@ -136,6 +136,7 @@ pub async fn update_geo_files(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<GeoUpdateResponse, String> {
+    ensure_writable(state.read_only)?;
     let (geo_source, socks_proxy_url, presets) = {
         let guard = state
             .settings

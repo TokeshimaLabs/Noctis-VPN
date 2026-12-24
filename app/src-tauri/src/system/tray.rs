@@ -225,19 +225,20 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     let state = handle.state::<AppState>();
-                    let was_connected = state.xray.status().connected;
-                    let synced = {
+                    let mut _connecting_guard = None;
+                    let (synced, reconnect_plan) = {
                         let Ok(mut guard) = state.settings.lock() else {
                             return;
                         };
-                        if !guard.servers.iter().any(|s| s.id == target_id) {
+                        let Some(srv) = guard.servers.iter().find(|s| s.id == target_id).cloned()
+                        else {
                             return;
-                        }
+                        };
                         guard.active_server_id = Some(target_id.clone());
                         if !state.read_only {
                             let _ = state.store.save(&guard);
                         }
-                        crate::SubscriptionsUpdatedEvent {
+                        let payload = crate::SubscriptionsUpdatedEvent {
                             subscriptions: guard
                                 .subscriptions
                                 .iter()
@@ -245,17 +246,64 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                                 .collect(),
                             servers: guard.servers.iter().map(ServerView::from).collect(),
                             active_server_id: guard.active_server_id.clone(),
-                        }
+                        };
+                        let status = state.xray.status();
+                        let active_or_connecting = status.connected || state.xray.is_connecting();
+                        let plan = if active_or_connecting
+                            && status.server_id.as_deref() != Some(target_id.as_str())
+                        {
+                            _connecting_guard = Some(state.xray.begin_connecting());
+                            let my_gen = state.xray.bump_generation();
+                            guard
+                                .prefs
+                                .active_preset()
+                                .cloned()
+                                .map(|preset| (srv, guard.prefs.clone(), preset, my_gen))
+                        } else {
+                            None
+                        };
+                        (payload, plan)
                     };
                     let _ = handle.emit("subscriptions-updated", synced);
-                    if was_connected {
-                        if let Err(err) = crate::commands::connect_blocking(&handle, &state) {
+                    if let Some((srv, prefs, preset, my_gen)) = reconnect_plan {
+                        let res_dir = handle.path().resource_dir().ok();
+                        let res = crate::routing::get_or_load_geo_index(
+                            &state.geo_index,
+                            state.store.data_dir(),
+                            res_dir.as_deref(),
+                        )
+                        .and_then(|(_, idx)| {
+                            let issues = crate::routing::validate_preset_geo_tags(&preset, &idx);
+                            if !issues.is_empty() {
+                                let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
+                                return Err(format!(
+                                    "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
+                                    tags.join(", ")
+                                ));
+                            }
+                            state.xray.start(
+                                &handle,
+                                state.store.data_dir(),
+                                res_dir.as_deref(),
+                                &prefs,
+                                &srv,
+                                &preset,
+                                Some(my_gen),
+                            )
+                        });
+                        if let Err(err) = res {
                             let mut st = state.xray.status();
                             st.error = Some(err);
                             let _ = handle.emit("connection-state", &st);
                         }
                     } else {
-                        refresh_tray_status(&handle, false, None, false);
+                        let st = state.xray.status();
+                        refresh_tray_status(
+                            &handle,
+                            st.connected,
+                            st.server_name.as_deref(),
+                            st.degraded,
+                        );
                     }
                 });
                 return;

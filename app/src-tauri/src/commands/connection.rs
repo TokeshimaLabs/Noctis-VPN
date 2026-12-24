@@ -19,6 +19,94 @@ use crate::{
     AppState,
 };
 
+pub(crate) enum CasConnectOutcome {
+    Connected,
+    Superseded,
+    Failed {
+        claimed_gen: Option<u64>,
+        error: String,
+    },
+}
+
+/// Connects only if `state.xray` generation still equals `expected_gen` (CAS), returning
+/// `Superseded` when a concurrent manual Disconnect or server switch took over.
+pub(crate) fn connect_blocking_if_gen(
+    app: &AppHandle,
+    state: &AppState,
+    expected_gen: u64,
+) -> CasConnectOutcome {
+    let _connecting = state.xray.begin_connecting();
+    let (prefs, server, preset, my_gen) = {
+        let Ok(guard) = state.settings.lock() else {
+            return CasConnectOutcome::Failed {
+                claimed_gen: None,
+                error: "settings lock poisoned".to_string(),
+            };
+        };
+        let Some(srv) = guard
+            .active_server_id
+            .as_deref()
+            .and_then(|id| guard.servers.iter().find(|s| s.id == id))
+            .or_else(|| guard.servers.first())
+            .cloned()
+        else {
+            return CasConnectOutcome::Failed {
+                claimed_gen: None,
+                error: "Сначала добавьте профиль сервера через «Вставить конфиг».".to_string(),
+            };
+        };
+        let Some(preset) = guard.prefs.active_preset().cloned() else {
+            return CasConnectOutcome::Failed {
+                claimed_gen: None,
+                error: "Не найден активный пресет маршрутизации.".to_string(),
+            };
+        };
+        let Some(my_gen) = state.xray.try_bump_generation(expected_gen) else {
+            return CasConnectOutcome::Superseded;
+        };
+        (guard.prefs.clone(), srv, preset, my_gen)
+    };
+
+    let res_dir = app.path().resource_dir().ok();
+    let geo_idx =
+        match get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref()) {
+            Ok((_, idx)) => idx,
+            Err(error) => {
+                return CasConnectOutcome::Failed {
+                    claimed_gen: Some(my_gen),
+                    error,
+                };
+            }
+        };
+    let issues = validate_preset_geo_tags(&preset, &geo_idx);
+    if !issues.is_empty() {
+        let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
+        return CasConnectOutcome::Failed {
+            claimed_gen: Some(my_gen),
+            error: format!(
+                "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
+                tags.join(", ")
+            ),
+        };
+    }
+
+    match state.xray.start(
+        app,
+        state.store.data_dir(),
+        res_dir.as_deref(),
+        &prefs,
+        &server,
+        &preset,
+        Some(my_gen),
+    ) {
+        Ok(_) => CasConnectOutcome::Connected,
+        Err(error) => CasConnectOutcome::Failed {
+            claimed_gen: Some(my_gen),
+            error,
+        },
+    }
+}
+
 pub(crate) fn connect_blocking(
     app: &AppHandle,
     state: &AppState,
