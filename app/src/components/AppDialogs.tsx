@@ -191,8 +191,9 @@ export function AppDialogs(props: AppDialogsProps) {
         )
       : null
 
+  const backupPasswordChars = [...props.backupPassword].length
   const backupExportHint =
-    props.backupPassword.length > 0 && props.backupPassword.length < 8
+    backupPasswordChars > 0 && backupPasswordChars < 8
       ? 'Пароль должен содержать минимум 8 символов.'
       : props.backupPasswordConfirm.length > 0 &&
           props.backupPassword !== props.backupPasswordConfirm
@@ -211,7 +212,13 @@ export function AppDialogs(props: AppDialogsProps) {
   return (
     <>
       {/* UAC Elevation Confirmation Dialog */}
-      <Dialog open={props.uacOpen} onOpenChange={props.onUacOpenChange}>
+      <Dialog
+        open={props.uacOpen}
+        onOpenChange={(open) => {
+          if (!open && props.uacPending) return
+          props.onUacOpenChange(open)
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Требуются права администратора</DialogTitle>
@@ -233,7 +240,11 @@ export function AppDialogs(props: AppDialogsProps) {
             </div>
           ) : null}
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => props.onUacOpenChange(false)}>
+            <Button
+              variant="outline"
+              disabled={props.uacPending}
+              onClick={() => props.onUacOpenChange(false)}
+            >
               {stayInModeLabel}
             </Button>
             <Button disabled={props.uacPending} onClick={props.onConfirmUac}>
@@ -244,7 +255,13 @@ export function AppDialogs(props: AppDialogsProps) {
       </Dialog>
 
       {/* Elevated Scheduled Task Removal Confirmation Dialog */}
-      <Dialog open={props.taskDeleteOpen} onOpenChange={props.onTaskDeleteOpenChange}>
+      <Dialog
+        open={props.taskDeleteOpen}
+        onOpenChange={(open) => {
+          if (!open && props.taskDeletePending) return
+          props.onTaskDeleteOpenChange(open)
+        }}
+      >
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Нужно удалить задачу автозапуска администратора</DialogTitle>
@@ -254,7 +271,11 @@ export function AppDialogs(props: AppDialogsProps) {
             </DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => props.onTaskDeleteOpenChange(false)}>
+            <Button
+              variant="outline"
+              disabled={props.taskDeletePending}
+              onClick={() => props.onTaskDeleteOpenChange(false)}
+            >
               Оставить
             </Button>
             <Button disabled={props.taskDeletePending} onClick={props.onConfirmRemoveTask}>
@@ -265,7 +286,13 @@ export function AppDialogs(props: AppDialogsProps) {
       </Dialog>
 
       {/* Diagnostics Archive Preview & Export Dialog */}
-      <Dialog open={props.diagOpen} onOpenChange={props.onDiagOpenChange}>
+      <Dialog
+        open={props.diagOpen}
+        onOpenChange={(open) => {
+          if (!open && props.diagExporting) return
+          props.onDiagOpenChange(open)
+        }}
+      >
         <DialogContent className="max-w-xl">
           <DialogHeader>
             <DialogTitle>Архив диагностики (.zip)</DialogTitle>
@@ -348,7 +375,11 @@ export function AppDialogs(props: AppDialogsProps) {
           ) : null}
 
           <div className="flex justify-end gap-2">
-            <Button variant="outline" onClick={() => props.onDiagOpenChange(false)}>
+            <Button
+              variant="outline"
+              disabled={props.diagExporting}
+              onClick={() => props.onDiagOpenChange(false)}
+            >
               Закрыть
             </Button>
             <Button
@@ -739,8 +770,8 @@ export function AppDialogs(props: AppDialogsProps) {
                 : 'Новое правило маршрутизации'}
             </DialogTitle>
             <DialogDescription>
-              Комбинируйте домены, IP/CIDR и процессы ПК (по имени без .exe или по папке с / на
-              конце для автообновляемых приложений).
+              Укажите домены, IP/CIDR или процессы ПК — условия внутри одного правила работают
+              через ИЛИ (имя без .exe или папка с / на конце для автообновляемых приложений).
             </DialogDescription>
           </DialogHeader>
 
@@ -1062,7 +1093,7 @@ export function AppDialogs(props: AppDialogsProps) {
               if (props.backupTab === 'export') {
                 if (
                   !props.backupBusy &&
-                  props.backupPassword.length >= 8 &&
+                  backupPasswordChars >= 8 &&
                   props.backupPassword === props.backupPasswordConfirm
                 ) {
                   props.onBackupExport()
@@ -1126,7 +1157,7 @@ export function AppDialogs(props: AppDialogsProps) {
                         Показать в Проводнике
                       </Button>
                     </div>
-                    <span className="select-text truncate font-mono-num text-[11px] opacity-85">
+                    <span className="select-text truncate font-mono-num text-[11px]">
                       {props.backupExportResult.path}
                     </span>
                   </div>
@@ -1223,7 +1254,7 @@ export function AppDialogs(props: AppDialogsProps) {
                   type="submit"
                   disabled={
                     props.backupBusy ||
-                    props.backupPassword.length < 8 ||
+                    backupPasswordChars < 8 ||
                     props.backupPassword !== props.backupPasswordConfirm
                   }
                 >

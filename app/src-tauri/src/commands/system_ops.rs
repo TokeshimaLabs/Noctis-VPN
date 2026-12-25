@@ -419,13 +419,29 @@ pub async fn import_encrypted_backup(
     tauri::async_runtime::spawn_blocking(move || {
         let mut restored = parse_encrypted_backup(&raw, &password)?;
         let _ = xray.stop(Some(&app_clone));
-        {
+        let autostart_resync = {
             let mut guard = settings_arc
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
+            let prev_needs_task =
+                guard.prefs.proxy_mode == "tun" || guard.prefs.tun_auto_elevate;
             preserve_machine_local_prefs(&mut restored, &guard);
+            let next_needs_task =
+                restored.prefs.proxy_mode == "tun" || restored.prefs.tun_auto_elevate;
+            let should_sync = restored.prefs.autostart && prev_needs_task != next_needs_task;
             store.save(&restored)?;
             *guard = restored;
+            should_sync.then_some(next_needs_task)
+        };
+        if let Some(needs_task) = autostart_resync {
+            if let Err(err) = crate::system::autostart::sync_autostart(
+                true,
+                needs_task,
+                is_elevated(),
+                false,
+            ) {
+                xray.push_log(Some(&app_clone), "WARN", err);
+            }
         }
         xray.push_log(
             Some(&app_clone),

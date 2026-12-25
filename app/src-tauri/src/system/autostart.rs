@@ -93,7 +93,7 @@ pub fn check_uac_elevation_safety(exe: &Path, data_dir: &Path) -> Option<String>
     }
 }
 
-fn has_reparse_point_in_ancestors(path: &Path) -> bool {
+pub fn has_reparse_point_in_ancestors(path: &Path) -> bool {
     for anc in path.ancestors() {
         // Stop before the volume root (e.g. `C:\`) which cannot be replaced by an unprivileged user.
         if anc.parent().is_none() {
@@ -106,15 +106,28 @@ fn has_reparse_point_in_ancestors(path: &Path) -> bool {
     false
 }
 
-/// Checks whether `data_dir`, any of its non-root ancestors, or its runtime subdirectories
-/// (`geo`, `backups`, `diagnostics`) is an NTFS reparse point (junction/symlink).
+/// Checks whether `data_dir`, any of its non-root ancestors, or its runtime subdirectories/files
+/// (`geo`, `backups`, `diagnostics`, `settings.json`, `proxy-backup.json`, `noctis.log`) is an
+/// NTFS reparse point (including dangling junctions/symlinks).
 pub fn has_reparse_point_in_data_dir(data_dir: &Path) -> bool {
     if has_reparse_point_in_ancestors(data_dir) {
         return true;
     }
-    for sub in ["geo", "backups", "diagnostics"] {
+    for sub in [
+        "geo",
+        "backups",
+        "diagnostics",
+        "settings.json",
+        "settings.json.tmp",
+        "proxy-backup.json",
+        "proxy-backup.json.tmp",
+        "noctis.log",
+        "noctis.log.1",
+    ] {
         let child = data_dir.join(sub);
-        if child.exists() && win::is_reparse_point(&child) {
+        // Do NOT gate on `child.exists()`: `exists()` follows the link and returns `false` on
+        // dangling junctions, whereas `GetFileAttributesW` inspects the reparse point itself.
+        if win::is_reparse_point(&child) {
             return true;
         }
     }
@@ -223,7 +236,7 @@ mod win {
     use windows_sys::{
         core::{GUID, PWSTR},
         Win32::{
-            Foundation::{CloseHandle, LocalFree, HANDLE},
+            Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE},
             Security::{
                 AclSizeInformation,
                 Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
@@ -236,7 +249,10 @@ mod win {
             },
             System::{
                 Com::CoTaskMemFree,
-                Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE},
+                Threading::{
+                    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+                    INFINITE,
+                },
             },
             UI::{
                 Shell::{
@@ -473,11 +489,23 @@ mod win {
     }
 
     pub fn scheduled_task_exists() -> bool {
-        Command::new(schtasks_path())
+        let query_ok = Command::new(schtasks_path())
             .args(["/Query", "/TN", SCHEDULED_TASK_NAME])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .is_ok_and(|out| out.status.success())
+            .is_ok_and(|out| out.status.success());
+        if query_ok {
+            return true;
+        }
+        // Querying a `HighestAvailable` task non-elevated can fail with Access Denied; probing
+        // `%SystemRoot%\System32\Tasks\NoctisVPN` distinguishes Access Denied (exists) from absent.
+        let task_file = windows_system_dir().join("Tasks").join(SCHEDULED_TASK_NAME);
+        let task_w = to_wide(&task_file.to_string_lossy());
+        let attrs = unsafe { GetFileAttributesW(task_w.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            return true;
+        }
+        unsafe { GetLastError() == ERROR_ACCESS_DENIED }
     }
 
     fn create_scheduled_task_from_xml(exe: &Path) -> Result<(), String> {
@@ -567,9 +595,14 @@ mod win {
             sei.nShow = SW_HIDE;
             // SAFETY: pointers in `sei` remain valid for synchronous `ShellExecuteExW`.
             if unsafe { ShellExecuteExW(&mut sei) } != 0 && !sei.hProcess.is_null() {
+                let mut exit_code: u32 = 1;
                 unsafe {
                     WaitForSingleObject(sei.hProcess, INFINITE);
+                    GetExitCodeProcess(sei.hProcess, &mut exit_code);
                     CloseHandle(sei.hProcess);
+                }
+                if exit_code == 0 {
+                    return true;
                 }
             }
         }
@@ -638,6 +671,10 @@ mod win {
             }
             if is_elevated {
                 create_scheduled_task_from_xml(&exe)?;
+                set_hkcu_run(None)?;
+                Ok(AutostartSyncOutcome::default())
+            } else if scheduled_task_exists() {
+                // Keep the existing elevated Scheduled Task without duplicating it into HKCU\Run.
                 set_hkcu_run(None)?;
                 Ok(AutostartSyncOutcome::default())
             } else {

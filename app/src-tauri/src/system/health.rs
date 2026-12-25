@@ -422,7 +422,13 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
         }
         guard.active_server_id = Some(best_id.clone());
         if !state.read_only {
-            let _ = state.store.save(&guard);
+            if let Err(err) = state.store.save(&guard) {
+                state.xray.push_log(
+                    Some(app),
+                    "WARN",
+                    format!("Не удалось сохранить автопереключение сервера на диск: {err}"),
+                );
+            }
         }
         let payload = SubscriptionsUpdatedEvent {
             subscriptions: guard

@@ -236,7 +236,13 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                         };
                         guard.active_server_id = Some(target_id.clone());
                         if !state.read_only {
-                            let _ = state.store.save(&guard);
+                            if let Err(err) = state.store.save(&guard) {
+                                state.xray.push_log(
+                                    Some(&handle),
+                                    "WARN",
+                                    format!("Не удалось сохранить выбор сервера из трея: {err}"),
+                                );
+                            }
                         }
                         let payload = crate::SubscriptionsUpdatedEvent {
                             subscriptions: guard
@@ -267,30 +273,18 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                     let _ = handle.emit("subscriptions-updated", synced);
                     if let Some((srv, prefs, preset, my_gen)) = reconnect_plan {
                         let res_dir = handle.path().resource_dir().ok();
-                        let res = crate::routing::get_or_load_geo_index(
+                        let res = crate::commands::connection::validate_and_start_xray(
+                            &handle,
+                            &state.xray,
                             &state.geo_index,
                             state.store.data_dir(),
                             res_dir.as_deref(),
-                        )
-                        .and_then(|(_, idx)| {
-                            let issues = crate::routing::validate_preset_geo_tags(&preset, &idx);
-                            if !issues.is_empty() {
-                                let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
-                                return Err(format!(
-                                    "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
-                                    tags.join(", ")
-                                ));
-                            }
-                            state.xray.start(
-                                &handle,
-                                state.store.data_dir(),
-                                res_dir.as_deref(),
-                                &prefs,
-                                &srv,
-                                &preset,
-                                Some(my_gen),
-                            )
-                        });
+                            &prefs,
+                            &srv,
+                            &preset,
+                            Some(my_gen),
+                            false,
+                        );
                         if let Err(err) = res {
                             let mut st = state.xray.status();
                             st.error = Some(err);

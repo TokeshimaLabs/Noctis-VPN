@@ -16,12 +16,13 @@ mod win {
             CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         },
     };
+    use zeroize::{Zeroize, Zeroizing};
 
     pub fn encrypt_string(plain: &str) -> Result<String, String> {
         if plain.is_empty() {
             return Ok(String::new());
         }
-        let mut input = plain.as_bytes().to_vec();
+        let mut input = Zeroizing::new(plain.as_bytes().to_vec());
         let in_blob = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(input.len())
                 .map_err(|_| "Слишком большой секрет для шифрования DPAPI.".to_string())?,
@@ -101,8 +102,9 @@ mod win {
         }
 
         let bytes = unsafe {
-            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
+            let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
             let owned = slice.to_vec();
+            slice.zeroize();
             LocalFree(out_blob.pbData.cast::<c_void>());
             owned
         };

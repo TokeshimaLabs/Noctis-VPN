@@ -33,9 +33,9 @@ mod win {
         Foundation::HANDLE,
         NetworkManagement::{
             IpHelper::{
-                ConvertInterfaceAliasToLuid, FreeMibTable, GetIpForwardTable2,
-                NotifyIpInterfaceChange, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
-                MIB_NOTIFICATION_TYPE,
+                ConvertInterfaceAliasToLuid, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
+                InitializeIpInterfaceEntry, NotifyIpInterfaceChange, MIB_IPFORWARD_TABLE2,
+                MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
             },
             Ndis::NET_LUID_LH,
         },
@@ -152,8 +152,22 @@ mod win {
                 } else {
                     continue;
                 }
+                // Combine route metric with Windows InterfaceMetric so Wi-Fi <-> Ethernet switches
+                // (where both routes often have RouteMetric == 0) pick the real active interface.
+                let iface_metric = {
+                    let mut iface: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+                    InitializeIpInterfaceEntry(&mut iface);
+                    iface.Family = family;
+                    iface.InterfaceLuid = row.InterfaceLuid;
+                    if GetIpInterfaceEntry(&mut iface) == 0 {
+                        iface.Metric
+                    } else {
+                        0
+                    }
+                };
+                let effective_metric = row.Metric.saturating_add(iface_metric);
                 // Prefer IPv4 default routes slightly on equal metric for deterministic fingerprinting.
-                let sort_metric = route_sort_metric(row.Metric, family == AF_INET6);
+                let sort_metric = route_sort_metric(effective_metric, family == AF_INET6);
                 match winner {
                     Some((best_metric, _)) if sort_metric >= best_metric => {}
                     _ => winner = Some((sort_metric, (luid, family, hop))),
@@ -296,7 +310,6 @@ fn run_netwatch_tick(
                 *pending = Some((Instant::now(), "смена сетевого маршрута", false));
             }
         }
-        return;
     }
 
     // Decide whether to attempt a reconnect from either a fresh event or an active retry.

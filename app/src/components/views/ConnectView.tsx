@@ -221,7 +221,7 @@ export function ConnectView({
           </div>
         </div>
 
-        <div className="col-span-2 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
+        <div className="col-span-1 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
           <span className="text-xs text-muted-foreground">Маршрутизация</span>
           <span className="truncate text-sm font-medium">{activePreset.name}</span>
           <div className="flex items-center justify-between gap-1 text-xs">
@@ -238,7 +238,7 @@ export function ConnectView({
           </div>
         </div>
 
-        <div className="col-span-2 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
+        <div className="col-span-1 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
           <span className="text-xs text-muted-foreground">Быстрый импорт</span>
           <span className="text-xs text-muted-foreground">
             URI, подписка или сырой Xray JSON

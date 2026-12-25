@@ -4,7 +4,6 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -65,8 +64,16 @@ const SENSITIVE_JSON_KEYS: &[&str] = &[
     "lanPass",
     "publicKey",
     "privateKey",
+    "key",
+    "certificate",
     "shortId",
+    "shortIds",
     "serverName",
+    "serverNames",
+    "verifyPeerCertByName",
+    "pinnedPeerCertSha256",
+    "mldsa65Verify",
+    "seed",
     "sni",
     "pbk",
     "sid",
@@ -92,9 +99,12 @@ fn is_sensitive_key(key: &str) -> bool {
 }
 
 fn is_json_only_sensitive_key(key: &str) -> bool {
-    // Mask transport paths/serviceName in JSON, but avoid global text replacement in logs
-    // (common values like "grpc" or "/ws" would otherwise redact diagnostic log lines).
-    key.eq_ignore_ascii_case("serviceName") || key.eq_ignore_ascii_case("path")
+    // Mask transport paths/serviceName/cert blobs in JSON, but avoid global text replacement in logs.
+    key.eq_ignore_ascii_case("serviceName")
+        || key.eq_ignore_ascii_case("path")
+        || key.eq_ignore_ascii_case("certificate")
+        || key.eq_ignore_ascii_case("key")
+        || key.eq_ignore_ascii_case("seed")
 }
 
 fn collect_secrets_from_value(val: &Value, out: &mut Vec<String>) {
@@ -274,10 +284,16 @@ fn redact_local_ipv4(input: &str) -> String {
                 end += 1;
             }
             let token = &input[i..end];
-            if let Ok(ip) = token.parse::<std::net::Ipv4Addr>() {
+            let (addr_part, trailing) = if let Some(stripped) = token.strip_suffix('.') {
+                (stripped, ".")
+            } else {
+                (token, "")
+            };
+            if let Ok(ip) = addr_part.parse::<std::net::Ipv4Addr>() {
                 let oct = ip.octets();
                 if is_local_ipv4(oct[0], oct[1]) {
                     out.push_str("[REDACTED_LOCAL_IP]");
+                    out.push_str(trailing);
                     i = end;
                     continue;
                 }
@@ -444,8 +460,26 @@ pub fn redact_text_with_paths(
     for (prefix, placeholder) in path_replacements {
         out = replace_case_insensitive(&out, prefix, placeholder);
     }
-    for secret in known_secrets {
-        out = replace_case_insensitive(&out, secret.as_str(), "[REDACTED]");
+    if !known_secrets.is_empty() {
+        // Fast ASCII prefilter: skips 99%+ of non-matching subscription secrets on multi-MB logs
+        // without allocating per-secret Unicode char tables.
+        let mut lower_ascii = out.to_ascii_lowercase();
+        for secret in known_secrets {
+            if secret.is_empty() {
+                continue;
+            }
+            if secret.is_ascii() {
+                let needle_lower = secret.to_ascii_lowercase();
+                if !lower_ascii.contains(&needle_lower) {
+                    continue;
+                }
+            }
+            let replaced = replace_case_insensitive(&out, secret.as_str(), "[REDACTED]");
+            if replaced != out {
+                out = replaced;
+                lower_ascii = out.to_ascii_lowercase();
+            }
+        }
     }
     out = redact_kv_markers(&out);
     out = redact_uuids(&out);
@@ -493,12 +527,19 @@ fn redact_json_value(
                         }
                         Value::Array(arr) => {
                             for item in arr.iter_mut() {
-                                if let Value::String(s) = item {
-                                    if !s.is_empty() && !is_safe_literal(s) {
+                                match item {
+                                    Value::String(s) if !s.is_empty() && !is_safe_literal(s) => {
                                         *s = "[REDACTED]".to_string();
                                     }
+                                    Value::Object(_) | Value::Array(_) => {
+                                        *item = Value::String("[REDACTED]".to_string());
+                                    }
+                                    _ => {}
                                 }
                             }
+                        }
+                        Value::Object(_) => {
+                            *v = Value::String("[REDACTED]".to_string());
                         }
                         _ => {}
                     }
@@ -745,10 +786,7 @@ pub fn default_export_dir(data_dir: &Path) -> PathBuf {
 }
 
 pub fn suggested_archive_path(data_dir: &Path) -> PathBuf {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let ts = crate::system::now_unix_secs();
     default_export_dir(data_dir).join(format!("noctis-diagnostics-{ts}.zip"))
 }
 
@@ -785,6 +823,16 @@ pub fn export_diagnostics_zip(
         .map(PathBuf::from)
         .unwrap_or_else(|| suggested_archive_path(ctx.data_dir));
     if let Some(parent) = out_path.parent() {
+        if crate::system::is_elevated()
+            && (crate::system::autostart::has_reparse_point_in_ancestors(parent)
+                || (parent.starts_with(ctx.data_dir)
+                    && crate::system::autostart::has_reparse_point_in_data_dir(ctx.data_dir)))
+        {
+            return Err(
+                "Экспорт диагностики заблокирован: целевая папка содержит символьную ссылку/junction при запуске от администратора."
+                    .to_string(),
+            );
+        }
         fs::create_dir_all(parent)
             .map_err(|e| format!("Не удалось создать папку для архива: {e}"))?;
     }
@@ -1012,8 +1060,8 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!(
             "noctis-diag-test-{}.zip",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -1111,22 +1159,33 @@ mod tests {
 
     #[test]
     fn redacts_case_insensitive_kv_trailing_colon_ipv6_and_formats_unc_explorer_path() {
-        let line = "Password=TopSecret123 secret=MySec auth=Tok123 fe80::1a2b:3c4d:5e6f:7788: connection refused";
+        let line = "Password=TopSecret123 secret=MySec auth=Tok123 fe80::1a2b:3c4d:5e6f:7788: connection refused via 192.168.1.1.";
         let cleaned = redact_text_with_paths(line, &[], &[]);
         assert!(!cleaned.contains("TopSecret123"));
         assert!(!cleaned.contains("MySec"));
         assert!(!cleaned.contains("Tok123"));
         assert!(!cleaned.contains("fe80::1a2b"));
-        assert!(cleaned.contains("[REDACTED_LOCAL_IP]: connection refused"));
+        assert!(!cleaned.contains("192.168.1.1"));
+        assert!(
+            cleaned.contains("[REDACTED_LOCAL_IP]: connection refused via [REDACTED_LOCAL_IP].")
+        );
 
         let mut obj = json!({
             "Users": [{ "ID": "non-uuid-secret-token" }],
-            "Accounts": [{ "user": "u", "pass": "p" }]
+            "Accounts": [{ "user": "u", "pass": "p" }],
+            "tlsSettings": {
+                "verifyPeerCertByName": "internal.corp.local",
+                "certificates": [{ "key": ["-----BEGIN PRIVATE KEY-----"], "certificate": ["-----BEGIN CERTIFICATE-----"] }]
+            },
+            "kcpSettings": { "seed": "mkcp-secret-seed" }
         });
         redact_json_value(&mut obj, &[], &[], false);
         let dump = obj.to_string();
         assert!(!dump.contains("non-uuid-secret-token"));
         assert!(!dump.contains("\"pass\""));
+        assert!(!dump.contains("internal.corp.local"));
+        assert!(!dump.contains("BEGIN PRIVATE KEY"));
+        assert!(!dump.contains("mkcp-secret-seed"));
 
         assert_eq!(
             format_explorer_select_path(Path::new(r"\\?\C:\Users\Alice\Desktop\a.zip")),

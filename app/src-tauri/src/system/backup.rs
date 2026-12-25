@@ -9,7 +9,6 @@ use std::{
     fs::{self, File},
     io::Write,
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
 
@@ -142,10 +141,7 @@ pub fn export_encrypted_backup_to_file(
     data_dir: &Path,
 ) -> Result<BackupExportResult, String> {
     let encoded = export_encrypted_backup(settings, password)?;
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let ts = crate::system::now_unix_secs();
     let export_dir = {
         let def = default_export_dir(data_dir);
         if def == data_dir.join("diagnostics") {
@@ -154,6 +150,16 @@ pub fn export_encrypted_backup_to_file(
             def
         }
     };
+    if crate::system::is_elevated()
+        && (crate::system::autostart::has_reparse_point_in_ancestors(&export_dir)
+            || (export_dir.starts_with(data_dir)
+                && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)))
+    {
+        return Err(
+            "Экспорт резервной копии заблокирован: целевая папка содержит символьную ссылку/junction при запуске от администратора."
+                .to_string(),
+        );
+    }
     fs::create_dir_all(&export_dir)
         .map_err(|e| format!("Не удалось создать папку для резервной копии: {e}"))?;
 
@@ -248,15 +254,22 @@ pub fn import_encrypted_backup(
             "Резервная копия содержит недопустимое зашифрованное значение lanPass.".to_string(),
         );
     }
-    for sub in &payload.subscriptions {
+    for sub in &mut payload.subscriptions {
         if sub.url.starts_with("dpapi:") {
             return Err(
                 "Резервная копия содержит нерасшифрованный URL подписки (dpapi:).".to_string(),
             );
         }
-        if !sub.url.starts_with("http://") && !sub.url.starts_with("https://") {
-            return Err("Резервная копия содержит подписку с некорректной схемой URL.".to_string());
+        let parsed_url = url::Url::parse(sub.url.trim())
+            .map_err(|_| "Резервная копия содержит подписку с некорректным URL.".to_string())?;
+        if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+            return Err(
+                "Резервная копия содержит подписку с некорректной схемой или хостом URL."
+                    .to_string(),
+            );
         }
+        sub.url = sub.url.trim().to_string();
+        sub.user_agent = crate::xray::parser::clean_user_agent(&sub.user_agent);
     }
     for srv in &mut payload.servers {
         if srv

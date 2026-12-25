@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatBytes, formatDuration, formatSpeed } from '@/lib/format'
+import { formatBytes, formatDuration, formatExpireDate, formatSpeed } from '@/lib/format'
 import {
   MAX_LIVE_LOGS,
   SPARKLINE_POINTS,
@@ -58,6 +58,9 @@ describe('format helpers', () => {
     expect(formatDuration(600, 500)).toBe('00:00:00')
     expect(formatVer('0.4.1')).toBe('v0.4.1 Beta')
     expect(formatVer('1.0.0')).toBe('v1.0.0')
+    expect(formatExpireDate(null)).toBeNull()
+    expect(formatExpireDate(1e16)).toBeNull()
+    expect(formatExpireDate(1800000000)).toBeTruthy()
   })
 })
 
@@ -99,6 +102,10 @@ describe('settings validators', () => {
       ok: true,
       value: '2606:4700:4700::1111',
     })
+    expect(validateDnsValue('::ffff:1.1.1.1')).toEqual({
+      ok: true,
+      value: '::ffff:1.1.1.1',
+    })
     expect(validateDnsValue('udp://77.88.8.8:5353')).toEqual({
       ok: true,
       value: 'udp://77.88.8.8:5353',
@@ -107,6 +114,8 @@ describe('settings validators', () => {
     expect(validateDnsValue('https+local://1.1.1.1/dns-query').ok).toBe(false)
     expect(validateDnsValue('77.88.8.8:5353').ok).toBe(false)
     expect(validateDnsValue('1.1.1.1/dns-query').ok).toBe(false)
+    expect(validateDnsValue('user@1.1.1.1').ok).toBe(false)
+    expect(validateDnsValue('1.1.1.1\\foo').ok).toBe(false)
     expect(validateDnsValue('localhost').ok).toBe(false)
     expect(validateDnsValue('fakedns').ok).toBe(false)
     expect(validateDnsValue('https://').ok).toBe(false)

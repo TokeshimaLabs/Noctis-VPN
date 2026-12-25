@@ -183,16 +183,41 @@ pub fn parse_import_text(raw: &str) -> ParseBatchResult {
         trimmed
     };
 
+    const MAX_IMPORT_SERVERS: usize = 2000;
+    const MAX_PARSE_ERRORS: usize = 50;
     let mut out = ParseBatchResult::default();
+    let mut suppressed_errors: usize = 0;
+    let mut truncated_servers = false;
     for (idx, line) in source.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
         match parse_single_uri(line) {
-            Ok(server) => out.servers.push(server),
-            Err(err) => out.errors.push(format!("Строка {}: {err}", idx + 1)),
+            Ok(server) => {
+                if out.servers.len() < MAX_IMPORT_SERVERS {
+                    out.servers.push(server);
+                } else {
+                    truncated_servers = true;
+                }
+            }
+            Err(err) => {
+                if out.errors.len() < MAX_PARSE_ERRORS {
+                    out.errors.push(format!("Строка {}: {err}", idx + 1));
+                } else {
+                    suppressed_errors += 1;
+                }
+            }
         }
+    }
+    if truncated_servers {
+        out.errors.push(format!(
+            "Превышен лимит импорта ({MAX_IMPORT_SERVERS} серверов) — остальные строки пропущены."
+        ));
+    }
+    if suppressed_errors > 0 {
+        out.errors
+            .push(format!("…и ещё {suppressed_errors} ошибок разбора скрыто."));
     }
 
     if out.servers.is_empty() && out.errors.is_empty() {
@@ -1103,8 +1128,9 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             q.insert("allowinsecure".to_string(), "1".to_string());
         }
 
+        let host_fallback = q.get("host").map(String::as_str).unwrap_or(&address);
         let (stream_settings, sec_label, transport_label, allow_insecure) =
-            build_stream_settings(net, tls, &address, &q)?;
+            build_stream_settings(net, tls, host_fallback, &q)?;
 
         let outbound = json!({
             "protocol": "vmess",
@@ -1317,7 +1343,8 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
 
 fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
     let trimmed = hostport.trim().trim_end_matches('/');
-    let dummy = format!("http://{trimmed}");
+    // Use a non-special scheme (`ss://`) so `url::Url` never strips default port `:80`/`:443`.
+    let dummy = format!("ss://{trimmed}");
     let parsed = Url::parse(&dummy).map_err(|_| format!("Некорректный адрес:порт «{trimmed}»."))?;
     let host = clean_host(&parsed)?;
     let port = require_port(&parsed)?;
@@ -1661,18 +1688,22 @@ fn validate_redirect_target(from: &Url, raw_location: &str) -> Result<Url, Strin
     Ok(next)
 }
 
-fn sanitize_user_agent(raw: Option<&str>) -> String {
-    let custom = raw
-        .unwrap_or("")
-        .chars()
+/// Strips control characters and truncates a custom subscription User-Agent to 128 chars.
+pub(crate) fn clean_user_agent(raw: &str) -> String {
+    raw.chars()
         .filter(|c| !c.is_control())
         .take(128)
-        .collect::<String>();
-    let trimmed = custom.trim();
-    if trimmed.is_empty() {
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_user_agent(raw: Option<&str>) -> String {
+    let cleaned = clean_user_agent(raw.unwrap_or(""));
+    if cleaned.is_empty() {
         concat!("Noctis/", env!("CARGO_PKG_VERSION")).to_string()
     } else {
-        trimmed.to_string()
+        cleaned
     }
 }
 
@@ -2209,5 +2240,29 @@ trojan://pass@5.6.7.8:443#Node2
         let exp_tcp = export_server_uri(&vm_tcp).unwrap();
         let dec_tcp = decode_base64_utf8(exp_tcp.uri.strip_prefix("vmess://").unwrap()).unwrap();
         assert!(dec_tcp.contains("\"net\":\"tcp\""), "got: {dec_tcp}");
+
+        // Shadowsocks URI on port 80 must not lose its port due to `http://` default-port stripping.
+        let ss80 = parse_single_uri("ss://YWVzLTI1Ni1nY206cGFzcw@ss80.example.com:80#SS80")
+            .expect("ss:// on port 80 must parse");
+        assert_eq!(ss80.port, 80);
+
+        // VMess JSON with empty `sni` and CDN `host` must use `host` (not IP `add`) as TLS serverName.
+        let vm_cdn_b64 = general_purpose::STANDARD.encode(
+            r#"{"v":"2","ps":"CDN","add":"104.21.1.2","port":"443","id":"11111111-1111-1111-1111-111111111111","aid":"0","scy":"auto","net":"ws","host":"ws.example.com","path":"/ws","tls":"tls","sni":""}"#,
+        );
+        let vm_cdn = parse_single_uri(&format!("vmess://{vm_cdn_b64}")).unwrap();
+        assert_eq!(
+            vm_cdn
+                .outbound
+                .pointer("/streamSettings/tlsSettings/serverName"),
+            Some(&json!("ws.example.com"))
+        );
+
+        // Error cap protects memory on malicious subscriptions with thousands of invalid lines.
+        let noisy = "invalid-line\n".repeat(200);
+        let batch_noisy = parse_import_text(&noisy);
+        assert!(batch_noisy.servers.is_empty());
+        assert_eq!(batch_noisy.errors.len(), 51);
+        assert!(batch_noisy.errors.last().unwrap().contains("150"));
     }
 }

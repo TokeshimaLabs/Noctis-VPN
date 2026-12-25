@@ -3,7 +3,6 @@ use std::{
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 4;
@@ -450,12 +449,11 @@ impl Store {
     }
 
     pub fn resolve_with_exe_dir(exe_dir: Option<&Path>) -> Result<Self, String> {
+        // Do NOT create `data_dir` here: elevated startup checks NTFS reparse points first.
         if let Some(dir) = exe_dir {
             if dir.join("portable").exists() {
-                let data_dir = dir.join("data");
-                fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
                 return Ok(Self {
-                    data_dir,
+                    data_dir: dir.join("data"),
                     portable: true,
                 });
             }
@@ -465,12 +463,14 @@ impl Store {
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             .ok_or_else(|| "cannot resolve user config directory".to_string())?;
-        let data_dir = base.join("Noctis");
-        fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
         Ok(Self {
-            data_dir,
+            data_dir: base.join("Noctis"),
             portable: false,
         })
+    }
+
+    pub fn ensure_data_dir(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())
     }
 
     pub fn new_at(data_dir: PathBuf, portable: bool) -> Result<Self, String> {
@@ -599,10 +599,7 @@ impl Store {
                         read_only: true,
                     };
                 }
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
+                let ts = crate::system::now_unix_secs();
                 let backup_name = format!("settings.json.corrupt-{ts}");
                 let backup_path = self.data_dir.join(&backup_name);
                 let (backup_note, read_only) = match fs::rename(&path, &backup_path) {
@@ -634,7 +631,16 @@ impl Store {
     /// subscription `url`) with Windows DPAPI (current-user scope). Portable keeps plaintext
     /// so the folder remains movable across PCs.
     pub fn save(&self, settings: &NoctisSettings) -> Result<(), String> {
+        if crate::system::is_elevated()
+            && crate::system::autostart::has_reparse_point_in_data_dir(&self.data_dir)
+        {
+            return Err(
+                "Сохранение настроек заблокировано: обнаружена символьная ссылка/junction при запуске от администратора."
+                    .to_string(),
+            );
+        }
         settings.prefs.validate()?;
+        fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())?;
         let mut normalized = settings.clone();
         normalized.schema_version = CURRENT_SCHEMA_VERSION;
         normalized.prefs.tun_name = normalized.prefs.tun_name.trim().to_string();

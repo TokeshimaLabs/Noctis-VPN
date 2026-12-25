@@ -133,8 +133,22 @@ function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 }
 
+type TauriInvoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>
+let cachedInvoke: TauriInvoke | null = null
+if (isTauriRuntime()) {
+  void import('@tauri-apps/api/core')
+    .then((m) => {
+      cachedInvoke = m.invoke
+    })
+    .catch(() => {})
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (cachedInvoke) {
+    return cachedInvoke<T>(cmd, args)
+  }
   const { invoke } = await import('@tauri-apps/api/core')
+  cachedInvoke = invoke
   return invoke<T>(cmd, args)
 }
 
@@ -142,7 +156,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.4.4',
+        version: '0.4.5',
         xrayVersion: 'v26.11.9',
         isPortable: false,
         isElevated: false,
@@ -362,8 +376,8 @@ export async function importEncryptedBackup(raw: string, password: string): Prom
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: '0.4.4',
-      latestVersion: '0.4.4',
+      currentVersion: '0.4.5',
+      latestVersion: '0.4.5',
       updateAvailable: false,
       isPortable: false,
       canAutoInstall: false,

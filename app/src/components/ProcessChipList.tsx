@@ -64,17 +64,18 @@ export function ProcessChipList({ items, onRemove }: ProcessChipListProps) {
       {overflowsTwoRows ? (
         <button
           type="button"
+          aria-expanded={expanded}
           onClick={() => setExpanded((prev) => !prev)}
           className="inline-flex w-fit items-center gap-1 text-xs font-medium text-turq-text hover:underline cursor-pointer"
         >
           {expanded ? (
             <>
-              <ChevronUp className="size-3.5" />
+              <ChevronUp className="size-3.5" aria-hidden="true" />
               Свернуть
             </>
           ) : (
             <>
-              <ChevronDown className="size-3.5" />
+              <ChevronDown className="size-3.5" aria-hidden="true" />
               Показать все ({items.length})
             </>
           )}

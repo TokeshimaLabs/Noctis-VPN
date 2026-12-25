@@ -55,14 +55,14 @@
   --ink-main: #231d16;
   --ink-muted: #5d503f;
   --turq: #0b7569;
-  --turq-text: #08655b;
+  --turq-text: #06584f;
   --turq-hover: #075c53;
   --turq-soft: rgba(11, 117, 105, 0.11);
   --turq-border: rgba(11, 117, 105, 0.38);
   --primary-foreground: #fdf9f1;
-  --danger: #b42318;
-  --danger-soft: rgba(180, 35, 24, 0.1);
-  --danger-border: rgba(180, 35, 24, 0.36);
+  --danger: #9f1c12;
+  --danger-soft: rgba(159, 28, 18, 0.1);
+  --danger-border: rgba(159, 28, 18, 0.36);
   --warn: #8c3c0c;
   --warn-border: rgba(140, 60, 12, 0.38);
 }

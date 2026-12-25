@@ -406,6 +406,12 @@ mod win {
     }
 
     pub fn enable_system_proxy(data_dir: &Path, http_port: u16) -> Result<(), String> {
+        if is_elevated() && autostart::has_reparse_point_in_data_dir(data_dir) {
+            return Err(
+                "Запись резервной копии прокси заблокирована: обнаружена символьная ссылка/junction при запуске от администратора."
+                    .to_string(),
+            );
+        }
         if !backup_path(data_dir).exists() {
             let current = read_current_proxy()?;
             write_backup_atomic(data_dir, &current)?;
@@ -416,13 +422,14 @@ mod win {
             .create_subkey(INTERNET_SETTINGS_PATH)
             .map_err(|e| format!("Не удалось открыть реестр прокси Windows: {e}"))?;
 
-        key.set_value("ProxyEnable", &1u32)
-            .map_err(|e| format!("Не удалось включить системный прокси: {e}"))?;
+        // Write ProxyServer / ProxyOverride and clear AutoConfigURL BEFORE flipping ProxyEnable=1.
         key.set_value("ProxyServer", &format!("127.0.0.1:{http_port}"))
             .map_err(|e| format!("Не удалось записать ProxyServer: {e}"))?;
         key.set_value("ProxyOverride", &PROXY_OVERRIDE_LIST)
             .map_err(|e| format!("Не удалось записать ProxyOverride: {e}"))?;
         let _ = key.delete_value("AutoConfigURL");
+        key.set_value("ProxyEnable", &1u32)
+            .map_err(|e| format!("Не удалось включить системный прокси: {e}"))?;
 
         notify_wininet_proxy_changed();
         Ok(())

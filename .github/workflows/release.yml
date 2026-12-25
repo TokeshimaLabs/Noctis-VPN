@@ -77,6 +77,19 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
 
+      - name: Audit runtime npm dependencies
+        working-directory: app
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-audit
+
+      - name: Audit Rust dependencies
+        working-directory: app/src-tauri
+        run: cargo audit
+
       - name: Build Windows NSIS installer (signed for updater when secret is present)
         working-directory: app
         shell: pwsh

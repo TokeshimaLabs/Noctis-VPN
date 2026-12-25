@@ -74,12 +74,12 @@ export function validateDnsValue(
     !hasScheme &&
     !trimmed.startsWith('[') &&
     trimmed.indexOf(':') !== trimmed.lastIndexOf(':') &&
-    /^[0-9a-fA-F:]+$/.test(trimmed)
+    /^[0-9a-fA-F:.]+$/.test(trimmed)
   if (
     !hasScheme &&
     !isBracketedIpv6 &&
     !isBareIpv6 &&
-    (/[:/?#]/.test(trimmed) ||
+    (/[:/\\@?#]/.test(trimmed) ||
       trimmed.toLowerCase() === 'localhost' ||
       trimmed.toLowerCase() === 'fakedns')
   ) {

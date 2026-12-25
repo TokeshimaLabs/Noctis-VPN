@@ -311,16 +311,7 @@ export function ServersView({
             </tr>
           </thead>
           <tbody className="divide-y divide-border text-sm">
-            {filteredServers.length === 0 ? (
-              <tr>
-                <td colSpan={5} className="px-4 py-10 text-center text-xs text-muted-foreground">
-                  {servers.length === 0
-                    ? 'Список серверов пуст. Нажмите «Вставить конфиг» (или Ctrl+V), чтобы импортировать vless://, vmess://, trojan://, ss://, URL подписки, QR-код или Xray JSON.'
-                    : 'По текущему фильтру или запросу серверы не найдены.'}
-                </td>
-              </tr>
-            ) : (
-              filteredServers.map((srv) => {
+            {filteredServers.map((srv) => {
                 const active = srv.id === activeServerId
                 const pingClass =
                   srv.pingMs === null
@@ -427,10 +418,16 @@ export function ServersView({
                     </td>
                   </tr>
                 )
-              })
-            )}
+              })}
           </tbody>
         </table>
+        {filteredServers.length === 0 ? (
+          <div className="px-4 py-10 text-center text-xs text-muted-foreground">
+            {servers.length === 0
+              ? 'Список серверов пуст. Нажмите «Вставить конфиг» (или Ctrl+V), чтобы импортировать vless://, vmess://, trojan://, ss://, URL подписки, QR-код или Xray JSON.'
+              : 'По текущему фильтру или запросу серверы не найдены.'}
+          </div>
+        ) : null}
       </div>
     </section>
   )

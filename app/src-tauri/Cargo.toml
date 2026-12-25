@@ -1,11 +1,11 @@
 [package]
 name = "noctis"
-version = "0.4.4"
+version = "0.4.5"
 description = "Noctis — Windows desktop VPN client powered by Xray-core"
 authors = ["Tokeshima"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.82"
 
 [lib]
 name = "noctis_lib"

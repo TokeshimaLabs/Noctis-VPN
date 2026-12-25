@@ -40,6 +40,7 @@ export function formatLogTime(tsSec: number): string {
 }
 
 export function formatExpireDate(tsSec: number | null): string | null {
-  if (!tsSec) return null
-  return new Date(tsSec * 1000).toLocaleDateString('ru-RU')
+  if (!tsSec || !Number.isFinite(tsSec)) return null
+  const d = new Date(tsSec * 1000)
+  return Number.isNaN(d.getTime()) ? null : d.toLocaleDateString('ru-RU')
 }

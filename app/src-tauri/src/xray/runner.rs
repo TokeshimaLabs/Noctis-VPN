@@ -251,11 +251,14 @@ impl XrayManager {
         expected_gen: Option<u64>,
     ) -> Result<ConnectionStatus, String> {
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(expected) = expected_gen {
+        let start_gen = if let Some(expected) = expected_gen {
             if self.generation.load(Ordering::Acquire) != expected {
                 return Ok(self.status());
             }
-        }
+            expected
+        } else {
+            self.generation.load(Ordering::Acquire)
+        };
         let _conn_guard = self.begin_connecting();
 
         let is_tun = prefs.proxy_mode == "tun";
@@ -393,6 +396,13 @@ impl XrayManager {
         let mut last_probe = start_time;
         let mut ready = false;
         while Instant::now() < deadline {
+            if self.generation.load(Ordering::Acquire) != start_gen {
+                // Aborted by `stop()` or a newer connect/UAC handoff while starting up.
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(job);
+                return Ok(self.status());
+            }
             if let Ok(Some(exit_status)) = child.try_wait() {
                 // Give reader threads a brief moment to flush final stderr lines.
                 thread::sleep(Duration::from_millis(60));
@@ -511,8 +521,6 @@ impl XrayManager {
 
         // Poll /debug/vars for live traffic & detect unexpected process exit.
         let lifecycle_arc = Arc::clone(&self.lifecycle);
-        let gen_arc = Arc::clone(&self.generation);
-        let session_gen = self.generation.load(Ordering::Acquire);
         let session_arc = Arc::clone(&self.session);
         let ks_arc = Arc::clone(&self.kill_switch);
         let traffic_arc = Arc::clone(&self.traffic);
@@ -549,9 +557,7 @@ impl XrayManager {
 
                 if saw_exit {
                     let _op = lifecycle_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    if stop_watch.load(Ordering::Acquire)
-                        || gen_arc.load(Ordering::Acquire) != session_gen
-                    {
+                    if stop_watch.load(Ordering::Acquire) {
                         break;
                     }
                     let exited = {
@@ -626,7 +632,12 @@ impl XrayManager {
                         total_up,
                         total_down,
                     };
-                    *traffic_arc.lock().unwrap_or_else(|e| e.into_inner()) = sample.clone();
+                    let mut guard = traffic_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_watch.load(Ordering::Acquire) {
+                        break;
+                    }
+                    *guard = sample.clone();
+                    drop(guard);
                     let _ = app_watch.emit("xray-traffic", &sample);
                 }
             }
@@ -658,7 +669,7 @@ impl XrayManager {
             .take();
 
         if let Some(mut active) = taken {
-            active.stop_flag.store(true, Ordering::Relaxed);
+            active.stop_flag.store(true, Ordering::Release);
             if active.proxy_mode == "system" {
                 let _ = restore_system_proxy(&active.data_dir);
             }
@@ -1115,23 +1126,15 @@ fn fetch_debug_vars_with_timeout(port: u16, connect_timeout: Duration) -> Result
 }
 
 fn parse_outbound_traffic(vars: &Value) -> (u64, u64) {
-    let Some(outbounds) = vars.pointer("/stats/outbound").and_then(Value::as_object) else {
+    // Count only VPN tunnel (`proxy`) outbound bytes; exclude `direct`, `block`, and internal tags.
+    let Some(proxy) = vars
+        .pointer("/stats/outbound/proxy")
+        .and_then(Value::as_object)
+    else {
         return (0, 0);
     };
-    let mut up: u64 = 0;
-    let mut down: u64 = 0;
-    for (tag, counters) in outbounds {
-        if tag == "block" || tag == "dns-out" || tag == "metrics-out" {
-            continue;
-        }
-        up = up.saturating_add(counters.get("uplink").and_then(Value::as_u64).unwrap_or(0));
-        down = down.saturating_add(
-            counters
-                .get("downlink")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
-    }
+    let up = proxy.get("uplink").and_then(Value::as_u64).unwrap_or(0);
+    let down = proxy.get("downlink").and_then(Value::as_u64).unwrap_or(0);
     (up, down)
 }
 
@@ -1234,7 +1237,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn sums_proxy_and_direct_outbound_traffic() {
+    fn counts_only_proxy_outbound_traffic() {
         let vars = json!({
             "stats": {
                 "outbound": {
@@ -1244,7 +1247,7 @@ mod tests {
                 }
             }
         });
-        assert_eq!(parse_outbound_traffic(&vars), (1500, 5500));
+        assert_eq!(parse_outbound_traffic(&vars), (1200, 4800));
     }
 
     #[test]

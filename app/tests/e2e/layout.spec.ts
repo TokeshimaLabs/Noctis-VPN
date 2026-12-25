@@ -49,16 +49,28 @@ for (const theme of THEMES) {
         await page.locator('aside nav button', { hasText: tab.label }).first().click()
         await page.waitForTimeout(150)
 
-        // No horizontal page overflow at either narrow (800x600) or standard (1040x680) sizes.
-        const overflow = await page.evaluate(() => ({
-          docOverflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-          headerWrapped: Array.from(
-            document.querySelectorAll('header [role="group"] button'),
-          ).some((btn) => btn.getBoundingClientRect().height > 34),
-        }))
-        expect(overflow.docOverflow, `horizontal overflow on ${tab.slug} (${theme}) @ ${vp.name}`).toBe(
-          false,
-        )
+        // Check actual layout containers (root has `overflow-hidden`, so docOverflow alone is insufficient).
+        const overflow = await page.evaluate(() => {
+          const checkOverflow = (sel: string) =>
+            Array.from(document.querySelectorAll(sel)).some(
+              (el) => el.scrollWidth > el.clientWidth + 1,
+            )
+          return {
+            containerOverflow:
+              checkOverflow('header') ||
+              checkOverflow('aside') ||
+              checkOverflow('main') ||
+              checkOverflow('main section') ||
+              checkOverflow('[role="dialog"]'),
+            headerWrapped: Array.from(
+              document.querySelectorAll('header [role="group"] button'),
+            ).some((btn) => btn.getBoundingClientRect().height > 34),
+          }
+        })
+        expect(
+          overflow.containerOverflow,
+          `horizontal overflow on ${tab.slug} (${theme}) @ ${vp.name}`,
+        ).toBe(false)
         expect(
           overflow.headerWrapped,
           `header mode switcher wrapped on ${tab.slug} (${theme}) @ ${vp.name}`,

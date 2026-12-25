@@ -17,11 +17,47 @@ pub struct ProcessCandidate {
     pub unsupported_svchost: bool,
 }
 
+/// Expands `%VAR%` environment placeholders in Windows `REG_EXPAND_SZ` service paths.
+pub fn expand_windows_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let var_name = &after[..end];
+        if !var_name.is_empty() {
+            if let Ok(val) = std::env::var(var_name) {
+                out.push_str(&val);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+        } else {
+            out.push_str("%%");
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Computes a stable folder prefix ending in `/` for Xray process matching.
 /// For versioned app directories like `.../Discord/app-1.0.9175/Discord.exe`, lifts to `.../Discord/`
 /// so auto-updates do not break user routing rules.
 pub fn compute_stable_folder(full_path: &str) -> Option<String> {
-    let slashed = full_path.trim().replace('\\', "/");
+    let expanded = expand_windows_env_vars(full_path);
+    let slashed = expanded.trim().replace('\\', "/");
+    if slashed.contains('%') {
+        return None;
+    }
     let (dir, _) = slashed.rsplit_once('/')?;
     if dir.is_empty() {
         return None;
@@ -125,11 +161,7 @@ mod win {
     }
 
     fn stem_without_exe(exe_name: &str) -> String {
-        exe_name
-            .strip_suffix(".exe")
-            .or_else(|| exe_name.strip_suffix(".EXE"))
-            .unwrap_or(exe_name)
-            .to_string()
+        crate::routing::normalize_process_rule(exe_name).unwrap_or_else(|| exe_name.to_string())
     }
 
     pub fn scan_processes_and_services() -> Result<Vec<ProcessCandidate>, String> {
@@ -253,6 +285,7 @@ mod win {
                             .or_else(|| {
                                 query_service_binary(scm, item.lpServiceName)
                                     .and_then(|cmd| extract_service_exe_path(&cmd))
+                                    .map(|p| expand_windows_env_vars(&p))
                             })
                             .unwrap_or_default();
                         if bin_path.is_empty() {

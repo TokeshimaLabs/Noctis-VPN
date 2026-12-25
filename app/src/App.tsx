@@ -123,6 +123,8 @@ function modeLabel(mode: string): string {
   return 'System Proxy'
 }
 
+const READ_ONLY_ERR = 'Сохранение отключено: файл настроек открыт в режиме только для чтения.'
+
 export default function App() {
   const [tab, setTab] = useState<TabId>('connect')
   const [prefs, setPrefs] = useState<Preferences>(DEFAULT_PREFS)
@@ -132,7 +134,7 @@ export default function App() {
   const [connection, setConnection] = useState<ConnectionStatus>(EMPTY_CONNECTION)
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: '0.4.4',
+    version: '0.4.5',
     xrayVersion: 'v26.11.9',
     isPortable: false,
     isElevated: false,
@@ -143,6 +145,8 @@ export default function App() {
   })
   const [ready, setReady] = useState(false)
   const [bannerError, setBannerError] = useState<string | null>(null)
+  const [startupWarningDismissed, setStartupWarningDismissed] = useState(false)
+  const [savedPrefsSeq, setSavedPrefsSeq] = useState(0)
   const [statusMessage, setStatusMessage] = useState<string>(
     'Добавьте профиль сервера и нажмите «Подключить».',
   )
@@ -161,7 +165,8 @@ export default function App() {
   const [sortByPing, setSortByPing] = useState<boolean>(false)
   const [geoIssues, setGeoIssues] = useState<GeoTagIssue[]>([])
 
-  const dirtyRef = useRef(false)
+  const dirtyVersionRef = useRef(0)
+  const savedVersionRef = useRef(0)
   const saveSeqRef = useRef(0)
   const saveTimerRef = useRef<number | null>(null)
   const inFlightSaveRef = useRef<Promise<void> | null>(null)
@@ -176,6 +181,7 @@ export default function App() {
   const qrSeqRef = useRef(0)
   const diagSeqRef = useRef(0)
   const copyTimerRef = useRef<number | null>(null)
+  const qrCopyTimerRef = useRef<number | null>(null)
   const logNoticeTimerRef = useRef<number | null>(null)
 
   // String drafts for validated inputs (commit onBlur/Enter, revert on Escape)
@@ -260,44 +266,77 @@ export default function App() {
     let unlisten: (() => void) | null = null
     let cancelled = false
 
-    // Subscribe to backend events BEFORE fetching bootstrap state so early auto-connect
-    // events fired during startup are never missed.
+    // Subscribe to backend events BEFORE fetching bootstrap state and buffer any events that
+    // arrive before `getBootstrapState()` resolves so auto-connect status/logs are never overwritten.
+    let bootstrapped = false
+    let bufferedConn: ConnectionStatus | null = null
+    let bufferedSubs: {
+      subscriptions: SubscriptionView[]
+      servers: ServerView[]
+      activeServerId: string | null
+    } | null = null
+    const bufferedLogs: Parameters<typeof pushLogEntry>[0][] = []
+
+    const applyConnectionEvent = (status: ConnectionStatus) => {
+      latestConnectionRef.current = status
+      setConnection(status)
+      if (!status.connected) {
+        resetTrafficStore()
+      }
+      if (status.error) {
+        setBannerError(status.error)
+        setStatusMessage(status.error)
+      } else if (status.connected) {
+        setBannerError(null)
+        setStatusMessage(
+          `Подключено: ${status.serverName ?? ''} (${modeLabel(status.proxyMode)}).`,
+        )
+      } else {
+        setStatusMessage('Отключено.')
+      }
+    }
+
+    const applySubsEvent = (payload: {
+      subscriptions: SubscriptionView[]
+      servers: ServerView[]
+      activeServerId: string | null
+    }) => {
+      selectSeqRef.current += 1
+      confirmedActiveServerIdRef.current = payload.activeServerId
+      setSubscriptions(payload.subscriptions)
+      setServers(payload.servers)
+      setActiveServerId(payload.activeServerId)
+    }
+
     void (async () => {
       try {
         const fn = await subscribeCoreEvents({
           onConnection: (status) => {
-            latestConnectionRef.current = status
-            setConnection(status)
-            if (!status.connected) {
-              resetTrafficStore()
+            if (!bootstrapped) {
+              bufferedConn = status
+              return
             }
-            if (status.error) {
-              setBannerError(status.error)
-              setStatusMessage(status.error)
-            } else if (status.connected) {
-              setBannerError(null)
-              setStatusMessage(
-                `Подключено: ${status.serverName ?? ''} (${modeLabel(status.proxyMode)}).`,
-              )
-            } else {
-              setStatusMessage('Отключено.')
-            }
+            applyConnectionEvent(status)
           },
           onTraffic: (sample) => {
             pushTrafficSample(sample)
           },
           onLog: (entry) => {
+            if (!bootstrapped) {
+              bufferedLogs.push(entry)
+              return
+            }
             pushLogEntry(entry)
           },
           onUpdateProgress: (progress) => {
             setUpdateProgress(progress)
           },
           onSubscriptionsUpdated: (payload) => {
-            selectSeqRef.current += 1
-            confirmedActiveServerIdRef.current = payload.activeServerId
-            setSubscriptions(payload.subscriptions)
-            setServers(payload.servers)
-            setActiveServerId(payload.activeServerId)
+            if (!bootstrapped) {
+              bufferedSubs = payload
+              return
+            }
+            applySubsEvent(payload)
           },
         })
         if (cancelled) {
@@ -315,6 +354,8 @@ export default function App() {
         const boot = await getBootstrapState()
         if (cancelled) return
         setAppInfo(boot.info)
+        latestReadOnlyRef.current = boot.info.readOnly
+        latestPrefsRef.current = boot.prefs
         setPrefs(boot.prefs)
         setServers(boot.servers)
         setSubscriptions(boot.subscriptions)
@@ -324,6 +365,7 @@ export default function App() {
         setConnection(boot.connection)
         seedTrafficStore(boot.traffic)
         seedLogsStore(boot.logs)
+        const maxBootLogId = boot.logs.reduce((m, l) => (l.id > m ? l.id : m), -1)
         setSocksDraft(String(boot.prefs.socksPort))
         setHttpDraft(String(boot.prefs.httpPort))
         setMtuDraft(String(boot.prefs.tunMtu))
@@ -339,7 +381,23 @@ export default function App() {
               : 'Готов к подключению.',
           )
         }
+        bootstrapped = true
+        if (bufferedSubs) {
+          applySubsEvent(bufferedSubs)
+          bufferedSubs = null
+        }
+        if (bufferedConn) {
+          applyConnectionEvent(bufferedConn)
+          bufferedConn = null
+        }
+        for (const entry of bufferedLogs) {
+          if (entry.id > maxBootLogId) {
+            pushLogEntry(entry)
+          }
+        }
+        bufferedLogs.length = 0
         setReady(true)
+        setSavedPrefsSeq((s) => s + 1)
       } catch (err: unknown) {
         if (!cancelled) {
           setBannerError(`Не удалось загрузить состояние приложения: ${extractErr(err)}`)
@@ -371,28 +429,34 @@ export default function App() {
     latestSortByPingRef.current = sortByPing
   }, [serverFilter, serverSearch, sortByPing])
 
-  // Debounced preferences persistence with monotonic sequence guard and in-flight tracking
+  // Debounced preferences persistence with monotonic version tracking and in-flight serialization
   useEffect(() => {
-    if (!ready || !dirtyRef.current || appInfo.readOnly) return
+    if (!ready || dirtyVersionRef.current <= savedVersionRef.current || appInfo.readOnly) return
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current)
     }
     const timer = window.setTimeout(() => {
       saveTimerRef.current = null
-      dirtyRef.current = false
+      const targetVersion = dirtyVersionRef.current
+      if (targetVersion <= savedVersionRef.current) return
+      const snapshot = latestPrefsRef.current
       const seq = ++saveSeqRef.current
-      const p = savePreferences(prefs)
+      const p = savePreferences(snapshot)
         .then((nextConn) => {
+          if (targetVersion > savedVersionRef.current) {
+            savedVersionRef.current = targetVersion
+          }
           if (seq !== saveSeqRef.current) return
           setBannerError(nextConn.error ?? null)
+          latestConnectionRef.current = nextConn
           setConnection(nextConn)
+          setSavedPrefsSeq((s) => s + 1)
           if (nextConn.needsElevatedTaskRemoval) {
             setTaskDeleteOpen(true)
           }
         })
         .catch((err: unknown) => {
           if (seq !== saveSeqRef.current) return
-          dirtyRef.current = true
           setBannerError(extractErr(err))
         })
         .finally(() => {
@@ -413,8 +477,8 @@ export default function App() {
 
   useEffect(() => {
     const flushOnExit = () => {
-      if (dirtyRef.current && !latestReadOnlyRef.current) {
-        dirtyRef.current = false
+      if (dirtyVersionRef.current > savedVersionRef.current && !latestReadOnlyRef.current) {
+        savedVersionRef.current = dirtyVersionRef.current
         void savePreferences(latestPrefsRef.current).catch(() => {})
       }
     }
@@ -529,29 +593,27 @@ export default function App() {
     [prefs.presets, prefs.activePresetId],
   )
 
+  // Validate preset geo tags after prefs are persisted (no 350ms timer racing the 300ms save debounce).
+  const activePresetId = activePreset?.id ?? ''
   useEffect(() => {
-    if (!ready || !activePreset) return
+    if (!ready || !activePresetId || savedPrefsSeq === 0) return
     let cancelled = false
-    const presetId = activePreset.id
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        if (inFlightSaveRef.current) {
-          await inFlightSaveRef.current
-        }
-        if (cancelled) return
-        try {
-          const issues = await validatePresetGeo(presetId)
-          if (!cancelled) setGeoIssues(issues)
-        } catch {
-          if (!cancelled) setGeoIssues([])
-        }
-      })()
-    }, 350)
+    void (async () => {
+      if (inFlightSaveRef.current) {
+        await inFlightSaveRef.current
+      }
+      if (cancelled) return
+      try {
+        const issues = await validatePresetGeo(activePresetId)
+        if (!cancelled) setGeoIssues(issues)
+      } catch {
+        if (!cancelled) setGeoIssues([])
+      }
+    })()
     return () => {
       cancelled = true
-      window.clearTimeout(timer)
     }
-  }, [ready, activePreset])
+  }, [ready, activePresetId, savedPrefsSeq])
 
   const invalidGeoTagSet = useMemo(
     () => new Set(geoIssues.map((i) => `${i.ruleId}::${i.tag}`)),
@@ -583,13 +645,13 @@ export default function App() {
 
   function updatePrefs(updater: (prev: Preferences) => Preferences) {
     if (latestReadOnlyRef.current) {
-      setBannerError(
-        'Сохранение отключено: файл настроек открыт в режиме только для чтения.',
-      )
+      setBannerError(READ_ONLY_ERR)
       return
     }
-    dirtyRef.current = true
-    setPrefs(updater)
+    const next = updater(latestPrefsRef.current)
+    latestPrefsRef.current = next
+    dirtyVersionRef.current += 1
+    setPrefs(next)
   }
 
   function clearFieldError(...keys: string[]) {
@@ -604,11 +666,19 @@ export default function App() {
     if (latestReadOnlyRef.current) {
       setSocksDraft(String(prefs.socksPort))
       setHttpDraft(String(prefs.httpPort))
-      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      setBannerError(READ_ONLY_ERR)
       return
     }
     const otherField = field === 'socksPort' ? 'httpPort' : 'socksPort'
-    const otherVal = prefs[otherField]
+    const otherDraft = otherField === 'socksPort' ? socksDraft : httpDraft
+    const parsedSelf = validatePort(raw, -1)
+    if (!parsedSelf.ok) {
+      setFieldErrors((prev) => ({ ...prev, [field]: parsedSelf.error }))
+      return
+    }
+    const parsedOtherDraft = validatePort(otherDraft, -1)
+    // Allow swapping ports cleanly when the sibling draft already holds a distinct valid port.
+    const otherVal = parsedOtherDraft.ok ? parsedOtherDraft.value : prefs[otherField]
     const res = validatePort(raw, otherVal)
     if (!res.ok) {
       setFieldErrors((prev) => ({ ...prev, [field]: res.error }))
@@ -619,16 +689,10 @@ export default function App() {
     if (prefs[field] !== res.value) {
       nextPrefsUpdate[field] = res.value
     }
-    // If the sibling port previously failed due to collision and its current draft is now valid
-    // against our new port, commit it as well so the displayed value never diverges from saved prefs.
-    if (fieldErrors[otherField]) {
-      const otherDraft = otherField === 'socksPort' ? socksDraft : httpDraft
-      const otherRes = validatePort(otherDraft, res.value)
-      if (otherRes.ok) {
-        clearFieldError(otherField)
-        if (prefs[otherField] !== otherRes.value) {
-          nextPrefsUpdate[otherField] = otherRes.value
-        }
+    if (parsedOtherDraft.ok && parsedOtherDraft.value !== res.value) {
+      clearFieldError(otherField)
+      if (prefs[otherField] !== parsedOtherDraft.value) {
+        nextPrefsUpdate[otherField] = parsedOtherDraft.value
       }
     }
     if (Object.keys(nextPrefsUpdate).length > 0) {
@@ -639,7 +703,7 @@ export default function App() {
   function commitMtu(raw: string) {
     if (latestReadOnlyRef.current) {
       setMtuDraft(String(prefs.tunMtu))
-      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      setBannerError(READ_ONLY_ERR)
       return
     }
     const res = validateMtu(raw)
@@ -656,7 +720,7 @@ export default function App() {
   function commitTunName(raw: string) {
     if (latestReadOnlyRef.current) {
       setTunNameDraft(prefs.tunName)
-      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      setBannerError(READ_ONLY_ERR)
       return
     }
     const res = validateTunName(raw)
@@ -674,7 +738,7 @@ export default function App() {
     if (latestReadOnlyRef.current) {
       setRemoteDnsDraft(prefs.dns.remoteDns)
       setDirectDnsDraft(prefs.dns.directDns)
-      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      setBannerError(READ_ONLY_ERR)
       return
     }
     const res = validateDnsValue(raw)
@@ -692,7 +756,7 @@ export default function App() {
     if (latestReadOnlyRef.current) {
       setLanUserDraft(prefs.lanUser)
       setLanPassDraft(prefs.lanPass)
-      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      setBannerError(READ_ONLY_ERR)
       return
     }
     const res = validateLanAuth(userRaw, passRaw)
@@ -728,7 +792,11 @@ export default function App() {
   async function flushDirtyPrefs() {
     if (latestReadOnlyRef.current) return
     // Loop so concurrent callers wait until EVERY pending debounced or in-flight save completes.
-    while (saveTimerRef.current !== null || inFlightSaveRef.current || dirtyRef.current) {
+    while (
+      saveTimerRef.current !== null ||
+      inFlightSaveRef.current ||
+      dirtyVersionRef.current > savedVersionRef.current
+    ) {
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current)
         saveTimerRef.current = null
@@ -737,25 +805,23 @@ export default function App() {
         await inFlightSaveRef.current
         continue
       }
-      if (!dirtyRef.current) break
-      dirtyRef.current = false
+      const targetVersion = dirtyVersionRef.current
+      if (targetVersion <= savedVersionRef.current) break
+      const snapshot = latestPrefsRef.current
       const seq = ++saveSeqRef.current
       const run = (async () => {
-        try {
-          const nextConn = await savePreferences(latestPrefsRef.current)
-          if (seq === saveSeqRef.current) {
-            setBannerError(nextConn.error ?? null)
-            latestConnectionRef.current = nextConn
-            setConnection(nextConn)
-            if (nextConn.needsElevatedTaskRemoval) {
-              setTaskDeleteOpen(true)
-            }
+        const nextConn = await savePreferences(snapshot)
+        if (targetVersion > savedVersionRef.current) {
+          savedVersionRef.current = targetVersion
+        }
+        if (seq === saveSeqRef.current) {
+          setBannerError(nextConn.error ?? null)
+          latestConnectionRef.current = nextConn
+          setConnection(nextConn)
+          setSavedPrefsSeq((s) => s + 1)
+          if (nextConn.needsElevatedTaskRemoval) {
+            setTaskDeleteOpen(true)
           }
-        } catch (err) {
-          if (seq === saveSeqRef.current) {
-            dirtyRef.current = true
-          }
-          throw err
         }
       })()
       const tracked = run.catch(() => {})
@@ -833,13 +899,16 @@ export default function App() {
 
   async function handleExportDiagnostics() {
     if (diagExporting) return
+    const req = diagSeqRef.current
     setDiagExporting(true)
     setDiagError(null)
     try {
       const res = await exportDiagnosticsArchive()
+      if (req !== diagSeqRef.current) return
       setDiagResult(res)
       setStatusMessage(`Архив диагностики сохранён: ${res.path}`)
     } catch (err) {
+      if (req !== diagSeqRef.current) return
       setDiagError(extractErr(err))
     } finally {
       setDiagExporting(false)
@@ -892,7 +961,9 @@ export default function App() {
     setBannerError(null)
     try {
       const next = await resetNetworkState()
+      latestConnectionRef.current = next
       setConnection(next)
+      resetTrafficStore()
       setStatusMessage('Сеть сброшена: прокси Windows восстановлен и DNS-кэш очищен.')
     } catch (err) {
       setBannerError(extractErr(err))
@@ -923,9 +994,18 @@ export default function App() {
     setConnecting(true)
     setBannerError(null)
     try {
+      // Disconnect immediately without flushing/restarting Xray so a failing save can never trap
+      // the user connected or trigger a pointless restart right before stopping.
+      if (latestConnectionRef.current.connected) {
+        setStatusMessage('Отключение…')
+        const next = await disconnectCore()
+        latestConnectionRef.current = next
+        setConnection(next)
+        resetTrafficStore()
+        setStatusMessage('Отключено.')
+        return
+      }
       await flushDirtyPrefs()
-      // Re-read latest refs after awaiting `flushDirtyPrefs()` so a mode change or disconnect
-      // triggered during preference persistence never runs the stale branch.
       const wasConnected = latestConnectionRef.current.connected
       const curMode = latestPrefsRef.current.proxyMode
       if (wasConnected) {
@@ -963,7 +1043,8 @@ export default function App() {
 
   async function handleReleaseKillSwitch() {
     try {
-      await flushDirtyPrefs()
+      // Never gate Kill Switch release behind `flushDirtyPrefs()` — disk/validation errors must
+      // not trap the user offline behind WFP filters.
       const next = await disconnectCore()
       latestConnectionRef.current = next
       setConnection(next)
@@ -1020,6 +1101,7 @@ export default function App() {
     setImportFeedback(null)
     try {
       const res = await importConfigs(importText)
+      selectSeqRef.current += 1
       setServers(res.servers)
       setSubscriptions(res.subscriptions)
       confirmedActiveServerIdRef.current = res.activeServerId
@@ -1060,10 +1142,15 @@ export default function App() {
             ? subCustomUa.trim()
             : ''
       const res = await addSubscription(subName, subUrl, subViaTunnel, resolvedUa)
+      selectSeqRef.current += 1
       setSubscriptions(res.subscriptions)
       setServers(res.servers)
       confirmedActiveServerIdRef.current = res.activeServerId
       setActiveServerId(res.activeServerId)
+      if (res.connection) {
+        latestConnectionRef.current = res.connection
+        setConnection(res.connection)
+      }
       setServerFilter('all')
       setServerSearch('')
       setBannerError(res.warning)
@@ -1189,14 +1276,20 @@ export default function App() {
         saveTimerRef.current = null
       }
       saveSeqRef.current += 1
-      dirtyRef.current = false
+      selectSeqRef.current += 1
+      savedVersionRef.current = dirtyVersionRef.current
       setFieldErrors({})
       setAppInfo(boot.info)
+      latestReadOnlyRef.current = boot.info.readOnly
+      latestPrefsRef.current = boot.prefs
       setPrefs(boot.prefs)
       setServers(boot.servers)
       setSubscriptions(boot.subscriptions)
+      confirmedActiveServerIdRef.current = boot.activeServerId
       setActiveServerId(boot.activeServerId)
+      latestConnectionRef.current = boot.connection
       setConnection(boot.connection)
+      setSavedPrefsSeq((s) => s + 1)
       seedTrafficStore(boot.traffic)
       seedLogsStore(boot.logs)
       setSocksDraft(String(boot.prefs.socksPort))
@@ -1226,7 +1319,7 @@ export default function App() {
 
   const handleAddDomainFromLog = useCallback((domain: string, action: 'proxy' | 'direct') => {
     if (latestReadOnlyRef.current) {
-      setBannerError('Сохранение отключено: файл настроек открыт в режиме только для чтения.')
+      setBannerError(READ_ONLY_ERR)
       return
     }
     const token = `domain:${domain}`
@@ -1251,43 +1344,41 @@ export default function App() {
       )
       return
     }
-    dirtyRef.current = true
-    setPrefs((prev) => {
-      const preset = prev.presets.find((p) => p.id === prev.activePresetId) ?? prev.presets[0]
-      if (!preset) return prev
-      return {
-        ...prev,
-        presets: prev.presets.map((p) => {
-          if (p.id !== preset.id) return p
-          const idx = p.rules.findIndex((r) => r.name === ruleName && r.action === action)
-          if (idx >= 0) {
-            const existing = p.rules[idx]
-            const domains = existing.domains.includes(token)
-              ? existing.domains
-              : [...existing.domains, token]
-            const nextRules = p.rules.map((r, i) =>
-              i === idx ? { ...r, enabled: true, domains } : r,
-            )
-            return { ...p, rules: nextRules }
-          }
-          return {
-            ...p,
-            rules: [
-              {
-                id: `rule-log-${action}-${Date.now()}`,
-                name: ruleName,
-                action,
-                enabled: true,
-                domains: [token],
-                ips: [],
-                processes: [],
-              },
-              ...p.rules,
-            ],
-          }
-        }),
-      }
-    })
+    const nextPrefs: Preferences = {
+      ...cur,
+      presets: cur.presets.map((p) => {
+        if (p.id !== curPreset.id) return p
+        const idx = p.rules.findIndex((r) => r.name === ruleName && r.action === action)
+        if (idx >= 0) {
+          const existing = p.rules[idx]
+          const domains = existing.domains.includes(token)
+            ? existing.domains
+            : [...existing.domains, token]
+          const nextRules = p.rules.map((r, i) =>
+            i === idx ? { ...r, enabled: true, domains } : r,
+          )
+          return { ...p, rules: nextRules }
+        }
+        return {
+          ...p,
+          rules: [
+            {
+              id: `rule-log-${action}-${Date.now()}`,
+              name: ruleName,
+              action,
+              enabled: true,
+              domains: [token],
+              ips: [],
+              processes: [],
+            },
+            ...p.rules,
+          ],
+        }
+      }),
+    }
+    latestPrefsRef.current = nextPrefs
+    dirtyVersionRef.current += 1
+    setPrefs(nextPrefs)
     showLogNotice(
       `Домен ${domain} добавлен в «${curPreset.name}» (${action === 'proxy' ? 'Proxy' : 'Direct'}).`,
     )
@@ -1364,9 +1455,16 @@ export default function App() {
       if (req !== qrSeqRef.current) return
       setQrUri(exported.uri)
       setQrWarning(exported.warning)
-      const dataUrl = await generateQrDataUrl(exported.uri)
-      if (req !== qrSeqRef.current) return
-      setQrDataUrl(dataUrl)
+      try {
+        const dataUrl = await generateQrDataUrl(exported.uri)
+        if (req !== qrSeqRef.current) return
+        setQrDataUrl(dataUrl)
+      } catch {
+        if (req !== qrSeqRef.current) return
+        setQrError(
+          'Ссылка слишком длинная для QR-кода — скопируйте её кнопкой ниже и передайте текстом.',
+        )
+      }
     } catch (err) {
       if (req !== qrSeqRef.current) return
       setQrModalOpen(false)
@@ -1381,7 +1479,8 @@ export default function App() {
       await navigator.clipboard.writeText(qrUri)
       setQrCopied(true)
       setStatusMessage(`Ссылка профиля «${qrServerName}» скопирована в буфер обмена.`)
-      window.setTimeout(() => setQrCopied(false), 2000)
+      if (qrCopyTimerRef.current !== null) window.clearTimeout(qrCopyTimerRef.current)
+      qrCopyTimerRef.current = window.setTimeout(() => setQrCopied(false), 2000)
     } catch (err) {
       setQrError(extractErr(err))
     }
@@ -1826,7 +1925,7 @@ export default function App() {
           </div>
         </header>
 
-        {appInfo.readOnly || appInfo.startupWarning || bannerError ? (
+        {appInfo.readOnly || (appInfo.startupWarning && !startupWarningDismissed) || bannerError ? (
           <div
             role="alert"
             className="flex items-start justify-between gap-2.5 border-b border-[var(--danger-border)] bg-[var(--danger-soft)] px-5 py-2.5 text-xs text-destructive"
@@ -1835,14 +1934,20 @@ export default function App() {
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
               <span>
                 {bannerError ??
-                  appInfo.startupWarning ??
+                  (!startupWarningDismissed ? appInfo.startupWarning : null) ??
                   'Файл настроек открыт в режиме только для чтения — изменения не сохраняются на диск.'}
               </span>
             </div>
-            {bannerError ? (
+            {bannerError || (appInfo.startupWarning && !startupWarningDismissed) ? (
               <button
                 type="button"
-                onClick={() => setBannerError(null)}
+                onClick={() => {
+                  if (bannerError) {
+                    setBannerError(null)
+                  } else {
+                    setStartupWarningDismissed(true)
+                  }
+                }}
                 className="shrink-0 font-medium underline cursor-pointer"
               >
                 Скрыть
@@ -2046,7 +2151,12 @@ export default function App() {
         diagExporting={diagExporting}
         diagResult={diagResult}
         diagError={diagError}
-        onDiagOpenChange={setDiagOpen}
+        onDiagOpenChange={(open) => {
+          setDiagOpen(open)
+          if (!open) {
+            diagSeqRef.current += 1
+          }
+        }}
         onExportDiagnostics={() => void handleExportDiagnostics()}
         onRevealDiagnostics={(p) => void handleRevealDiagnostics(p)}
         updateOpen={updateOpen}

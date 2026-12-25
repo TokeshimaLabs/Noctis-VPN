@@ -41,13 +41,13 @@ pub fn run() {
         return;
     }
 
-    // UAC elevation handoff: wait up to 3s for the non-elevated instance to release `single-instance`.
+    // UAC elevation handoff: wait up to 10s for the non-elevated instance to stop Xray and exit.
     if let Some(old_pid) = args
         .iter()
         .find_map(|a| a.strip_prefix("--elevated-handoff="))
         .and_then(|s| s.parse::<u32>().ok())
     {
-        if !system::wait_for_handoff_pid(old_pid, 3000) {
+        if !system::wait_for_handoff_pid(old_pid, 10_000) {
             system::show_handoff_timeout_error();
             return;
         }
@@ -70,6 +70,7 @@ pub fn run() {
             let elevated_junction_risk = elevated
                 && system::autostart::has_reparse_point_in_data_dir(store_for_setup.data_dir());
             if !elevated_junction_risk {
+                let _ = store_for_setup.ensure_data_dir();
                 system::logfile::init_disk_logger(store_for_setup.data_dir());
             }
             install_panic_hook();
@@ -350,10 +351,7 @@ fn run_scheduler_tick(
         return;
     }
     let due: Vec<(String, String, String, String, Option<String>)> = {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = system::now_unix_secs();
         let connected = state.xray.status().connected;
         state
             .settings
@@ -427,17 +425,33 @@ fn run_scheduler_tick(
             let Some(sub_idx) = updated.subscriptions.iter().position(|s| s.id == sub_id) else {
                 continue;
             };
+            let prev_active_id = guard.active_server_id.clone();
             let (sub_name, count) =
                 commands::subscriptions::apply_subscription_refresh(&mut updated, sub_idx, fetched);
-            if state.store.save(&updated).is_err() {
+            if let Err(err) = state.store.save(&updated) {
+                state.xray.push_log(
+                    Some(app),
+                    "WARN",
+                    format!(
+                        "Не удалось сохранить подписку «{sub_name}» после автообновления: {err}"
+                    ),
+                );
                 continue;
             }
             *guard = updated;
-            let orphaned = status.connected
+            let connected_orphaned = status.connected
                 && status
                     .server_id
                     .as_deref()
                     .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+            let connecting_orphaned = state.xray.is_connecting()
+                && prev_active_id
+                    .as_deref()
+                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+            let orphaned = connected_orphaned || connecting_orphaned;
+            if orphaned {
+                state.xray.bump_generation();
+            }
             let payload = SubscriptionsUpdatedEvent {
                 subscriptions: guard
                     .subscriptions
@@ -473,10 +487,7 @@ fn run_scheduler_tick(
 
     // Weekly automatic geo-database refresh (if enabled and not recently failed).
     let geo_due = {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = system::now_unix_secs();
         let backoff_active = last_geo_failed.is_some_and(|t| {
             t.elapsed() < std::time::Duration::from_secs(GEO_AUTO_UPDATE_RETRY_BACKOFF_SECS)
         });

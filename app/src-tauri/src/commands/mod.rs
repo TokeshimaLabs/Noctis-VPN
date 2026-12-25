@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 use crate::{
-    routing::{get_or_load_geo_index, validate_preset_geo_tags, GeoTagIssue},
+    routing::GeoTagIssue,
     store::{Preferences, ServerView, SubscriptionView},
     system::{
         autostart::{check_uac_elevation_safety, sync_autostart},
@@ -246,25 +246,17 @@ pub async fn save_preferences(
 
         let mut status = if should_restart {
             if let (Some(srv), Some(preset)) = (active_server, active_preset) {
-                let (_, geo_idx) =
-                    get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
-                let issues = validate_preset_geo_tags(&preset, &geo_idx);
-                if !issues.is_empty() {
-                    let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
-                    let _ = xray.stop(Some(&app));
-                    return Err(format!(
-                        "Подключение остановлено: неизвестные geo-теги в пресете: {}.",
-                        tags.join(", ")
-                    ));
-                }
-                xray.start(
+                connection::validate_and_start_xray(
                     &app,
+                    &xray,
+                    &geo_cache,
                     store.data_dir(),
                     res_dir.as_deref(),
                     &prefs,
                     &srv,
                     &preset,
                     Some(my_gen),
+                    true,
                 )?
             } else {
                 xray.status()

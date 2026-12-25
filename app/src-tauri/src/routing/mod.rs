@@ -148,14 +148,21 @@ fn ensure_geo_files_with_version(
         updated = true;
     }
 
-    if all_present && version_changed {
+    if !all_present {
+        return Err(
+            "Файлы geoip.dat / geosite.dat не найдены рядом с приложением. Переустановите Noctis или обновите geo-базы."
+                .to_string(),
+        );
+    }
+
+    if version_changed {
         write_geo_meta_atomic(
             &geo_dir,
             &GeoMeta {
                 origin: "bundled".to_string(),
                 source: "v2fly".to_string(),
                 bundled_version: bundled_version.to_string(),
-                updated_at: now_unix_secs(),
+                updated_at: crate::system::now_unix_secs(),
             },
         );
     }
@@ -174,10 +181,6 @@ fn write_geo_meta_atomic(geo_dir: &Path, meta: &GeoMeta) {
             let _ = fs::rename(&tmp, &target);
         }
     }
-}
-
-fn now_unix_secs() -> u64 {
-    crate::system::now_unix_secs()
 }
 
 /// Returns the unix timestamp of the last geo-database install/update from `.geo-meta.json`.
@@ -230,21 +233,54 @@ pub fn update_geo_databases(
     let mut cache_guard = geo_cache.lock().unwrap_or_else(|e| e.into_inner());
     let _fs_guard = geo_fs_lock().lock().unwrap_or_else(|e| e.into_inner());
 
+    // Re-check NTFS reparse points under the geo lock to close post-startup elevated TOCTOU.
+    if crate::system::is_elevated()
+        && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)
+    {
+        return Err(
+            "Обновление geo-баз заблокировано: обнаружена символьная ссылка/junction при запуске от администратора."
+                .to_string(),
+        );
+    }
+
     let geo_dir = data_dir.join("geo");
     fs::create_dir_all(&geo_dir).map_err(|e| format!("Не удалось создать папку geo: {e}"))?;
 
-    for (filename, bytes) in [("geoip.dat", &geoip_bytes), ("geosite.dat", &geosite_bytes)] {
+    // Write and fsync BOTH temporary files before renaming either target so disk-full/AV errors
+    // cannot leave `geoip.dat` and `geosite.dat` mismatched across sources.
+    let pairs = [
+        ("geoip.dat", geoip_bytes.as_slice()),
+        ("geosite.dat", geosite_bytes.as_slice()),
+    ];
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(2);
+    for (filename, bytes) in pairs {
         let tmp = geo_dir.join(format!("{filename}.tmp"));
         let dst = geo_dir.join(filename);
-        {
+        let write_res: Result<(), String> = (|| {
             let mut f = File::create(&tmp)
                 .map_err(|e| format!("Не удалось создать {}: {e}", tmp.display()))?;
             f.write_all(bytes)
                 .map_err(|e| format!("Ошибка записи {filename}: {e}"))?;
             f.sync_all()
                 .map_err(|e| format!("Ошибка синхронизации {filename}: {e}"))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            for (prev_tmp, _) in &staged {
+                let _ = fs::remove_file(prev_tmp);
+            }
+            return Err(err);
         }
-        fs::rename(&tmp, &dst).map_err(|e| format!("Не удалось заменить {filename}: {e}"))?;
+        staged.push((tmp, dst));
+    }
+    for (tmp, dst) in &staged {
+        if let Err(e) = fs::rename(tmp, dst) {
+            for (rem_tmp, _) in &staged {
+                let _ = fs::remove_file(rem_tmp);
+            }
+            return Err(format!("Не удалось заменить {}: {e}", dst.display()));
+        }
     }
 
     write_geo_meta_atomic(
@@ -253,7 +289,7 @@ pub fn update_geo_databases(
             origin: "custom".to_string(),
             source: geo_source.to_string(),
             bundled_version: XRAY_PINNED_VERSION.to_string(),
-            updated_at: now_unix_secs(),
+            updated_at: crate::system::now_unix_secs(),
         },
     );
 

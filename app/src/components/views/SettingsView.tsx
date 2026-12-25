@@ -212,8 +212,10 @@ export function SettingsView({
                   </label>
                   <Input
                     id="lan-user"
+                    autoComplete="off"
                     spellCheck={false}
                     aria-invalid={Boolean(fieldErrors.lanAuth)}
+                    aria-describedby={fieldErrors.lanAuth ? 'lan-auth-error' : undefined}
                     value={lanUserDraft}
                     onChange={(e) => onLanUserDraftChange(e.target.value)}
                     onBlur={(e) => {
@@ -235,7 +237,9 @@ export function SettingsView({
                   <Input
                     id="lan-pass"
                     type="password"
+                    autoComplete="new-password"
                     aria-invalid={Boolean(fieldErrors.lanAuth)}
+                    aria-describedby={fieldErrors.lanAuth ? 'lan-auth-error' : undefined}
                     value={lanPassDraft}
                     onChange={(e) => onLanPassDraftChange(e.target.value)}
                     onBlur={(e) => {

@@ -127,14 +127,7 @@ pub async fn add_subscription(
         None
     };
 
-    let clean_ua = user_agent
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect::<String>()
-        .trim()
-        .to_string();
+    let clean_ua = crate::xray::parser::clean_user_agent(user_agent.as_deref().unwrap_or(""));
     let url_trimmed = url.trim().to_string();
     let ua_for_fetch = clean_ua.clone();
     let allow_fakeip = state.xray.is_tun_fakeip_active();
@@ -149,46 +142,86 @@ pub async fn add_subscription(
     .await
     .map_err(|e| format!("Ошибка фоновой задачи подписки: {e}"))??;
 
-    let sub_id = next_id("sub");
-    let resolved_name = if !name.trim().is_empty() {
-        name.trim().to_string()
+    let url_clean = url.trim().to_string();
+    let custom_name = name.trim().to_string();
+    let resolved_name_fallback = if !custom_name.is_empty() {
+        custom_name.clone()
     } else {
-        subscription_name_from_url(url.trim(), fetched.name_hint)
+        subscription_name_from_url(&url_clean, fetched.name_hint.clone())
     };
+    let warning = fetched.warning.clone();
+    let errors = fetched.errors.clone();
 
-    let mut servers = fetched.servers;
-    for srv in &mut servers {
-        srv.subscription_id = Some(sub_id.clone());
-    }
-    let imported_count = servers.len();
-
-    let sub = Subscription {
-        id: sub_id,
-        name: resolved_name.clone(),
-        url: url.trim().to_string(),
-        via_tunnel,
-        user_agent: clean_ua,
-        upload: fetched.upload,
-        download: fetched.download,
-        total: fetched.total,
-        expire: fetched.expire,
-        update_interval_hours: fetched.update_interval_hours,
-        updated_at: Some(now_unix_secs()),
-    };
-
-    let (subs_view, servers_view, active_server_id) = {
+    let (
+        subs_view,
+        servers_view,
+        active_server_id,
+        resolved_name,
+        imported_count,
+        was_duplicate,
+        should_stop,
+    ) = {
         let mut guard = state
             .settings
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
+        let status = state.xray.status();
+        let prev_active_id = guard.active_server_id.clone();
         let mut updated = guard.clone();
-        updated.subscriptions.push(sub);
-        updated.servers.extend(servers);
+        let (final_name, final_count, deduped) = if let Some(existing_idx) = updated
+            .subscriptions
+            .iter()
+            .position(|s| s.url == url_clean)
+        {
+            if !custom_name.is_empty() {
+                updated.subscriptions[existing_idx].name = custom_name;
+            }
+            updated.subscriptions[existing_idx].via_tunnel = via_tunnel;
+            updated.subscriptions[existing_idx].user_agent = clean_ua;
+            let (n, c) = apply_subscription_refresh(&mut updated, existing_idx, fetched);
+            (n, c, true)
+        } else {
+            let sub_id = next_id("sub");
+            let mut servers = fetched.servers;
+            for srv in &mut servers {
+                srv.subscription_id = Some(sub_id.clone());
+            }
+            let count = servers.len();
+            let sub = Subscription {
+                id: sub_id,
+                name: resolved_name_fallback.clone(),
+                url: url_clean,
+                via_tunnel,
+                user_agent: clean_ua,
+                upload: fetched.upload,
+                download: fetched.download,
+                total: fetched.total,
+                expire: fetched.expire,
+                update_interval_hours: fetched.update_interval_hours,
+                updated_at: Some(now_unix_secs()),
+            };
+            updated.subscriptions.push(sub);
+            updated.servers.extend(servers);
+            (resolved_name_fallback, count, false)
+        };
         if updated.active_server_id.is_none() {
             updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
         }
         state.store.save(&updated)?;
         *guard = updated;
+        let connected_orphaned = status.connected
+            && status
+                .server_id
+                .as_deref()
+                .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+        let connecting_orphaned = state.xray.is_connecting()
+            && prev_active_id
+                .as_deref()
+                .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+        let orphaned = connected_orphaned || connecting_orphaned;
+        if orphaned {
+            state.xray.bump_generation();
+        }
         (
             guard
                 .subscriptions
@@ -197,7 +230,23 @@ pub async fn add_subscription(
                 .collect(),
             guard.servers.iter().map(ServerView::from).collect(),
             guard.active_server_id.clone(),
+            final_name,
+            final_count,
+            deduped,
+            orphaned,
         )
+    };
+
+    let connection = if should_stop {
+        let xray = Arc::clone(&state.xray);
+        let app_stop = app.clone();
+        Some(
+            tauri::async_runtime::spawn_blocking(move || xray.stop(Some(&app_stop)))
+                .await
+                .map_err(|e| format!("Ошибка остановки удалённого сервера: {e}"))??,
+        )
+    } else {
+        None
     };
 
     let st = state.xray.status();
@@ -210,7 +259,13 @@ pub async fn add_subscription(
     state.xray.push_log(
         Some(&app),
         "INFO",
-        format!("Подписка «{resolved_name}» добавлена ({imported_count} серверов)."),
+        if was_duplicate {
+            format!(
+                "Подписка «{resolved_name}» уже добавлена — обновлена ({imported_count} серверов)."
+            )
+        } else {
+            format!("Подписка «{resolved_name}» добавлена ({imported_count} серверов).")
+        },
     );
 
     Ok(SubscriptionMutationResponse {
@@ -218,9 +273,9 @@ pub async fn add_subscription(
         servers: servers_view,
         active_server_id,
         imported_count,
-        warning: fetched.warning,
-        errors: fetched.errors,
-        connection: None,
+        warning,
+        errors,
+        connection,
     })
 }
 
@@ -290,16 +345,25 @@ pub async fn refresh_subscription(
             .iter()
             .position(|s| s.id == id)
             .ok_or_else(|| "Подписка не найдена.".to_string())?;
+        let prev_active_id = guard.active_server_id.clone();
         let (_, imported_count) = apply_subscription_refresh(&mut updated, sub_idx, fetched);
 
         state.store.save(&updated)?;
         *guard = updated;
 
-        let orphaned = status.connected
+        let connected_orphaned = status.connected
             && status
                 .server_id
                 .as_deref()
                 .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+        let connecting_orphaned = state.xray.is_connecting()
+            && prev_active_id
+                .as_deref()
+                .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+        let orphaned = connected_orphaned || connecting_orphaned;
+        if orphaned {
+            state.xray.bump_generation();
+        }
         (
             guard
                 .subscriptions
@@ -401,13 +465,7 @@ pub async fn set_subscription_user_agent(
     ensure_writable(state.read_only)?;
     let store = Arc::clone(&state.store);
     let settings_arc = Arc::clone(&state.settings);
-    let clean_ua = user_agent
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(128)
-        .collect::<String>()
-        .trim()
-        .to_string();
+    let clean_ua = crate::xray::parser::clean_user_agent(&user_agent);
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut guard = settings_arc
@@ -450,6 +508,7 @@ pub async fn delete_subscription(
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
             let status = xray.status();
+            let prev_active_id = guard.active_server_id.clone();
             let mut updated = guard.clone();
             updated.subscriptions.retain(|s| s.id != id);
             updated
@@ -465,11 +524,19 @@ pub async fn delete_subscription(
             store.save(&updated)?;
             *guard = updated;
 
-            let orphaned = status.connected
+            let connected_orphaned = status.connected
                 && status
                     .server_id
                     .as_deref()
                     .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+            let connecting_orphaned = xray.is_connecting()
+                && prev_active_id
+                    .as_deref()
+                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+            let orphaned = connected_orphaned || connecting_orphaned;
+            if orphaned {
+                xray.bump_generation();
+            }
             (
                 guard
                     .subscriptions

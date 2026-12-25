@@ -47,6 +47,7 @@ const LogRow = memo(function LogRow({ entry, onAddDomainRule }: LogRowProps) {
         <span className="flex shrink-0 items-center gap-1 select-none">
           <button
             type="button"
+            aria-label={`Направить ${domain} через Proxy`}
             title={`Направить ${domain} через VPN (добавить в текущий пресет)`}
             onClick={() => onAddDomainRule(domain, 'proxy')}
             className="rounded border border-turq-border bg-turq-soft px-1.5 py-px text-[10px] font-medium text-turq-text cursor-pointer hover:brightness-110"
@@ -55,6 +56,7 @@ const LogRow = memo(function LogRow({ entry, onAddDomainRule }: LogRowProps) {
           </button>
           <button
             type="button"
+            aria-label={`Направить ${domain} напрямую (Direct)`}
             title={`Направить ${domain} напрямую (добавить в текущий пресет)`}
             onClick={() => onAddDomainRule(domain, 'direct')}
             className="rounded border border-border-strong bg-card px-1.5 py-px text-[10px] font-medium text-foreground cursor-pointer hover:bg-elevated"

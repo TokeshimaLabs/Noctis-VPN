@@ -288,7 +288,7 @@ export function RoutingView({
                         variant="ghost"
                         size="icon"
                         onClick={() => onEditRule(rule.id)}
-                        aria-label="Редактировать правило"
+                        aria-label={`Редактировать правило ${rule.name}`}
                       >
                         <Pencil />
                       </Button>
@@ -297,7 +297,7 @@ export function RoutingView({
                         size="icon"
                         disabled={idx === 0}
                         onClick={() => onMoveRule(rule.id, -1)}
-                        aria-label="Выше"
+                        aria-label={`Переместить правило ${rule.name} выше`}
                       >
                         <ArrowUp />
                       </Button>
@@ -306,7 +306,7 @@ export function RoutingView({
                         size="icon"
                         disabled={idx === activePreset.rules.length - 1}
                         onClick={() => onMoveRule(rule.id, 1)}
-                        aria-label="Ниже"
+                        aria-label={`Переместить правило ${rule.name} ниже`}
                       >
                         <ArrowDown />
                       </Button>
@@ -314,7 +314,7 @@ export function RoutingView({
                         variant="ghost"
                         size="icon"
                         onClick={() => onDeleteRule(rule.id)}
-                        aria-label="Удалить правило"
+                        aria-label={`Удалить правило ${rule.name}`}
                         className="text-muted-foreground hover:text-destructive"
                       >
                         <Trash2 />

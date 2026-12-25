@@ -6,18 +6,56 @@ use crate::{
         ensure_writable, now_unix_secs, subscriptions::apply_subscription_refresh,
         DeleteServerResponse, ImportResponse,
     },
-    routing::{get_or_load_geo_index, validate_preset_geo_tags},
-    store::{ServerView, Subscription, SubscriptionView},
+    routing::{get_or_load_geo_index, validate_preset_geo_tags, GeoIndex},
+    store::{
+        Preferences, RoutingPreset, ServerProfile, ServerView, Subscription, SubscriptionView,
+    },
     xray::{
         parser::{
             export_server_uri as build_server_uri, fetch_subscription, next_id, parse_import_text,
             split_import_input, subscription_display_host, subscription_name_from_url,
             ExportedServerUri, MAX_IMPORT_SUBSCRIPTIONS,
         },
-        runner::{probe_real_delays, ConnectionStatus},
+        runner::{probe_real_delays, ConnectionStatus, XrayManager},
     },
     AppState,
 };
+use std::path::Path;
+use std::sync::Mutex;
+
+/// Shared geo-index load + preset geo-tag check + `xray.start(...)` helper so every connect/switch
+/// path enforces the exact same validation before launching Xray.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_and_start_xray(
+    app: &AppHandle,
+    xray: &XrayManager,
+    geo_cache: &Mutex<Option<GeoIndex>>,
+    data_dir: &Path,
+    res_dir: Option<&Path>,
+    prefs: &Preferences,
+    server: &ServerProfile,
+    preset: &RoutingPreset,
+    expected_gen: Option<u64>,
+    stop_on_invalid_geo: bool,
+) -> Result<ConnectionStatus, String> {
+    let (_, geo_idx) = get_or_load_geo_index(geo_cache, data_dir, res_dir)?;
+    let issues = validate_preset_geo_tags(preset, &geo_idx);
+    if !issues.is_empty() {
+        let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
+        if stop_on_invalid_geo {
+            let _ = xray.stop(Some(app));
+            return Err(format!(
+                "Подключение остановлено: неизвестные geo-теги в пресете: {}.",
+                tags.join(", ")
+            ));
+        }
+        return Err(format!(
+            "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
+            tags.join(", ")
+        ));
+    }
+    xray.start(app, data_dir, res_dir, prefs, server, preset, expected_gen)
+}
 
 pub(crate) enum CasConnectOutcome {
     Connected,
@@ -68,36 +106,17 @@ pub(crate) fn connect_blocking_if_gen(
     };
 
     let res_dir = app.path().resource_dir().ok();
-    let geo_idx =
-        match get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref()) {
-            Ok((_, idx)) => idx,
-            Err(error) => {
-                return CasConnectOutcome::Failed {
-                    claimed_gen: Some(my_gen),
-                    error,
-                };
-            }
-        };
-    let issues = validate_preset_geo_tags(&preset, &geo_idx);
-    if !issues.is_empty() {
-        let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
-        return CasConnectOutcome::Failed {
-            claimed_gen: Some(my_gen),
-            error: format!(
-                "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
-                tags.join(", ")
-            ),
-        };
-    }
-
-    match state.xray.start(
+    match validate_and_start_xray(
         app,
+        &state.xray,
+        &state.geo_index,
         state.store.data_dir(),
         res_dir.as_deref(),
         &prefs,
         &server,
         &preset,
         Some(my_gen),
+        false,
     ) {
         Ok(_) => CasConnectOutcome::Connected,
         Err(error) => CasConnectOutcome::Failed {
@@ -141,25 +160,17 @@ pub(crate) fn connect_blocking(
     };
 
     let res_dir = app.path().resource_dir().ok();
-    let (_, geo_idx) =
-        get_or_load_geo_index(&state.geo_index, state.store.data_dir(), res_dir.as_deref())?;
-    let issues = validate_preset_geo_tags(&preset, &geo_idx);
-    if !issues.is_empty() {
-        let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
-        return Err(format!(
-            "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
-            tags.join(", ")
-        ));
-    }
-
-    state.xray.start(
+    validate_and_start_xray(
         app,
+        &state.xray,
+        &state.geo_index,
         state.store.data_dir(),
         res_dir.as_deref(),
         &prefs,
         &server,
         &preset,
         Some(my_gen),
+        false,
     )
 }
 
@@ -235,24 +246,17 @@ pub async fn select_server(
         };
 
         if let (Some(srv), Some(prefs), Some(preset)) = (reconnect_target, prefs, preset) {
-            let (_, geo_idx) =
-                get_or_load_geo_index(&geo_cache, store.data_dir(), res_dir.as_deref())?;
-            let issues = validate_preset_geo_tags(&preset, &geo_idx);
-            if !issues.is_empty() {
-                let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
-                return Err(format!(
-                    "Неизвестные geo-теги в активном пресете ({}): исправьте правила или обновите geo-базу.",
-                    tags.join(", ")
-                ));
-            }
-            return xray.start(
+            return validate_and_start_xray(
                 &app,
+                &xray,
+                &geo_cache,
                 store.data_dir(),
                 res_dir.as_deref(),
                 &prefs,
                 &srv,
                 &preset,
                 Some(my_gen),
+                false,
             );
         }
 
@@ -408,17 +412,26 @@ pub async fn import_configs(
                 }
             }
 
+            let prev_active_id = guard.active_server_id.clone();
             if updated.active_server_id.is_none() {
                 updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
             }
             store.save(&updated)?;
             *guard = updated;
 
-            let orphaned = status.connected
+            let connected_orphaned = status.connected
                 && status
                     .server_id
                     .as_deref()
                     .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+            let connecting_orphaned = xray.is_connecting()
+                && prev_active_id
+                    .as_deref()
+                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
+            let orphaned = connected_orphaned || connecting_orphaned;
+            if orphaned {
+                xray.bump_generation();
+            }
             (
                 guard.servers.iter().map(ServerView::from).collect(),
                 guard
@@ -481,6 +494,7 @@ pub async fn delete_server(
             let mut guard = settings_arc
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
+            let prev_active_id = guard.active_server_id.clone();
             let mut updated = guard.clone();
             updated.servers.retain(|s| s.id != id);
             if updated.active_server_id.as_deref() == Some(id.as_str()) {
@@ -490,11 +504,17 @@ pub async fn delete_server(
             *guard = updated;
 
             let status = xray.status();
-            let orphaned = status.connected
+            let connected_orphaned = status.connected
                 && status
                     .server_id
                     .as_deref()
                     .is_some_and(|sid| sid == id || !guard.servers.iter().any(|s| s.id == sid));
+            let connecting_orphaned =
+                xray.is_connecting() && prev_active_id.as_deref().is_some_and(|sid| sid == id);
+            let orphaned = connected_orphaned || connecting_orphaned;
+            if orphaned {
+                xray.bump_generation();
+            }
             (
                 guard.servers.iter().map(ServerView::from).collect(),
                 guard.active_server_id.clone(),
