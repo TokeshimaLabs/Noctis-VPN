@@ -2,7 +2,7 @@ use base64::{engine::general_purpose, Engine as _};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::atomic::{AtomicU64, Ordering},
@@ -15,6 +15,7 @@ use crate::store::ServerProfile;
 use crate::xray::config::sanitize_outbound_json;
 
 const MAX_IMPORT_BYTES: usize = 5 * 1024 * 1024;
+const MAX_IMPORT_SERVERS: usize = 2000;
 const MAX_SUBSCRIPTION_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_IMPORT_SUBSCRIPTIONS: usize = 10;
 const MAX_SUBSCRIPTION_REDIRECTS: usize = 5;
@@ -70,6 +71,7 @@ pub fn split_import_input(raw: &str) -> Result<SplitImportInput, String> {
     }
 
     let mut subscription_urls: Vec<String> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
     let mut remaining_lines: Vec<&str> = Vec::new();
     for line in trimmed.lines() {
         let line = line.trim();
@@ -83,7 +85,7 @@ pub fn split_import_input(raw: &str) -> Result<SplitImportInput, String> {
                 .get(..8)
                 .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
         if is_http {
-            if !subscription_urls.iter().any(|u| u == line) {
+            if seen_urls.insert(line.to_string()) {
                 subscription_urls.push(line.to_string());
             }
         } else {
@@ -183,9 +185,32 @@ pub fn parse_import_text(raw: &str) -> ParseBatchResult {
         trimmed
     };
 
-    const MAX_IMPORT_SERVERS: usize = 2000;
     const MAX_PARSE_ERRORS: usize = 50;
     let mut out = ParseBatchResult::default();
+    let has_clash_proxies_key = source
+        .lines()
+        .any(|l| l.starts_with("proxies:") || l.trim() == "proxies:");
+    let has_standalone_proxy_uri = source.lines().any(|l| {
+        let lt = l.trim_start();
+        lt.len() >= 5
+            && (lt
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("vless://"))
+                || lt
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("vmess://"))
+                || lt
+                    .get(..9)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("trojan://"))
+                || lt.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("ss://")))
+    });
+    if has_clash_proxies_key && !has_standalone_proxy_uri {
+        out.errors.push(
+            "Формат Clash YAML не поддерживается — вставьте ссылки vless:// / vmess:// / trojan:// / ss://, URL подписки или Xray JSON."
+                .to_string(),
+        );
+        return out;
+    }
     let mut suppressed_errors: usize = 0;
     let mut truncated_servers = false;
     for (idx, line) in source.lines().enumerate() {
@@ -262,50 +287,51 @@ fn format_uri_host(host: &str) -> String {
 }
 
 fn append_stream_query_params(stream: &Value, params: &mut Vec<(String, String)>) {
-    let network = stream
-        .get("network")
+    let network_raw = ci_field(stream, "network")
         .and_then(Value::as_str)
-        .unwrap_or("tcp");
-    let security = stream
-        .get("security")
+        .unwrap_or("tcp")
+        .to_ascii_lowercase();
+    let network = if network_raw == "raw" {
+        "tcp".to_string()
+    } else {
+        network_raw
+    };
+    let security = ci_field(stream, "security")
         .and_then(Value::as_str)
-        .unwrap_or("none");
+        .unwrap_or("none")
+        .to_ascii_lowercase();
 
-    params.push(("type".to_string(), network.to_string()));
-    params.push(("security".to_string(), security.to_string()));
+    params.push(("type".to_string(), network.clone()));
+    params.push(("security".to_string(), security.clone()));
 
-    match security {
+    match security.as_str() {
         "tls" => {
-            if let Some(tls) = stream.get("tlsSettings") {
-                if let Some(sni) = tls
-                    .get("serverName")
+            if let Some(tls) = ci_field(stream, "tlsSettings") {
+                if let Some(sni) = ci_field(tls, "serverName")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("sni".to_string(), sni.to_string()));
                 }
-                if let Some(fp) = tls
-                    .get("fingerprint")
+                if let Some(fp) = ci_field(tls, "fingerprint")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("fp".to_string(), fp.to_string()));
                 }
-                if let Some(alpn) = tls.get("alpn").and_then(Value::as_array) {
+                if let Some(alpn) = ci_field(tls, "alpn").and_then(Value::as_array) {
                     let vals: Vec<&str> = alpn.iter().filter_map(Value::as_str).collect();
                     if !vals.is_empty() {
                         params.push(("alpn".to_string(), vals.join(",")));
                     }
                 }
-                if let Some(pcs) = tls
-                    .get("pinnedPeerCertSha256")
+                if let Some(pcs) = ci_field(tls, "pinnedPeerCertSha256")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("pcs".to_string(), pcs.to_string()));
                 }
-                if let Some(vcn) = tls
-                    .get("verifyPeerCertByName")
+                if let Some(vcn) = ci_field(tls, "verifyPeerCertByName")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
@@ -314,60 +340,60 @@ fn append_stream_query_params(stream: &Value, params: &mut Vec<(String, String)>
             }
         }
         "reality" => {
-            if let Some(r) = stream.get("realitySettings") {
-                if let Some(sni) = r
-                    .get("serverName")
+            if let Some(r) = ci_field(stream, "realitySettings") {
+                if let Some(sni) = ci_field(r, "serverName")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("sni".to_string(), sni.to_string()));
                 }
-                if let Some(fp) = r
-                    .get("fingerprint")
+                if let Some(fp) = ci_field(r, "fingerprint")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("fp".to_string(), fp.to_string()));
                 }
-                if let Some(pbk) = r
-                    .get("publicKey")
+                if let Some(pbk) = ci_field(r, "publicKey")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("pbk".to_string(), pbk.to_string()));
                 }
-                if let Some(sid) = r
-                    .get("shortId")
+                if let Some(sid) = ci_field(r, "shortId")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("sid".to_string(), sid.to_string()));
                 }
-                if let Some(spx) = r
-                    .get("spiderX")
+                if let Some(spx) = ci_field(r, "spiderX")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("spx".to_string(), spx.to_string()));
+                }
+                if let Some(pqv) = ci_field(r, "mldsa65Verify")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    params.push(("pqv".to_string(), pqv.to_string()));
                 }
             }
         }
         _ => {}
     }
 
-    match network {
+    match network.as_str() {
         "ws" => {
-            if let Some(ws) = stream.get("wsSettings") {
-                if let Some(path) = ws
-                    .get("path")
+            if let Some(ws) = ci_field(stream, "wsSettings") {
+                if let Some(path) = ci_field(ws, "path")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("path".to_string(), path.to_string()));
                 }
-                if let Some(host) = ws
-                    .pointer("/headers/Host")
-                    .or_else(|| ws.get("host"))
+                if let Some(host) = ci_field(ws, "headers")
+                    .and_then(|h| ci_field(h, "host"))
+                    .or_else(|| ci_field(ws, "host"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
@@ -376,44 +402,39 @@ fn append_stream_query_params(stream: &Value, params: &mut Vec<(String, String)>
             }
         }
         "grpc" => {
-            if let Some(grpc) = stream.get("grpcSettings") {
-                if let Some(sn) = grpc
-                    .get("serviceName")
+            if let Some(grpc) = ci_field(stream, "grpcSettings") {
+                if let Some(sn) = ci_field(grpc, "serviceName")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("serviceName".to_string(), sn.to_string()));
                 }
-                if let Some(auth) = grpc
-                    .get("authority")
+                if let Some(auth) = ci_field(grpc, "authority")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("authority".to_string(), auth.to_string()));
                 }
-                if grpc.get("multiMode").and_then(Value::as_bool) == Some(true) {
+                if ci_field(grpc, "multiMode").and_then(Value::as_bool) == Some(true) {
                     params.push(("mode".to_string(), "multi".to_string()));
                 }
             }
         }
         "xhttp" => {
-            if let Some(xh) = stream.get("xhttpSettings") {
-                if let Some(path) = xh
-                    .get("path")
+            if let Some(xh) = ci_field(stream, "xhttpSettings") {
+                if let Some(path) = ci_field(xh, "path")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("path".to_string(), path.to_string()));
                 }
-                if let Some(host) = xh
-                    .get("host")
+                if let Some(host) = ci_field(xh, "host")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("host".to_string(), host.to_string()));
                 }
-                if let Some(mode) = xh
-                    .get("mode")
+                if let Some(mode) = ci_field(xh, "mode")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
@@ -422,16 +443,14 @@ fn append_stream_query_params(stream: &Value, params: &mut Vec<(String, String)>
             }
         }
         "httpupgrade" => {
-            if let Some(hu) = stream.get("httpupgradeSettings") {
-                if let Some(path) = hu
-                    .get("path")
+            if let Some(hu) = ci_field(stream, "httpupgradeSettings") {
+                if let Some(path) = ci_field(hu, "path")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
                     params.push(("path".to_string(), path.to_string()));
                 }
-                if let Some(host) = hu
-                    .get("host")
+                if let Some(host) = ci_field(hu, "host")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
@@ -475,43 +494,54 @@ pub fn export_server_uri(profile: &ServerProfile) -> Result<ExportedServerUri, S
     })
 }
 
+fn ci_field<'a>(val: &'a Value, name: &str) -> Option<&'a Value> {
+    val.as_object()
+        .and_then(|obj| crate::xray::config::get_ci(obj, name))
+}
+
 fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
     let outbound = &profile.outbound;
-    let proto = outbound
-        .get("protocol")
+    let proto = ci_field(outbound, "protocol")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    let stream = outbound
-        .get("streamSettings")
+    let stream = ci_field(outbound, "streamSettings")
         .cloned()
         .unwrap_or_else(|| json!({}));
     let frag = encode_percent(&profile.name);
 
     match proto.as_str() {
         "vless" => {
-            let vnext = outbound
-                .pointer("/settings/vnext/0")
-                .ok_or("missing vnext")?;
-            let user = vnext.pointer("/users/0").ok_or("missing user")?;
-            let id = user.get("id").and_then(Value::as_str).unwrap_or("");
-            let addr = vnext
-                .get("address")
+            let settings = ci_field(outbound, "settings").ok_or("missing settings")?;
+            let (host_obj, user_obj) = if let Some(vnext) = ci_field(settings, "vnext")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                let u = ci_field(vnext, "users")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .ok_or("missing user")?;
+                (vnext, u)
+            } else {
+                (settings, settings)
+            };
+            let id = ci_field(user_obj, "id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let addr = ci_field(host_obj, "address")
                 .and_then(Value::as_str)
                 .unwrap_or(&profile.address);
-            let port = vnext
-                .get("port")
+            let port = ci_field(host_obj, "port")
                 .and_then(Value::as_u64)
-                .map(|p| p as u16)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
                 .unwrap_or(profile.port);
             let mut params = Vec::new();
-            let enc = user
-                .get("encryption")
+            let enc = ci_field(user_obj, "encryption")
                 .and_then(Value::as_str)
                 .unwrap_or("none");
             params.push(("encryption".to_string(), enc.to_string()));
-            if let Some(flow) = user
-                .get("flow")
+            if let Some(flow) = ci_field(user_obj, "flow")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
@@ -530,18 +560,21 @@ fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
             ))
         }
         "trojan" => {
-            let srv = outbound
-                .pointer("/settings/servers/0")
-                .ok_or("missing server")?;
-            let pass = srv.get("password").and_then(Value::as_str).unwrap_or("");
-            let addr = srv
-                .get("address")
+            let settings = ci_field(outbound, "settings").ok_or("missing settings")?;
+            let srv = ci_field(settings, "servers")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .unwrap_or(settings);
+            let pass = ci_field(srv, "password")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let addr = ci_field(srv, "address")
                 .and_then(Value::as_str)
                 .unwrap_or(&profile.address);
-            let port = srv
-                .get("port")
+            let port = ci_field(srv, "port")
                 .and_then(Value::as_u64)
-                .map(|p| p as u16)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
                 .unwrap_or(profile.port);
             let mut params = Vec::new();
             append_stream_query_params(&stream, &mut params);
@@ -557,75 +590,98 @@ fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
             ))
         }
         "vmess" => {
-            let vnext = outbound
-                .pointer("/settings/vnext/0")
-                .ok_or("missing vnext")?;
-            let user = vnext.pointer("/users/0").ok_or("missing user")?;
-            let addr = vnext
-                .get("address")
+            let settings = ci_field(outbound, "settings").ok_or("missing settings")?;
+            let (host_obj, user) = if let Some(vnext) = ci_field(settings, "vnext")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                let u = ci_field(vnext, "users")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .ok_or("missing user")?;
+                (vnext, u)
+            } else {
+                (settings, settings)
+            };
+            let addr = ci_field(host_obj, "address")
                 .and_then(Value::as_str)
                 .unwrap_or(&profile.address);
-            let port = vnext
-                .get("port")
+            let port = ci_field(host_obj, "port")
                 .and_then(Value::as_u64)
-                .map(|p| p as u16)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
                 .unwrap_or(profile.port);
-            let net_raw = stream
-                .get("network")
+            let net_raw = ci_field(&stream, "network")
                 .and_then(Value::as_str)
-                .unwrap_or("tcp");
-            let net = if net_raw == "raw" { "tcp" } else { net_raw };
-            let tls = stream.get("security").and_then(Value::as_str).unwrap_or("");
-            let sni = stream
-                .pointer("/tlsSettings/serverName")
+                .unwrap_or("tcp")
+                .to_ascii_lowercase();
+            let net = if net_raw == "raw" {
+                "tcp"
+            } else {
+                net_raw.as_str()
+            };
+            let tls = ci_field(&stream, "security")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let tls_obj = ci_field(&stream, "tlsSettings");
+            let sni = tls_obj
+                .and_then(|t| ci_field(t, "serverName"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let fp = stream
-                .pointer("/tlsSettings/fingerprint")
+            let fp = tls_obj
+                .and_then(|t| ci_field(t, "fingerprint"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let (host, path) = match net_raw {
-                "ws" => (
-                    stream
-                        .pointer("/wsSettings/headers/Host")
-                        .or_else(|| stream.pointer("/wsSettings/host"))
+            let (host, path) = match net_raw.as_str() {
+                "ws" => {
+                    let ws = ci_field(&stream, "wsSettings");
+                    (
+                        ws.and_then(|w| {
+                            ci_field(w, "headers")
+                                .and_then(|h| ci_field(h, "host"))
+                                .or_else(|| ci_field(w, "host"))
+                        })
                         .and_then(Value::as_str)
                         .unwrap_or(""),
-                    stream
-                        .pointer("/wsSettings/path")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                ),
-                "grpc" => (
-                    stream
-                        .pointer("/grpcSettings/authority")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    stream
-                        .pointer("/grpcSettings/serviceName")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                ),
-                "httpupgrade" => (
-                    stream
-                        .pointer("/httpupgradeSettings/host")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    stream
-                        .pointer("/httpupgradeSettings/path")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                ),
-                "xhttp" => (
-                    stream
-                        .pointer("/xhttpSettings/host")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    stream
-                        .pointer("/xhttpSettings/path")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                ),
+                        ws.and_then(|w| ci_field(w, "path"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+                }
+                "grpc" => {
+                    let g = ci_field(&stream, "grpcSettings");
+                    (
+                        g.and_then(|o| ci_field(o, "authority"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        g.and_then(|o| ci_field(o, "serviceName"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+                }
+                "httpupgrade" => {
+                    let hu = ci_field(&stream, "httpupgradeSettings");
+                    (
+                        hu.and_then(|o| ci_field(o, "host"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        hu.and_then(|o| ci_field(o, "path"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+                }
+                "xhttp" => {
+                    let xh = ci_field(&stream, "xhttpSettings");
+                    (
+                        xh.and_then(|o| ci_field(o, "host"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        xh.and_then(|o| ci_field(o, "path"))
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+                }
                 _ => ("", ""),
             };
             let vmess_obj = json!({
@@ -633,9 +689,9 @@ fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
                 "ps": profile.name,
                 "add": addr,
                 "port": port.to_string(),
-                "id": user.get("id").and_then(Value::as_str).unwrap_or(""),
-                "aid": user.get("alterId").and_then(Value::as_u64).unwrap_or(0).to_string(),
-                "scy": user.get("security").and_then(Value::as_str).unwrap_or("auto"),
+                "id": ci_field(user, "id").and_then(Value::as_str).unwrap_or(""),
+                "aid": ci_field(user, "alterId").and_then(Value::as_u64).unwrap_or(0).to_string(),
+                "scy": ci_field(user, "security").and_then(Value::as_str).unwrap_or("auto"),
                 "net": net,
                 "type": "none",
                 "host": host,
@@ -648,19 +704,24 @@ fn reconstruct_server_uri(profile: &ServerProfile) -> Result<String, String> {
             Ok(format!("vmess://{encoded}"))
         }
         "shadowsocks" => {
-            let srv = outbound
-                .pointer("/settings/servers/0")
-                .ok_or("missing server")?;
-            let method = srv.get("method").and_then(Value::as_str).unwrap_or("");
-            let pass = srv.get("password").and_then(Value::as_str).unwrap_or("");
-            let addr = srv
-                .get("address")
+            let settings = ci_field(outbound, "settings").ok_or("missing settings")?;
+            let srv = ci_field(settings, "servers")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .unwrap_or(settings);
+            let method = ci_field(srv, "method")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let pass = ci_field(srv, "password")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let addr = ci_field(srv, "address")
                 .and_then(Value::as_str)
                 .unwrap_or(&profile.address);
-            let port = srv
-                .get("port")
+            let port = ci_field(srv, "port")
                 .and_then(Value::as_u64)
-                .map(|p| p as u16)
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
                 .unwrap_or(profile.port);
             let userinfo = if method.to_ascii_lowercase().starts_with("2022-") {
                 format!("{}:{}", encode_percent(method), encode_percent(pass))
@@ -825,6 +886,16 @@ fn build_stream_settings(
                     Value::String(vcn.trim().to_string()),
                 );
             }
+            if let Some(ech) = q
+                .get("ech")
+                .or_else(|| q.get("echconfiglist"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                tls.insert(
+                    "echConfigList".to_string(),
+                    Value::String(ech.trim().to_string()),
+                );
+            }
             stream.insert("tlsSettings".to_string(), Value::Object(tls));
         }
         "reality" => {
@@ -858,6 +929,16 @@ fn build_stream_settings(
                 .filter(|s| !s.trim().is_empty())
             {
                 reality.insert("spiderX".to_string(), Value::String(spx.trim().to_string()));
+            }
+            if let Some(pqv) = q
+                .get("pqv")
+                .or_else(|| q.get("mldsa65verify"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                reality.insert(
+                    "mldsa65Verify".to_string(),
+                    Value::String(pqv.trim().to_string()),
+                );
             }
             stream.insert("realitySettings".to_string(), Value::Object(reality));
         }
@@ -913,7 +994,50 @@ fn build_stream_settings(
             if let Some(mode) = q.get("mode").filter(|s| !s.trim().is_empty()) {
                 xhttp.insert("mode".to_string(), Value::String(mode.trim().to_string()));
             }
+            if let Some(extra_raw) = q.get("extra").filter(|s| !s.trim().is_empty()) {
+                let extra_val: Value = serde_json::from_str(extra_raw.trim())
+                    .map_err(|e| format!("Некорректный JSON в параметре XHTTP extra=: {e}"))?;
+                if !extra_val.is_object() {
+                    return Err("Параметр XHTTP extra= должен быть JSON-объектом.".to_string());
+                }
+                xhttp.insert("extra".to_string(), extra_val);
+            }
             stream.insert("xhttpSettings".to_string(), Value::Object(xhttp));
+        }
+        "raw" => {
+            if q.get("headertype")
+                .is_some_and(|h| h.trim().eq_ignore_ascii_case("http"))
+            {
+                let mut req = Map::new();
+                if let Some(path) = q.get("path").filter(|s| !s.trim().is_empty()) {
+                    let paths: Vec<Value> = path
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string()))
+                        .collect();
+                    if !paths.is_empty() {
+                        req.insert("path".to_string(), Value::Array(paths));
+                    }
+                }
+                if let Some(host) = q.get("host").filter(|s| !s.trim().is_empty()) {
+                    let hosts: Vec<Value> = host
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string()))
+                        .collect();
+                    if !hosts.is_empty() {
+                        req.insert("headers".to_string(), json!({ "Host": hosts }));
+                    }
+                }
+                let mut header = Map::new();
+                header.insert("type".to_string(), Value::String("http".to_string()));
+                if !req.is_empty() {
+                    header.insert("request".to_string(), Value::Object(req));
+                }
+                stream.insert("rawSettings".to_string(), json!({ "header": header }));
+            }
         }
         "httpupgrade" => {
             let mut hu = Map::new();
@@ -959,23 +1083,19 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
         .filter(|s| !s.trim().is_empty())
         .cloned()
         .unwrap_or_else(|| "none".to_string());
-    let mut user = json!({
+    let mut settings = json!({
+        "address": address,
+        "port": port,
         "id": uuid,
         "encryption": encryption,
     });
     if let Some(flow) = q.get("flow").filter(|s| !s.trim().is_empty()) {
-        user["flow"] = Value::String(flow.trim().to_string());
+        settings["flow"] = Value::String(flow.trim().to_string());
     }
 
     let outbound = json!({
         "protocol": "vless",
-        "settings": {
-            "vnext": [{
-                "address": address,
-                "port": port,
-                "users": [user]
-            }]
-        },
+        "settings": settings,
         "streamSettings": stream_settings
     });
 
@@ -1026,11 +1146,9 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
     let outbound = json!({
         "protocol": "trojan",
         "settings": {
-            "servers": [{
-                "address": address,
-                "port": port,
-                "password": password
-            }]
+            "address": address,
+            "port": port,
+            "password": password
         },
         "streamSettings": stream_settings
     });
@@ -1120,6 +1238,14 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
                 }
             }
         }
+        if let Some(ht) = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        {
+            q.insert("headertype".to_string(), ht.to_string());
+        }
         if obj
             .get("skip-cert-verify")
             .and_then(Value::as_bool)
@@ -1135,14 +1261,10 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
         let outbound = json!({
             "protocol": "vmess",
             "settings": {
-                "vnext": [{
-                    "address": address,
-                    "port": port,
-                    "users": [{
-                        "id": uuid,
-                        "security": security_cipher
-                    }]
-                }]
+                "address": address,
+                "port": port,
+                "id": uuid,
+                "security": security_cipher
             },
             "streamSettings": stream_settings
         });
@@ -1201,14 +1323,10 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
     let outbound = json!({
         "protocol": "vmess",
         "settings": {
-            "vnext": [{
-                "address": address,
-                "port": port,
-                "users": [{
-                    "id": uuid,
-                    "security": cipher
-                }]
-            }]
+            "address": address,
+            "port": port,
+            "id": uuid,
+            "security": cipher
         },
         "streamSettings": stream_settings
     });
@@ -1302,6 +1420,11 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
     if method.trim().is_empty() || password.is_empty() {
         return Err("В ss:// не указан метод шифрования или пароль.".to_string());
     }
+    if !is_supported_ss_cipher(&method) {
+        return Err(format!(
+            "Метод шифрования Shadowsocks «{method}» не поддерживается ядром Xray-core (используйте AEAD или SS2022)."
+        ));
+    }
 
     let sec_badge = if method.to_ascii_lowercase().starts_with("2022-") {
         "SS2022"
@@ -1312,12 +1435,10 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
     let outbound = json!({
         "protocol": "shadowsocks",
         "settings": {
-            "servers": [{
-                "address": address,
-                "port": port,
-                "method": method,
-                "password": password
-            }]
+            "address": address,
+            "port": port,
+            "method": method,
+            "password": password
         }
     });
 
@@ -1341,6 +1462,25 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
     })
 }
 
+fn is_supported_ss_cipher(method: &str) -> bool {
+    matches!(
+        method.trim().to_ascii_lowercase().as_str(),
+        "2022-blake3-aes-128-gcm"
+            | "2022-blake3-aes-256-gcm"
+            | "2022-blake3-chacha20-poly1305"
+            | "aes-128-gcm"
+            | "aes-256-gcm"
+            | "aead_aes_128_gcm"
+            | "aead_aes_256_gcm"
+            | "chacha20-poly1305"
+            | "chacha20-ietf-poly1305"
+            | "aead_chacha20_poly1305"
+            | "xchacha20-poly1305"
+            | "xchacha20-ietf-poly1305"
+            | "aead_xchacha20_poly1305"
+    )
+}
+
 fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
     let trimmed = hostport.trim().trim_end_matches('/');
     // Use a non-special scheme (`ss://`) so `url::Url` never strips default port `:80`/`:443`.
@@ -1361,17 +1501,28 @@ fn parse_xray_json(raw: &str) -> ParseBatchResult {
         }
     };
 
-    let candidates: Vec<&Value> =
-        if let Some(arr) = value.get("outbounds").and_then(Value::as_array) {
-            arr.iter().collect()
-        } else if let Some(arr) = value.as_array() {
-            arr.iter().collect()
-        } else {
-            vec![&value]
-        };
+    let mut candidates: Vec<&Value> = Vec::new();
+    if let Some(arr) = ci_field(&value, "outbounds").and_then(Value::as_array) {
+        candidates.extend(arr.iter());
+    } else if let Some(arr) = value.as_array() {
+        for elem in arr {
+            if let Some(nested) = ci_field(elem, "outbounds").and_then(Value::as_array) {
+                candidates.extend(nested.iter());
+            } else {
+                candidates.push(elem);
+            }
+        }
+    } else {
+        candidates.push(&value);
+    }
 
+    let mut looks_like_singbox = false;
+    let mut truncated_servers = false;
     for item in candidates {
-        let Some(proto) = item.get("protocol").and_then(Value::as_str) else {
+        let Some(proto) = ci_field(item, "protocol").and_then(Value::as_str) else {
+            if ci_field(item, "type").and_then(Value::as_str).is_some() {
+                looks_like_singbox = true;
+            }
             continue;
         };
         let proto_lower = proto.to_ascii_lowercase();
@@ -1381,47 +1532,81 @@ fn parse_xray_json(raw: &str) -> ParseBatchResult {
         ) {
             continue;
         }
+        if res.servers.len() >= MAX_IMPORT_SERVERS {
+            truncated_servers = true;
+            break;
+        }
         match server_from_outbound_json(item, &proto_lower) {
             Ok(srv) => res.servers.push(srv),
-            Err(err) => res.errors.push(err),
+            Err(err) => {
+                if res.errors.len() < 50 {
+                    res.errors.push(err);
+                }
+            }
         }
+    }
+    if truncated_servers {
+        res.errors.push(format!(
+            "Превышен лимит импорта ({MAX_IMPORT_SERVERS} серверов) — остальные outbounds пропущены."
+        ));
     }
 
     if res.servers.is_empty() && res.errors.is_empty() {
-        res.errors.push(
-            "В JSON не найдено прокси-outbounds (vless, vmess, trojan, shadowsocks).".to_string(),
-        );
+        if looks_like_singbox {
+            res.errors.push(
+                "Формат sing-box JSON не поддерживается — используйте Xray JSON или ссылки vless:// / vmess:// / trojan:// / ss://."
+                    .to_string(),
+            );
+        } else {
+            res.errors.push(
+                "В JSON не найдено прокси-outbounds (vless, vmess, trojan, shadowsocks)."
+                    .to_string(),
+            );
+        }
     }
     res
 }
 
 fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerProfile, String> {
+    if crate::xray::config::has_duplicate_ci_keys(item) {
+        return Err(
+            "JSON outbound содержит дублирующиеся ключи в разном регистре и отклонён.".to_string(),
+        );
+    }
+    let settings = ci_field(item, "settings")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| format!("В JSON outbound {proto_lower} отсутствует объект settings."))?;
+
     let (protocol_label, address, port, default_sec) = match proto_lower {
         "vless" | "vmess" => {
-            let vnext = item.pointer("/settings/vnext/0").ok_or_else(|| {
-                format!("В JSON outbound {proto_lower} отсутствует settings.vnext[0].")
-            })?;
-            let addr = vnext
-                .get("address")
+            let (host_obj, user_obj) = if let Some(vnext) = ci_field(settings, "vnext")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+            {
+                let u = ci_field(vnext, "users")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .unwrap_or(vnext);
+                (vnext, u)
+            } else {
+                (settings, settings)
+            };
+            let addr = ci_field(host_obj, "address")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Отсутствует address в settings.vnext[0].".to_string())?
+                .ok_or_else(|| format!("В JSON outbound {proto_lower} отсутствует address."))?
                 .to_string();
-            let port = vnext
-                .get("port")
+            let port = ci_field(host_obj, "port")
                 .and_then(Value::as_u64)
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0)
-                .ok_or_else(|| "Некорректный port в settings.vnext[0].".to_string())?;
-            let has_user_id = vnext
-                .pointer("/users/0/id")
+                .ok_or_else(|| format!("В JSON outbound {proto_lower} некорректный port."))?;
+            let has_user_id = ci_field(user_obj, "id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
             if !has_user_id {
-                return Err(format!(
-                    "В JSON outbound {proto_lower} отсутствует settings.vnext[0].users[0].id."
-                ));
+                return Err(format!("В JSON outbound {proto_lower} отсутствует id."));
             }
             let label = if proto_lower == "vless" {
                 "VLESS"
@@ -1431,43 +1616,42 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
             (label, addr, port, "NONE")
         }
         "trojan" | "shadowsocks" => {
-            let srv = item.pointer("/settings/servers/0").ok_or_else(|| {
-                format!("В JSON outbound {proto_lower} отсутствует settings.servers[0].")
-            })?;
-            let addr = srv
-                .get("address")
+            let srv = ci_field(settings, "servers")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .unwrap_or(settings);
+            let addr = ci_field(srv, "address")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Отсутствует address в settings.servers[0].".to_string())?
+                .ok_or_else(|| format!("В JSON outbound {proto_lower} отсутствует address."))?
                 .to_string();
-            let port = srv
-                .get("port")
+            let port = ci_field(srv, "port")
                 .and_then(Value::as_u64)
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0)
-                .ok_or_else(|| "Некорректный port в settings.servers[0].".to_string())?;
-            let has_password = srv
-                .get("password")
+                .ok_or_else(|| format!("В JSON outbound {proto_lower} некорректный port."))?;
+            let has_password = ci_field(srv, "password")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty());
             if !has_password {
                 return Err(format!(
-                    "В JSON outbound {proto_lower} отсутствует password в settings.servers[0]."
+                    "В JSON outbound {proto_lower} отсутствует password."
                 ));
             }
             let (label, sec) = if proto_lower == "trojan" {
                 ("Trojan", "TLS")
             } else {
-                let method = srv
-                    .get("method")
+                let method = ci_field(srv, "method")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        "В JSON outbound shadowsocks отсутствует method в settings.servers[0]."
-                            .to_string()
-                    })?;
+                    .ok_or_else(|| "В JSON outbound shadowsocks отсутствует method.".to_string())?;
+                if !is_supported_ss_cipher(method) {
+                    return Err(format!(
+                        "Метод шифрования Shadowsocks «{method}» не поддерживается ядром Xray-core."
+                    ));
+                }
                 let badge = if method.to_ascii_lowercase().starts_with("2022-") {
                     "SS2022"
                 } else {
@@ -1484,8 +1668,9 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         }
     };
 
-    let sec = item
-        .pointer("/streamSettings/security")
+    let stream = ci_field(item, "streamSettings");
+    let sec = stream
+        .and_then(|s| ci_field(s, "security"))
         .and_then(Value::as_str)
         .map(|s| match s.to_ascii_lowercase().as_str() {
             "reality" => "REALITY",
@@ -1494,8 +1679,8 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         })
         .unwrap_or(default_sec);
 
-    let transport = item
-        .pointer("/streamSettings/network")
+    let transport = stream
+        .and_then(|s| ci_field(s, "network"))
         .and_then(Value::as_str)
         .map(|n| match n.to_ascii_lowercase().as_str() {
             "ws" | "websocket" => "WS",
@@ -1506,20 +1691,21 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         })
         .unwrap_or("TCP");
 
-    let name = item
-        .get("tag")
+    let name = ci_field(item, "tag")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("proxy"))
         .map(str::to_string)
         .unwrap_or_else(|| format!("{address}:{port}"));
 
-    let allow_insecure = item
-        .pointer("/streamSettings/tlsSettings/allowInsecure")
+    let allow_insecure = stream
+        .and_then(|s| ci_field(s, "tlsSettings"))
+        .and_then(|t| ci_field(t, "allowInsecure"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut cleaned_outbound = item.clone();
     if let Some(obj) = cleaned_outbound.as_object_mut() {
         sanitize_outbound_json(obj);
+        crate::xray::config::flatten_outbound_settings(obj);
     }
 
     Ok(ServerProfile {
@@ -1711,6 +1897,7 @@ fn sanitize_user_agent(raw: Option<&str>) -> String {
 struct SsrfSafeResolver {
     inner: ureq::unversioned::resolver::DefaultResolver,
     allow_private: bool,
+    allowed_proxy_host: Option<String>,
     allow_fakeip: bool,
 }
 
@@ -1722,7 +1909,11 @@ impl ureq::unversioned::resolver::Resolver for SsrfSafeResolver {
         timeout: ureq::unversioned::transport::NextTimeout,
     ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         let resolved = self.inner.resolve(uri, config, timeout)?;
-        if self.allow_private {
+        let is_local_proxy_hop = self
+            .allowed_proxy_host
+            .as_deref()
+            .is_some_and(|ph| uri.host().is_some_and(|h| h.eq_ignore_ascii_case(ph)));
+        if self.allow_private || is_local_proxy_hop {
             return Ok(resolved);
         }
         let mut filtered = self.empty();
@@ -1763,16 +1954,24 @@ pub fn fetch_subscription(
         let proxy = ureq::Proxy::new(proxy_url)
             .map_err(|e| format!("Не удалось настроить SOCKS5 для подписки: {e}"))?;
         cfg = cfg.proxy(Some(proxy));
+    } else {
+        cfg = cfg.proxy(None);
     }
 
+    let allowed_proxy_host = socks_proxy_url
+        .and_then(|u| Url::parse(u).ok())
+        .and_then(|u| u.host_str().map(str::to_string));
+
     // Validate resolved IPs right at connection time (blocks DNS rebinding and private ranges;
-    // permits 198.18.0.0/15 only when Noctis's own TUN+FakeIP session is active).
+    // permits 198.18.0.0/15 only when Noctis's own TUN+FakeIP session is active, and permits
+    // loopback ONLY for the local SOCKS5 proxy host itself).
     let agent = ureq::Agent::with_parts(
         cfg.build(),
         ureq::unversioned::transport::DefaultConnector::default(),
         SsrfSafeResolver {
             inner: ureq::unversioned::resolver::DefaultResolver::default(),
-            allow_private: socks_proxy_url.is_some() || initial_is_local,
+            allow_private: initial_is_local,
+            allowed_proxy_host,
             allow_fakeip,
         },
     );
@@ -1891,7 +2090,7 @@ mod tests {
         assert_eq!(srv.security, "REALITY");
         assert_eq!(srv.transport, "TCP");
         assert_eq!(
-            srv.outbound.pointer("/settings/vnext/0/users/0/flow"),
+            srv.outbound.pointer("/settings/flow"),
             Some(&Value::String("xtls-rprx-vision".to_string()))
         );
         assert_eq!(
@@ -2169,7 +2368,7 @@ trojan://pass@5.6.7.8:443#Node2
         // Trojan password containing `:` must not be truncated.
         let tr = parse_single_uri("trojan://user:p%3Ass@edge.example.com:443?security=tls&sni=edge.example.com&pcs=deadbeef&vcn=edge.example.com&allowInsecure=1#TrColon").unwrap();
         assert_eq!(
-            tr.outbound.pointer("/settings/servers/0/password"),
+            tr.outbound.pointer("/settings/password"),
             Some(&json!("user:p:ss"))
         );
         assert!(tr.allow_insecure);
@@ -2199,11 +2398,11 @@ trojan://pass@5.6.7.8:443#Node2
         let ss = parse_single_uri("Ss://YWVzLTI1Ni1nY206cGFzcw%3D%3D@ss.example.com:8388#SSPad")
             .unwrap();
         assert_eq!(
-            ss.outbound.pointer("/settings/servers/0/method"),
+            ss.outbound.pointer("/settings/method"),
             Some(&json!("aes-256-gcm"))
         );
         assert_eq!(
-            ss.outbound.pointer("/settings/servers/0/password"),
+            ss.outbound.pointer("/settings/password"),
             Some(&json!("pass"))
         );
 
@@ -2264,5 +2463,108 @@ trojan://pass@5.6.7.8:443#Node2
         assert!(batch_noisy.servers.is_empty());
         assert_eq!(batch_noisy.errors.len(), 51);
         assert!(batch_noisy.errors.last().unwrap().contains("150"));
+    }
+
+    #[test]
+    fn imports_and_exports_both_flat_and_legacy_nested_outbounds() {
+        let mixed_json = r#"{
+            "outbounds": [
+                { "tag": "FlatVLESS", "protocol": "vless", "settings": { "address": "v1.example.com", "port": 443, "id": "11111111-1111-1111-1111-111111111111", "encryption": "none", "flow": "xtls-rprx-vision" }, "streamSettings": { "network": "tcp", "security": "tls" } },
+                { "tag": "FlatVMess", "protocol": "vmess", "settings": { "address": "v2.example.com", "port": 443, "id": "22222222-2222-2222-2222-222222222222", "security": "auto" }, "streamSettings": { "network": "ws", "security": "tls", "wsSettings": { "path": "/ws", "host": "v2.example.com" } } },
+                { "tag": "FlatTrojan", "protocol": "trojan", "settings": { "address": "t1.example.com", "port": 443, "password": "pw1" }, "streamSettings": { "network": "tcp", "security": "tls" } },
+                { "tag": "FlatSS", "protocol": "shadowsocks", "settings": { "address": "s1.example.com", "port": 8388, "method": "aes-256-gcm", "password": "pw2" } },
+                { "tag": "LegacyVLESS", "protocol": "vless", "settings": { "vnext": [{ "address": "old.example.com", "port": 443, "users": [{ "id": "33333333-3333-3333-3333-333333333333", "encryption": "none" }] }] }, "streamSettings": { "network": "tcp", "security": "tls" } }
+            ]
+        }"#;
+        let batch = parse_import_text(mixed_json);
+        assert!(batch.errors.is_empty(), "errors: {:?}", batch.errors);
+        assert_eq!(batch.servers.len(), 5);
+        for srv in &batch.servers {
+            assert!(srv.outbound.pointer("/settings/vnext").is_none());
+            assert!(srv.outbound.pointer("/settings/servers").is_none());
+            let exported = export_server_uri(srv).expect("export flat server URI");
+            assert!(!exported.uri.is_empty());
+        }
+
+        // Legacy pre-0.4.7 ServerProfile stored in settings.json still exports cleanly.
+        let legacy_stored = ServerProfile {
+            id: "old".into(),
+            name: "Old Stored".into(),
+            protocol: "Trojan".into(),
+            security: "TLS".into(),
+            transport: "TCP".into(),
+            address: "legacy.example.com".into(),
+            port: 443,
+            ping_ms: None,
+            subscription_id: None,
+            allow_insecure: false,
+            raw_uri: None,
+            outbound: json!({
+                "protocol": "trojan",
+                "settings": { "servers": [{ "address": "legacy.example.com", "port": 443, "password": "oldpw" }] },
+                "streamSettings": { "network": "tcp", "security": "tls" }
+            }),
+        };
+        let exp = export_server_uri(&legacy_stored).unwrap();
+        assert!(exp
+            .uri
+            .starts_with("trojan://oldpw@legacy.example.com:443?"));
+
+        // Mixed-case raw JSON keys (`Settings`, `Address`, `Id`, `AllowInsecure`) and Reality `pqv`.
+        let mixed_case = r#"{"Protocol":"vless","Tag":"MixedCase","Settings":{"Vnext":[{"Address":"mc.example.com","Port":443,"Users":[{"Id":"44444444-4444-4444-4444-444444444444"}]}]},"StreamSettings":{"Network":"tcp","Security":"tls","TlsSettings":{"AllowInsecure":true}}}"#;
+        let mc_batch = parse_import_text(mixed_case);
+        assert!(mc_batch.errors.is_empty(), "errors: {:?}", mc_batch.errors);
+        assert_eq!(mc_batch.servers.len(), 1);
+        assert!(mc_batch.servers[0].allow_insecure);
+        let mc_exp = export_server_uri(&mc_batch.servers[0]).unwrap();
+        let mc_reparsed = parse_single_uri(&mc_exp.uri).expect("mixed-case export must reparse");
+        assert_eq!(mc_reparsed.address, "mc.example.com");
+        assert_eq!(mc_reparsed.port, 443);
+        assert_eq!(mc_reparsed.security, "TLS");
+        assert_eq!(
+            mc_reparsed.outbound.pointer("/settings/id"),
+            Some(&json!("44444444-4444-4444-4444-444444444444"))
+        );
+
+        let pq_uri = "vless://11111111-1111-1111-1111-111111111111@pq.example.com:443?encryption=none&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&pqv=BBBBBBBBBBBB&type=tcp#PQ";
+        let mut pq_srv = parse_single_uri(pq_uri).unwrap();
+        assert_eq!(
+            pq_srv
+                .outbound
+                .pointer("/streamSettings/realitySettings/mldsa65Verify"),
+            Some(&json!("BBBBBBBBBBBB"))
+        );
+        pq_srv.raw_uri = None;
+        let pq_exp = export_server_uri(&pq_srv).unwrap();
+        assert!(pq_exp.uri.contains("pqv=BBBBBBBBBBBB"));
+
+        // Clash YAML containing URLs (url-test / DoH) must still be detected as Clash YAML.
+        let clash_yaml = "port: 7890\nproxies:\n  - name: Node1\n    type: vless\nproxy-groups:\n  - name: Auto\n    type: url-test\n    url: https://www.gstatic.com/generate_204\n";
+        let clash_res = parse_import_text(clash_yaml);
+        assert!(clash_res.servers.is_empty());
+        assert!(clash_res.errors.iter().any(|e| e.contains("Clash YAML")));
+
+        // Non-object XHTTP extra= and unsupported SS cipher (`none`/`plain`) must be rejected.
+        assert!(parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@x.example.com:443?type=xhttp&extra=123#BadExtra"
+        )
+        .is_err());
+        assert!(parse_single_uri("ss://none:pass@x.example.com:8388#BadSS").is_err());
+        assert!(parse_single_uri("ss://plain:pass@x.example.com:8388#BadSS2").is_err());
+
+        // Array of full Xray configs (`[{ "outbounds": [...] }]`, e.g. Marzban/3x-ui JSON subs).
+        let multi_cfg = r#"[
+            {"outbounds": [{"protocol": "vless", "tag": "NodeA", "settings": {"address": "a.example.com", "port": 443, "id": "11111111-1111-1111-1111-111111111111"}}]},
+            {"outbounds": [{"protocol": "trojan", "tag": "NodeB", "settings": {"address": "b.example.com", "port": 443, "password": "pw"}}]}
+        ]"#;
+        let multi_res = parse_import_text(multi_cfg);
+        assert!(
+            multi_res.errors.is_empty(),
+            "errors: {:?}",
+            multi_res.errors
+        );
+        assert_eq!(multi_res.servers.len(), 2);
+        assert_eq!(multi_res.servers[0].name, "NodeA");
+        assert_eq!(multi_res.servers[1].name, "NodeB");
     }
 }

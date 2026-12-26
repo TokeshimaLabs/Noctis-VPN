@@ -9,7 +9,7 @@ use std::{
 use crate::{
     store::NoctisSettings,
     xray::{
-        config::build_xray_config,
+        config::build_xray_config_for_version,
         runner::{ConnectionStatus, LogEntry},
     },
     XRAY_PINNED_VERSION,
@@ -78,6 +78,7 @@ const SENSITIVE_JSON_KEYS: &[&str] = &[
     "pbk",
     "sid",
     "uuid",
+    "email",
     "url",
     "rawUri",
     "address",
@@ -348,9 +349,45 @@ fn redact_local_ipv6(input: &str) -> String {
     out
 }
 
-fn redact_kv_markers(input: &str) -> String {
-    let mut out = input.to_string();
-    for marker in [
+/// Linear-time O(n) redactor for `key=value` secret markers (used by both diagnostics and live logs).
+pub(crate) fn redact_kv_markers_with(input: &str, markers: &[&str], replacement: &str) -> String {
+    if !input.contains('=') {
+        return input.to_string();
+    }
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut last_copy = 0;
+    while i < bytes.len() {
+        let mut matched_len = 0;
+        for marker in markers {
+            let mlen = marker.len();
+            if i + mlen <= bytes.len() && &bytes[i..i + mlen] == marker.as_bytes() {
+                matched_len = mlen;
+                break;
+            }
+        }
+        if matched_len > 0 {
+            let val_start = i + matched_len;
+            let val_end = input[val_start..]
+                .find(['&', ' ', '"', '\'', ',', ';', '\r', '\n'])
+                .map(|idx| val_start + idx)
+                .unwrap_or(input.len());
+            out.push_str(&input[last_copy..val_start]);
+            out.push_str(replacement);
+            last_copy = val_end;
+            i = val_end;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&input[last_copy..]);
+    out
+}
+
+pub(crate) fn redact_kv_markers(input: &str) -> String {
+    const MARKERS: &[&str] = &[
         "password=",
         "pbk=",
         "sid=",
@@ -361,23 +398,40 @@ fn redact_kv_markers(input: &str) -> String {
         "token=",
         "secret=",
         "auth=",
-    ] {
-        let mut cursor = 0;
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(rel) = lower[cursor..].find(marker) else {
-                break;
-            };
-            let start = cursor + rel + marker.len();
-            let end = out[start..]
-                .find(['&', ' ', '"', '\'', ',', ';', '\r', '\n'])
-                .map(|idx| start + idx)
-                .unwrap_or(out.len());
-            out.replace_range(start..end, "[REDACTED]");
-            cursor = start + "[REDACTED]".len();
-        }
+    ];
+    redact_kv_markers_with(input, MARKERS, "[REDACTED]")
+}
+
+/// Masks personal DoH profile IDs and embedded userinfo in DNS URLs (e.g. NextDNS
+/// `https://dns.nextdns.io/<id>`, AdGuard personal `https://d.adguard-dns.com/dns-query/<id>`)
+/// while keeping standard `/dns-query`.
+fn redact_personal_doh_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return raw.to_string();
+    };
+    if !matches!(parsed.scheme(), "https" | "h2c") {
+        return raw.to_string();
     }
-    out
+    let mut modified = false;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        modified = true;
+    }
+    let path = parsed.path();
+    let is_standard_path =
+        path.is_empty() || path == "/" || path.eq_ignore_ascii_case("/dns-query");
+    if !is_standard_path || parsed.query().is_some() {
+        parsed.set_path("/[REDACTED]");
+        parsed.set_query(None);
+        modified = true;
+    }
+    if modified {
+        parsed.to_string()
+    } else {
+        raw.to_string()
+    }
 }
 
 fn replace_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
@@ -502,6 +556,13 @@ fn redact_json_value(
                 .and_then(Value::as_str)
                 .is_some_and(|t| t.eq_ignore_ascii_case("dns-bootstrap"));
             for (k, v) in map.iter_mut() {
+                if k.eq_ignore_ascii_case("remoteDns") || k.eq_ignore_ascii_case("directDns") {
+                    if let Value::String(s) = v {
+                        let doh_cleaned = redact_personal_doh_url(s);
+                        *s = redact_text_with_paths(&doh_cleaned, known_secrets, path_replacements);
+                    }
+                    continue;
+                }
                 if is_dns_bootstrap && k.eq_ignore_ascii_case("domains") {
                     *v = Value::String("[REDACTED]".to_string());
                     continue;
@@ -548,7 +609,7 @@ fn redact_json_value(
                         v,
                         known_secrets,
                         path_replacements,
-                        k.eq_ignore_ascii_case("users"),
+                        k.eq_ignore_ascii_case("users") || k.eq_ignore_ascii_case("settings"),
                     );
                 }
             }
@@ -690,8 +751,15 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
         .and_then(|id| ctx.settings.servers.iter().find(|s| s.id == id))
         .or_else(|| ctx.settings.servers.first());
     if let (Some(srv), Some(preset)) = (active_srv, ctx.settings.prefs.active_preset()) {
-        if let Ok(mut cfg) = build_xray_config(&ctx.settings.prefs, srv, preset, 10888, None, None)
-        {
+        if let Ok(mut cfg) = build_xray_config_for_version(
+            &ctx.settings.prefs,
+            srv,
+            preset,
+            10888,
+            None,
+            None,
+            Some(active_xray_ver.as_str()),
+        ) {
             redact_json_value(&mut cfg, &secrets, &path_replacements, false);
             parts.push(ArchivePart {
                 name: "xray-config-redacted.json".to_string(),
@@ -785,7 +853,11 @@ fn known_desktop_dir() -> Option<PathBuf> {
 
 pub fn default_export_dir(data_dir: &Path) -> PathBuf {
     if let Some(desktop) = known_desktop_dir() {
-        return desktop;
+        if !crate::system::is_elevated()
+            || !crate::system::autostart::has_reparse_point_in_ancestors(&desktop)
+        {
+            return desktop;
+        }
     }
     data_dir.join("diagnostics")
 }
@@ -1171,6 +1243,7 @@ mod tests {
 
         let mut obj = json!({
             "Users": [{ "ID": "non-uuid-secret-token" }],
+            "settings": { "id": "flat-non-uuid-id", "email": "alice@example.com", "address": "edge.example.com" },
             "Accounts": [{ "user": "u", "pass": "p" }],
             "tlsSettings": {
                 "verifyPeerCertByName": "internal.corp.local",
@@ -1181,6 +1254,9 @@ mod tests {
         redact_json_value(&mut obj, &[], &[], false);
         let dump = obj.to_string();
         assert!(!dump.contains("non-uuid-secret-token"));
+        assert!(!dump.contains("flat-non-uuid-id"));
+        assert!(!dump.contains("alice@example.com"));
+        assert!(!dump.contains("edge.example.com"));
         assert!(!dump.contains("\"pass\""));
         assert!(!dump.contains("internal.corp.local"));
         assert!(!dump.contains("BEGIN PRIVATE KEY"));
@@ -1194,5 +1270,31 @@ mod tests {
             format_explorer_select_path(Path::new(r"\\?\UNC\fileserver\share\Desktop\a.zip")),
             r"\\fileserver\share\Desktop\a.zip"
         );
+    }
+
+    #[test]
+    fn redacts_local_dns_ips_personal_doh_paths_and_doh_userinfo() {
+        let mut obj = json!({
+            "dns": {
+                "directDns": "192.168.1.1",
+                "remoteDns": "https://user:secretpass@10.0.0.53/dns-query"
+            }
+        });
+        redact_json_value(&mut obj, &[], &[], false);
+        assert_eq!(obj["dns"]["directDns"], "[REDACTED_LOCAL_IP]");
+        assert_eq!(
+            obj["dns"]["remoteDns"],
+            "https://[REDACTED_LOCAL_IP]/dns-query"
+        );
+
+        let mut doh = json!({
+            "dns": {
+                "directDns": "https://1.1.1.1/dns-query",
+                "remoteDns": "https://alice:pw@dns.nextdns.io/ab12cd"
+            }
+        });
+        redact_json_value(&mut doh, &[], &[], false);
+        assert_eq!(doh["dns"]["directDns"], "https://1.1.1.1/dns-query");
+        assert_eq!(doh["dns"]["remoteDns"], "https://dns.nextdns.io/[REDACTED]");
     }
 }

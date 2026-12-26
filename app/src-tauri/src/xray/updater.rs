@@ -12,7 +12,7 @@ use std::{
         OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use url::Url;
 
@@ -27,7 +27,7 @@ use crate::{
         is_elevated, now_unix_secs, random_hex_128, JobGuard,
     },
     xray::{
-        config::{build_delay_probe_config, build_xray_config},
+        config::{build_delay_probe_config, build_xray_config_for_version},
         parser::parse_single_uri,
         runner::resolve_bundled_xray_binary,
     },
@@ -45,9 +45,10 @@ const MAX_EXTRACTED_FILE_BYTES: usize = 120 * 1024 * 1024;
 const XRAY_CONNECT_TIMEOUT_SECS: u64 = 15;
 const XRAY_RESPONSE_TIMEOUT_SECS: u64 = 30;
 const XRAY_BODY_TIMEOUT_SECS: u64 = 180;
+const XRAY_CHECK_TIMEOUT_SECS: u64 = 15;
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::system::CREATE_NO_WINDOW;
 
 static XRAY_UPDATE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static PROBE_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -79,6 +80,10 @@ fn xray_fs_lock() -> &'static RwLock<()> {
 
 pub fn is_probe_cancel_requested() -> bool {
     PROBE_CANCEL_REQUESTED.load(AtomicOrdering::Acquire)
+}
+
+pub fn is_xray_update_in_progress() -> bool {
+    XRAY_UPDATE_IN_PROGRESS.load(AtomicOrdering::Acquire)
 }
 
 pub struct ProbeXrayReadGuard(#[allow(dead_code)] RwLockReadGuard<'static, ()>);
@@ -442,6 +447,64 @@ pub fn extract_zip_entry(zip_bytes: &[u8], wanted_name: &str) -> Result<Vec<u8>,
     ))
 }
 
+fn wait_child_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.take(256 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.take(256 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return Err(format!(
+                        "Превышен таймаут ожидания ({} с) при проверке нового ядра ({label}).",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("Ошибка ожидания проверки нового ядра: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn run_xray_config_test(xray_bin: &Path, geo_dir: &Path, config_json: &str) -> Result<(), String> {
     let job = JobGuard::new()?;
     let mut cmd = Command::new(xray_bin);
@@ -463,14 +526,14 @@ fn run_xray_config_test(xray_bin: &Path, geo_dir: &Path, config_json: &str) -> R
         let _ = child.wait();
         return Err(err);
     }
-    // Ignore BrokenPipe on write_all so we always collect real stderr via `wait_with_output()`
-    // and never leak a running child handle holding a lock on `.staging-*`.
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(config_json.as_bytes());
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Ошибка ожидания проверки нового ядра: {e}"))?;
+    let out = wait_child_with_timeout(
+        child,
+        Duration::from_secs(XRAY_CHECK_TIMEOUT_SECS),
+        "run -test",
+    )?;
     drop(job);
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -488,15 +551,16 @@ fn run_xray_config_test(xray_bin: &Path, geo_dir: &Path, config_json: &str) -> R
 }
 
 /// Verifies a staged `xray.exe` binary before activating it:
-/// 1. Confirms `xray.exe version` exits cleanly and matches `expected_version`.
+/// 1. Confirms `xray.exe version` exits cleanly and matches `expected_version` as an exact token.
 /// 2. Runs `xray.exe run -test` on Noctis's standard System Proxy, TUN+FakeIP+Fragment,
-///    Real Delay probe, and the user's actual active server/preset (if present).
+///    all 4 protocols, Real Delay probe, and the user's actual active server/preset (if present).
 pub fn verify_staged_xray(
     staged_xray: &Path,
     expected_version: &str,
     geo_dir: &Path,
     active_user_ctx: Option<(&Preferences, &ServerProfile, &RoutingPreset)>,
 ) -> Result<(), String> {
+    let ver_job = JobGuard::new()?;
     let mut ver_cmd = Command::new(staged_xray);
     ver_cmd
         .arg("version")
@@ -507,9 +571,20 @@ pub fn verify_staged_xray(
         use std::os::windows::process::CommandExt;
         ver_cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let ver_out = ver_cmd
-        .output()
+    let mut ver_child = ver_cmd
+        .spawn()
         .map_err(|e| format!("Не удалось проверить версию нового ядра: {e}"))?;
+    if let Err(err) = ver_job.assign(&ver_child) {
+        let _ = ver_child.kill();
+        let _ = ver_child.wait();
+        return Err(err);
+    }
+    let ver_out = wait_child_with_timeout(
+        ver_child,
+        Duration::from_secs(XRAY_CHECK_TIMEOUT_SECS),
+        "version",
+    )?;
+    drop(ver_job);
     if !ver_out.status.success() {
         return Err(format!(
             "Новое ядро завершилось с ошибкой при проверке версии ({}).",
@@ -518,22 +593,40 @@ pub fn verify_staged_xray(
     }
     let ver_text = String::from_utf8_lossy(&ver_out.stdout);
     let bare_ver = expected_version.trim_start_matches(['v', 'V']);
-    if !ver_text.contains("Xray ") || !ver_text.contains(bare_ver) {
+    let first_line = ver_text.lines().next().unwrap_or("").trim();
+    let mut tokens = first_line.split_whitespace();
+    let ver_matches = tokens.next() == Some("Xray") && tokens.next() == Some(bare_ver);
+    if !ver_matches {
         return Err(format!(
-            "Версия скачанного бинарника не совпадает с релизом {expected_version}: {}",
-            ver_text.lines().next().unwrap_or("").trim()
+            "Версия скачанного бинарника не совпадает с релизом {expected_version}: {first_line}"
         ));
     }
 
-    let sample_srv = parse_single_uri(
-        "vless://11111111-1111-1111-1111-111111111111@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=01ab&type=tcp#Smoke",
+    let sample_vless = parse_single_uri(
+        "vless://11111111-1111-1111-1111-111111111111@example.com:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.cloudflare.com&fp=chrome&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=01ab&type=tcp#SmokeVLESS",
     )?;
+    let sample_vmess = parse_single_uri(
+        "vmess://11111111-1111-1111-1111-111111111111@example.com:443?type=ws&security=tls&sni=example.com&host=example.com&path=%2Fws#SmokeVMess",
+    )?;
+    let sample_trojan = parse_single_uri(
+        "trojan://smoke-pass@example.com:443?type=grpc&security=tls&sni=example.com&serviceName=grpc#SmokeTrojan",
+    )?;
+    let sample_ss = parse_single_uri("ss://aes-256-gcm:smoke-pass@example.com:8388#SmokeSS")?;
+
     let sys_prefs = Preferences::default();
     let sys_preset = sys_prefs
         .active_preset()
         .cloned()
         .ok_or_else(|| "Не найден встроенный пресет для проверки ядра.".to_string())?;
-    let sys_cfg = build_xray_config(&sys_prefs, &sample_srv, &sys_preset, 19401, None, None)?;
+    let sys_cfg = build_xray_config_for_version(
+        &sys_prefs,
+        &sample_vless,
+        &sys_preset,
+        19401,
+        None,
+        Some((19408, "smoke-hp")),
+        Some(expected_version),
+    )?;
 
     let mut tun_prefs = Preferences {
         proxy_mode: "tun".to_string(),
@@ -541,19 +634,74 @@ pub fn verify_staged_xray(
         ..Default::default()
     };
     tun_prefs.dns.fake_ip = true;
-    let tun_cfg = build_xray_config(&tun_prefs, &sample_srv, &sys_preset, 19402, None, None)?;
+    let tun_cfg = build_xray_config_for_version(
+        &tun_prefs,
+        &sample_vless,
+        &sys_preset,
+        19402,
+        None,
+        None,
+        Some(expected_version),
+    )?;
 
-    let (probe_cfg, _) =
-        build_delay_probe_config(&[sample_srv], 19403, "smoke-pass", Some("77.88.8.8"));
+    let mux_prefs = Preferences {
+        mux_enabled: true,
+        ..Default::default()
+    };
+    let vmess_mux_cfg = build_xray_config_for_version(
+        &mux_prefs,
+        &sample_vmess,
+        &sys_preset,
+        19405,
+        None,
+        None,
+        Some(expected_version),
+    )?;
+    let trojan_cfg = build_xray_config_for_version(
+        &mux_prefs,
+        &sample_trojan,
+        &sys_preset,
+        19406,
+        None,
+        None,
+        Some(expected_version),
+    )?;
+    let ss_cfg = build_xray_config_for_version(
+        &sys_prefs,
+        &sample_ss,
+        &sys_preset,
+        19407,
+        None,
+        None,
+        Some(expected_version),
+    )?;
+
+    let (probe_cfg, _) = build_delay_probe_config(
+        &[sample_vless, sample_vmess, sample_trojan, sample_ss],
+        19403,
+        "smoke-pass",
+        Some("77.88.8.8"),
+    );
 
     let mut checks: Vec<(&str, String)> = vec![
-        ("System Proxy", sys_cfg.to_string()),
+        ("System Proxy (VLESS)", sys_cfg.to_string()),
         ("TUN + FakeIP + Fragment", tun_cfg.to_string()),
+        ("VMess + WS + Mux", vmess_mux_cfg.to_string()),
+        ("Trojan + gRPC", trojan_cfg.to_string()),
+        ("Shadowsocks", ss_cfg.to_string()),
         ("Real Delay Probe", probe_cfg.to_string()),
     ];
 
     if let Some((prefs, srv, preset)) = active_user_ctx {
-        if let Ok(user_cfg) = build_xray_config(prefs, srv, preset, 19404, None, None) {
+        if let Ok(user_cfg) = build_xray_config_for_version(
+            prefs,
+            srv,
+            preset,
+            19404,
+            None,
+            None,
+            Some(expected_version),
+        ) {
             checks.push(("текущий профиль и пресет", user_cfg.to_string()));
         }
     }
@@ -580,6 +728,8 @@ fn build_http_agent(socks_proxy_url: Option<&str>) -> Result<ureq::Agent, String
         let proxy = ureq::Proxy::new(proxy_url)
             .map_err(|e| format!("Не удалось настроить SOCKS5 для загрузки Xray-core: {e}"))?;
         cfg = cfg.proxy(Some(proxy));
+    } else {
+        cfg = cfg.proxy(None);
     }
     Ok(cfg.build().into())
 }
@@ -1123,5 +1273,134 @@ mod tests {
         }
         verify_staged_xray(&bundled, XRAY_PINNED_VERSION, &geo_dir, None)
             .expect("bundled xray binary must pass Noctis compatibility gate");
+
+        // When a newer Xray binary (e.g. v26.12.22) is provided via env var during release QA,
+        // run the complete compatibility gate + legacy nested settings.json migration test live.
+        if let Ok(ext_path) = std::env::var("NOCTIS_TEST_XRAY_V26_12") {
+            let ext_bin = PathBuf::from(ext_path);
+            let legacy_user_srv = ServerProfile {
+                id: "legacy-user".into(),
+                name: "Legacy User Node".into(),
+                protocol: "VLESS".into(),
+                security: "REALITY".into(),
+                transport: "TCP".into(),
+                address: "vpn.example.com".into(),
+                port: 443,
+                ping_ms: None,
+                subscription_id: None,
+                allow_insecure: false,
+                raw_uri: None,
+                outbound: serde_json::json!({
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "vpn.example.com",
+                            "port": 443,
+                            "users": [{
+                                "id": "11111111-1111-1111-1111-111111111111",
+                                "encryption": "none",
+                                "flow": "xtls-rprx-vision"
+                            }]
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "serverName": "www.cloudflare.com",
+                            "fingerprint": "chrome",
+                            "publicKey": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "shortId": "01ab"
+                        }
+                    }
+                }),
+            };
+            let mut full_prefs = Preferences {
+                proxy_mode: "tun".into(),
+                allow_lan: true,
+                lan_user: "u".into(),
+                lan_pass: "p".into(),
+                mux_enabled: true,
+                tls_fragment: true,
+                debug_mode: true,
+                ..Default::default()
+            };
+            full_prefs.dns.fake_ip = true;
+            let preset = full_prefs.active_preset().unwrap().clone();
+            verify_staged_xray(
+                &ext_bin,
+                "v26.12.22",
+                &geo_dir,
+                Some((&full_prefs, &legacy_user_srv, &preset)),
+            )
+            .expect("v26.12.22 binary must pass Noctis compatibility gate on all configs");
+
+            // Also verify `default_outbound: "direct"`, Manual mode, XHTTP, and HTTPUpgrade.
+            let mut direct_preset = preset.clone();
+            direct_preset.default_outbound = "direct".into();
+            let mut manual_prefs = Preferences {
+                proxy_mode: "manual".into(),
+                mux_enabled: true,
+                tls_fragment: true,
+                ..Default::default()
+            };
+            manual_prefs.dns.direct_dns = "udp://77.88.8.8:53".into();
+            let xhttp_srv = parse_single_uri(
+                "vless://11111111-1111-1111-1111-111111111111@cdn.example.com:443?type=xhttp&security=tls&sni=cdn.example.com&host=cdn.example.com&path=%2Fx&mode=auto#XHTTP",
+            )
+            .unwrap();
+            let hu_srv = parse_single_uri(
+                "vless://11111111-1111-1111-1111-111111111111@hu.example.com:443?type=httpupgrade&security=tls&sni=hu.example.com&host=hu.example.com&path=%2Fhu#HU",
+            )
+            .unwrap();
+            for (label, prefs_i, srv_i, preset_i) in [
+                (
+                    "TUN direct-default",
+                    &full_prefs,
+                    &legacy_user_srv,
+                    &direct_preset,
+                ),
+                (
+                    "Manual XHTTP + udp DNS + Mux + Fragment",
+                    &manual_prefs,
+                    &xhttp_srv,
+                    &preset,
+                ),
+                (
+                    "System HTTPUpgrade + Mux + Fragment",
+                    &manual_prefs,
+                    &hu_srv,
+                    &direct_preset,
+                ),
+            ] {
+                let cfg = build_xray_config_for_version(
+                    prefs_i,
+                    srv_i,
+                    preset_i,
+                    19411,
+                    Some(19412),
+                    Some((19413, "hp")),
+                    Some("v26.12.22"),
+                )
+                .unwrap();
+                run_xray_config_test(&ext_bin, &geo_dir, &cfg.to_string())
+                    .unwrap_or_else(|e| panic!("v26.12.22 failed on {label}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn fetch_xray_script_matches_pinned_version() {
+        let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("scripts")
+            .join("fetch-xray.ps1");
+        let content = fs::read_to_string(&script_path)
+            .expect("app/scripts/fetch-xray.ps1 must exist for version alignment check");
+        let expected = format!("$XrayVersion = \"{}\"", crate::XRAY_PINNED_VERSION);
+        assert!(
+            content.contains(&expected),
+            "app/scripts/fetch-xray.ps1 must pin {expected} to match XRAY_PINNED_VERSION"
+        );
     }
 }

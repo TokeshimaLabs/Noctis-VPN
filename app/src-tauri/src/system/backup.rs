@@ -279,23 +279,29 @@ pub fn import_encrypted_backup(
         {
             return Err("Резервная копия содержит нерасшифрованный rawUri (dpapi:).".to_string());
         }
+        if crate::xray::config::has_duplicate_ci_keys(&srv.outbound) {
+            return Err(
+                "Резервная копия содержит outbound с дублирующимися ключами в разном регистре."
+                    .to_string(),
+            );
+        }
         let Some(obj) = srv.outbound.as_object_mut() else {
             return Err(
                 "Резервная копия содержит профиль с некорректным outbound (ожидался JSON-объект)."
                     .to_string(),
             );
         };
-        let proto = obj
-            .get("protocol")
+        let proto = crate::xray::config::get_ci(obj, "protocol")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !matches!(proto.as_str(), "vless" | "vmess" | "trojan" | "shadowsocks") {
+        if !crate::xray::config::is_allowed_proxy_protocol(&proto) {
             return Err(format!(
                 "Резервная копия содержит недопустимый протокол outbound: «{proto}»."
             ));
         }
         sanitize_outbound_json(obj);
+        crate::xray::config::flatten_outbound_settings(obj);
     }
 
     let mut settings = NoctisSettings {

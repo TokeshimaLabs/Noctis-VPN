@@ -7,15 +7,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve version and verify tag alignment
         id: ver
@@ -71,9 +73,9 @@ jobs:
         working-directory: app
         run: npm test
 
-      - name: Build frontend
+      - name: Typecheck frontend
         working-directory: app
-        run: npm run build
+        run: npm run typecheck
 
       - name: Check Rust formatting
         working-directory: app/src-tauri
@@ -100,7 +102,7 @@ jobs:
         working-directory: app/src-tauri
         run: cargo audit
 
-      - name: Build Windows NSIS installer (signed for updater when secret is present)
+      - name: Build Windows NSIS installer (signed for updater on tags)
         working-directory: app
         shell: pwsh
         env:
@@ -108,7 +110,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NOCTIS_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
           GH_REPOSITORY: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
         run: |
+          $isTag = $env:GH_REF.StartsWith("refs/tags/v")
+          if ($isTag -and (-not $env:TAURI_SIGNING_PRIVATE_KEY -or -not $env:NOCTIS_UPDATER_PUBKEY)) {
+            throw "Tagged releases require both TAURI_SIGNING_PRIVATE_KEY secret and TAURI_UPDATER_PUBKEY variable so latest.json is always published."
+          }
           if ($env:TAURI_SIGNING_PRIVATE_KEY) {
             if (-not $env:NOCTIS_UPDATER_PUBKEY) {
               throw "TAURI_SIGNING_PRIVATE_KEY is set, but Repository Variable TAURI_UPDATER_PUBKEY is missing."
@@ -131,7 +138,7 @@ jobs:
               Remove-Item -Path $updaterCfgPath -Force -ErrorAction SilentlyContinue
             }
           } else {
-            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret: building unsigned NSIS installer."
+            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret (workflow_dispatch): building unsigned NSIS installer."
             npx tauri build --bundles nsis
           }
 
@@ -147,6 +154,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
           GH_REPOSITORY: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
         run: |
           $ver = $env:RELEASE_VERSION
           $outDir = "release-artifacts"
@@ -177,6 +185,8 @@ jobs:
             }
             $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $outDir "latest.json") -Encoding UTF8
             Write-Host "Generated signed updater manifest: latest.json"
+          } elseif ($env:GH_REF.StartsWith("refs/tags/v")) {
+            throw "Tagged release is missing signed .exe.sig or .exe artifact — refusing to publish without latest.json."
           }
 
           $checksums = @()
@@ -187,23 +197,36 @@ jobs:
           $checksums | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding Ascii
           Get-Content (Join-Path $outDir "SHA256SUMS.txt")
 
-      - name: Attest build provenance for Windows installer and Portable archive
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            release-artifacts/*.exe
-            release-artifacts/*.zip
-
-      - name: Upload workflow artifacts (for pre-tag testing)
+      - name: Upload workflow artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: noctis-windows-v${{ steps.ver.outputs.version }}
           path: release-artifacts/*
           retention-days: 14
 
+  publish-release:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: noctis-windows-v${{ needs.build-windows.outputs.version }}
+          path: release-artifacts
+
+      - name: Attest build provenance for Windows installer and Portable archive
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release-artifacts/*.exe
+            release-artifacts/*.zip
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           name: ${{ startsWith(github.ref_name, 'v0.') && format('Noctis {0} Beta', github.ref_name) || format('Noctis {0}', github.ref_name) }}

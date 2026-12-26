@@ -12,12 +12,9 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::{
     routing::GeoTagIssue,
-    store::{Preferences, ServerView, SubscriptionView},
-    system::{
-        autostart::{check_uac_elevation_safety, sync_autostart},
-        flush_dns_cache, is_elevated,
-    },
-    xray::runner::{ConnectionStatus, LogEntry, TrafficStats},
+    store::{Preferences, ServerProfile, ServerView, SubscriptionView},
+    system::{autostart::sync_autostart, flush_dns_cache, is_elevated},
+    xray::runner::{ConnectionStatus, LogEntry, TrafficStats, XrayManager},
     AppState, XRAY_PINNED_VERSION,
 };
 
@@ -34,6 +31,7 @@ pub struct AppInfo {
     pub startup_warning: Option<String>,
     pub uac_safety_warning: Option<String>,
     pub read_only: bool,
+    pub session_proxy_mode_override: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,6 +121,47 @@ pub(crate) fn now_unix_secs() -> u64 {
     crate::system::now_unix_secs()
 }
 
+/// Checks whether the currently connected or connecting server was removed from `servers`
+/// (or matches `deleted_id`), bumping generation so any in-flight start aborts cleanly.
+pub(crate) fn check_and_mark_orphaned_server(
+    xray: &XrayManager,
+    status: &ConnectionStatus,
+    prev_active_id: Option<&str>,
+    servers: &[ServerProfile],
+    deleted_id: Option<&str>,
+) -> bool {
+    let connected_orphaned = status.connected
+        && status.server_id.as_deref().is_some_and(|sid| {
+            deleted_id.is_some_and(|d| d == sid) || !servers.iter().any(|s| s.id == sid)
+        });
+    let connecting_orphaned = xray.is_connecting()
+        && prev_active_id.is_some_and(|sid| {
+            deleted_id.is_some_and(|d| d == sid) || !servers.iter().any(|s| s.id == sid)
+        });
+    let orphaned = connected_orphaned || connecting_orphaned;
+    if orphaned {
+        xray.bump_generation();
+    }
+    orphaned
+}
+
+/// Preserves persisted `proxy_mode` on disk while a one-session fallback override (e.g.
+/// System Proxy after cancelled TUN UAC) is active and the user edits unrelated preferences.
+/// Explicitly switching `proxy_mode` to another value clears the session override and persists it.
+fn merge_session_proxy_mode(
+    persisted_mode: &str,
+    incoming_mode: &str,
+    session_override: &mut Option<String>,
+) -> String {
+    if let Some(active_override) = session_override.as_deref() {
+        if incoming_mode == active_override {
+            return persisted_mode.to_string();
+        }
+        *session_override = None;
+    }
+    incoming_mode.to_string()
+}
+
 fn core_prefs_changed(old: &Preferences, new: &Preferences) -> bool {
     old.proxy_mode != new.proxy_mode
         || old.socks_port != new.socks_port
@@ -149,18 +188,17 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
         .lock()
         .map_err(|_| "settings lock poisoned".to_string())?;
     let elevated = is_elevated();
-    let uac_safety_warning = if !elevated {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| check_uac_elevation_safety(&exe, state.store.data_dir()))
-    } else {
-        None
-    };
 
     let (xray_version, xray_is_custom) =
         crate::xray::updater::resolve_active_xray(state.store.data_dir())
             .map(|r| (r.version, r.is_custom))
             .unwrap_or_else(|_| (XRAY_PINNED_VERSION.to_string(), false));
+
+    let session_proxy_mode_override = state
+        .session_proxy_mode
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
 
     Ok(BootstrapState {
         info: AppInfo {
@@ -172,10 +210,11 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
             is_elevated: elevated,
             data_dir: state.store.data_dir().to_string_lossy().into_owned(),
             startup_warning: state.startup_warning.clone(),
-            uac_safety_warning,
+            uac_safety_warning: state.uac_safety_warning.clone(),
             read_only: state.read_only,
+            session_proxy_mode_override,
         },
-        prefs: guard.prefs.clone(),
+        prefs: state.effective_prefs(&guard.prefs),
         servers: guard.servers.iter().map(ServerView::from).collect(),
         subscriptions: guard
             .subscriptions
@@ -194,6 +233,7 @@ pub async fn save_preferences(
     app: AppHandle,
     state: State<'_, AppState>,
     prefs: Preferences,
+    commit_proxy_mode: Option<bool>,
 ) -> Result<ConnectionStatus, String> {
     ensure_writable(state.read_only)?;
     prefs.validate()?;
@@ -202,24 +242,53 @@ pub async fn save_preferences(
     let settings_arc = Arc::clone(&state.settings);
     let xray = Arc::clone(&state.xray);
     let geo_cache = Arc::clone(&state.geo_index);
+    let session_mode_arc = Arc::clone(&state.session_proxy_mode);
+    let commit_mode = commit_proxy_mode.unwrap_or(false);
     let res_dir = app.path().resource_dir().ok();
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut _connecting_guard = None;
-        let (should_restart, sync_auto, flush_fakeip, active_server, active_preset, my_gen) = {
+        let (
+            should_restart,
+            sync_auto,
+            needs_task_for_sync,
+            flush_fakeip,
+            active_server,
+            active_preset,
+            my_gen,
+        ) = {
             let mut guard = settings_arc
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
-            let changed = core_prefs_changed(&guard.prefs, &prefs);
-            let auto_changed = guard.prefs.autostart != prefs.autostart
-                || guard.prefs.proxy_mode != prefs.proxy_mode
-                || guard.prefs.tun_auto_elevate != prefs.tun_auto_elevate;
+            let mut session_guard = session_mode_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let mut old_effective = guard.prefs.clone();
+            if let Some(ref ov) = *session_guard {
+                old_effective.proxy_mode = ov.clone();
+            }
+            if commit_mode {
+                *session_guard = None;
+            }
+            let persisted_proxy_mode = merge_session_proxy_mode(
+                &guard.prefs.proxy_mode,
+                &prefs.proxy_mode,
+                &mut session_guard,
+            );
+            let mut persisted_prefs = prefs.clone();
+            persisted_prefs.proxy_mode = persisted_proxy_mode;
+
+            let changed = core_prefs_changed(&old_effective, &prefs);
+            let auto_changed = guard.prefs.autostart != persisted_prefs.autostart
+                || guard.prefs.proxy_mode != persisted_prefs.proxy_mode
+                || guard.prefs.tun_auto_elevate != persisted_prefs.tun_auto_elevate;
+            let needs_task =
+                persisted_prefs.proxy_mode == "tun" || persisted_prefs.tun_auto_elevate;
             let fakeip_disabled = guard.prefs.dns.fake_ip && !prefs.dns.fake_ip;
 
             let mut updated = guard.clone();
-            updated.prefs = prefs.clone();
+            updated.prefs = persisted_prefs;
             store.save(&updated)?;
             *guard = updated;
+            drop(session_guard);
 
             let active_or_connecting = xray.status().connected || xray.is_connecting();
             if active_or_connecting && changed {
@@ -234,9 +303,25 @@ pub async fn save_preferences(
                     .or_else(|| guard.servers.first())
                     .cloned();
                 let preset = guard.prefs.active_preset().cloned();
-                (true, auto_changed, fakeip_disabled, srv, preset, gen_val)
+                (
+                    true,
+                    auto_changed,
+                    needs_task,
+                    fakeip_disabled,
+                    srv,
+                    preset,
+                    gen_val,
+                )
             } else {
-                (false, auto_changed, fakeip_disabled, None, None, 0)
+                (
+                    false,
+                    auto_changed,
+                    needs_task,
+                    fakeip_disabled,
+                    None,
+                    None,
+                    0,
+                )
             }
         };
 
@@ -247,9 +332,8 @@ pub async fn save_preferences(
         let mut notice: Option<String> = None;
         let mut needs_elevated_task_removal = false;
         if sync_auto {
-            let needs_task = prefs.proxy_mode == "tun" || prefs.tun_auto_elevate;
             // Never pop a surprise UAC dialog on background settings save; ask the UI to confirm first.
-            match sync_autostart(prefs.autostart, needs_task, is_elevated(), false) {
+            match sync_autostart(prefs.autostart, needs_task_for_sync, is_elevated(), false) {
                 Ok(outcome) => {
                     needs_elevated_task_removal = outcome.needs_elevated_task_removal;
                     if let Some(note) = outcome.notice {
@@ -298,4 +382,21 @@ pub async fn save_preferences(
 #[tauri::command]
 pub fn clear_logs(state: State<'_, AppState>) {
     state.xray.clear_logs();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_session_proxy_mode;
+
+    #[test]
+    fn preserves_persisted_tun_while_session_system_override_active() {
+        let mut ov = Some("system".to_string());
+        // Saving an unrelated pref while UI reflects session "system" keeps "tun" on disk.
+        assert_eq!(merge_session_proxy_mode("tun", "system", &mut ov), "tun");
+        assert_eq!(ov.as_deref(), Some("system"));
+
+        // Explicitly switching mode to "manual" clears the session override and persists "manual".
+        assert_eq!(merge_session_proxy_mode("tun", "manual", &mut ov), "manual");
+        assert!(ov.is_none());
+    }
 }

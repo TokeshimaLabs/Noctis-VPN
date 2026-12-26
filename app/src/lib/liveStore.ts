@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react'
 import { EMPTY_TRAFFIC } from '@/lib/ipc'
-import type { LogEntry, TrafficStats } from '@/lib/types'
+import type { LogEntry, TrafficStats, UpdateProgress } from '@/lib/types'
 
 export const SPARKLINE_POINTS = 28
 export const MAX_LIVE_LOGS = 500
@@ -17,9 +17,11 @@ let trafficSnap: TrafficSnapshot = {
   speedHistory: emptyHistory(),
 }
 let logsSnap: LogEntry[] = []
+let updateProgressSnap: UpdateProgress | null = null
 
 const trafficListeners = new Set<() => void>()
 const logListeners = new Set<() => void>()
+const updateProgressListeners = new Set<() => void>()
 
 function notifyTraffic() {
   for (const fn of trafficListeners) fn()
@@ -89,12 +91,21 @@ export function clearLogsStore() {
   notifyLogsNow()
 }
 
+export function setUpdateProgressStore(progress: UpdateProgress | null) {
+  updateProgressSnap = progress
+  for (const fn of updateProgressListeners) fn()
+}
+
 export function getTrafficSnapshot(): TrafficSnapshot {
   return trafficSnap
 }
 
 export function getLogsSnapshot(): LogEntry[] {
   return logsSnap
+}
+
+export function getUpdateProgressSnapshot(): UpdateProgress | null {
+  return updateProgressSnap
 }
 
 function subscribeTraffic(cb: () => void) {
@@ -111,10 +122,25 @@ function subscribeLogs(cb: () => void) {
   }
 }
 
+function subscribeUpdateProgress(cb: () => void) {
+  updateProgressListeners.add(cb)
+  return () => {
+    updateProgressListeners.delete(cb)
+  }
+}
+
 export function useTrafficStore(): TrafficSnapshot {
   return useSyncExternalStore(subscribeTraffic, getTrafficSnapshot, getTrafficSnapshot)
 }
 
 export function useLogsStore(): LogEntry[] {
   return useSyncExternalStore(subscribeLogs, getLogsSnapshot, getLogsSnapshot)
+}
+
+export function useUpdateProgressStore(): UpdateProgress | null {
+  return useSyncExternalStore(
+    subscribeUpdateProgress,
+    getUpdateProgressSnapshot,
+    getUpdateProgressSnapshot,
+  )
 }

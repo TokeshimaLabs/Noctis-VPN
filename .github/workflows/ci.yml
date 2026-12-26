@@ -18,6 +18,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -33,7 +35,19 @@ jobs:
         with:
           workspaces: app/src-tauri -> target
 
+      - name: Cache pinned Xray-core + geo databases
+        id: xray-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            app/src-tauri/binaries/xray-x86_64-pc-windows-msvc.exe
+            app/src-tauri/binaries/wintun.dll
+            app/src-tauri/resources/geoip.dat
+            app/src-tauri/resources/geosite.dat
+          key: xray-${{ runner.os }}-${{ hashFiles('app/scripts/fetch-xray.ps1') }}
+
       - name: Fetch pinned Xray-core for config tests
+        if: steps.xray-cache.outputs.cache-hit != 'true'
         working-directory: app
         shell: pwsh
         run: ./scripts/fetch-xray.ps1
@@ -54,7 +68,15 @@ jobs:
         working-directory: app
         run: npm run build
 
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/AppData/Local/ms-playwright
+          key: pw-${{ runner.os }}-${{ hashFiles('app/package-lock.json') }}
+
       - name: Install Playwright Chromium
+        if: steps.pw-cache.outputs.cache-hit != 'true'
         working-directory: app
         run: npx playwright install chromium
 

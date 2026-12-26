@@ -35,6 +35,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { formatBytes } from '@/lib/format'
+import { useUpdateProgressStore } from '@/lib/liveStore'
 import type {
   AppInfo,
   BackupExportResult,
@@ -44,7 +45,6 @@ import type {
   ProxyMode,
   RuleAction,
   UpdateCheckResult,
-  UpdateProgress,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { splitUniqueTokens } from '@/lib/validators'
@@ -87,7 +87,6 @@ export interface AppDialogsProps {
 
   updateOpen: boolean
   updateResult: UpdateCheckResult | null
-  updateProgress: UpdateProgress | null
   installingUpdate: boolean
   onUpdateOpenChange: (open: boolean) => void
   onOpenReleasePage: (url: string) => void
@@ -178,18 +177,46 @@ export interface AppDialogsProps {
   onConfirmDialogClose: () => void
 }
 
+function UpdateProgressSection() {
+  const updateProgress = useUpdateProgressStore()
+  const updatePct =
+    updateProgress?.total && updateProgress.total > 0
+      ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
+      : null
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-elevated p-3">
+      <div className="flex items-center justify-between font-mono-num text-xs">
+        <span className="text-muted-foreground">
+          {updateProgress
+            ? `Загрузка обновления: ${formatBytes(updateProgress.downloaded)}${
+                updateProgress.total ? ` / ${formatBytes(updateProgress.total)}` : ''
+              }`
+            : 'Подготовка и проверка подписи Ed25519…'}
+        </span>
+        {updatePct !== null ? <span className="text-turq-text">{updatePct}%</span> : null}
+      </div>
+      <div
+        role="progressbar"
+        aria-label="Загрузка обновления"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={updatePct ?? undefined}
+        className="h-1.5 w-full overflow-hidden rounded-full bg-background"
+      >
+        <div
+          className="h-full rounded-full bg-primary transition-[width] duration-150"
+          style={{ width: `${updatePct ?? 15}%` }}
+        />
+      </div>
+    </div>
+  )
+}
+
 export function AppDialogs(props: AppDialogsProps) {
   const { appInfo, proxyMode, formatVer } = props
   const qrFileInputRef = useRef<HTMLInputElement | null>(null)
   const backupFileInputRef = useRef<HTMLInputElement | null>(null)
-
-  const updatePct =
-    props.updateProgress?.total && props.updateProgress.total > 0
-      ? Math.min(
-          100,
-          Math.round((props.updateProgress.downloaded / props.updateProgress.total) * 100),
-        )
-      : null
 
   const backupPasswordChars = [...props.backupPassword].length
   const backupExportHint =
@@ -435,35 +462,7 @@ export function AppDialogs(props: AppDialogsProps) {
             </p>
           )}
 
-          {props.installingUpdate ? (
-            <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-elevated p-3">
-              <div className="flex items-center justify-between font-mono-num text-xs">
-                <span className="text-muted-foreground">
-                  {props.updateProgress
-                    ? `Загрузка обновления: ${formatBytes(props.updateProgress.downloaded)}${
-                        props.updateProgress.total
-                          ? ` / ${formatBytes(props.updateProgress.total)}`
-                          : ''
-                      }`
-                    : 'Подготовка и проверка подписи Ed25519…'}
-                </span>
-                {updatePct !== null ? <span className="text-turq-text">{updatePct}%</span> : null}
-              </div>
-              <div
-                role="progressbar"
-                aria-label="Загрузка обновления"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={updatePct ?? undefined}
-                className="h-1.5 w-full overflow-hidden rounded-full bg-background"
-              >
-                <div
-                  className="h-full rounded-full bg-primary transition-[width] duration-150"
-                  style={{ width: `${updatePct ?? 15}%` }}
-                />
-              </div>
-            </div>
-          ) : null}
+          {props.installingUpdate ? <UpdateProgressSection /> : null}
 
           <div className="flex justify-end gap-2">
             <Button

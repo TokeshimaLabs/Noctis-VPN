@@ -324,7 +324,7 @@ export function SettingsView({
 
           <SettingRow
             title="Mux (мультиплексирование)"
-            desc="Отключается автоматически для XTLS Vision"
+            desc="Отключается для XTLS Vision; на Xray 26.12+ работает только для VLESS/VMess без XHTTP"
             checked={prefs.muxEnabled}
             onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, muxEnabled: v }))}
           />

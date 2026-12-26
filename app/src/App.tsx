@@ -69,6 +69,7 @@ import {
   resetTrafficStore,
   seedLogsStore,
   seedTrafficStore,
+  setUpdateProgressStore,
 } from '@/lib/liveStore'
 import { decodeQrFromImageBlob, generateQrDataUrl } from '@/lib/qr'
 import type {
@@ -87,7 +88,6 @@ import type {
   SubscriptionView,
   ThemeMode,
   UpdateCheckResult,
-  UpdateProgress,
 } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import {
@@ -138,7 +138,7 @@ export default function App() {
   const [connection, setConnection] = useState<ConnectionStatus>(EMPTY_CONNECTION)
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: '0.4.6',
+    version: __APP_VERSION__,
     xrayVersion: 'v26.11.9',
     xrayPinnedVersion: 'v26.11.9',
     xrayIsCustom: false,
@@ -148,6 +148,7 @@ export default function App() {
     startupWarning: null,
     uacSafetyWarning: null,
     readOnly: false,
+    sessionProxyModeOverride: false,
   })
   const [ready, setReady] = useState(false)
   const readyRef = useRef(false)
@@ -188,6 +189,15 @@ export default function App() {
   const latestServerSearchRef = useRef(serverSearch)
   const latestSortByPingRef = useRef(sortByPing)
   const selectSeqRef = useRef(0)
+  const subMutSeqRef = useRef(0)
+  const lastAppliedSubMutSeqRef = useRef(0)
+  const commitProxyModeNextRef = useRef(false)
+  const lastSaveErrorRef = useRef<string | null>(null)
+  const lastGeoPrefsRef = useRef<{
+    activePresetId: string
+    presets: Preferences['presets']
+    geoSource: string
+  } | null>(null)
   const qrSeqRef = useRef(0)
   const diagSeqRef = useRef(0)
   const copyTimerRef = useRef<number | null>(null)
@@ -246,7 +256,6 @@ export default function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [installingUpdate, setInstallingUpdate] = useState(false)
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
-  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null)
   const [updateOpen, setUpdateOpen] = useState(false)
   const autoCheckedUpdatesRef = useRef(false)
 
@@ -312,6 +321,8 @@ export default function App() {
       activeServerId: string | null
     }) => {
       selectSeqRef.current += 1
+      const s = ++subMutSeqRef.current
+      lastAppliedSubMutSeqRef.current = s
       confirmedActiveServerIdRef.current = payload.activeServerId
       setSubscriptions(payload.subscriptions)
       setServers(payload.servers)
@@ -339,7 +350,7 @@ export default function App() {
             pushLogEntry(entry)
           },
           onUpdateProgress: (progress) => {
-            setUpdateProgress(progress)
+            setUpdateProgressStore(progress)
           },
           onSubscriptionsUpdated: (payload) => {
             if (!bootstrapped) {
@@ -347,6 +358,11 @@ export default function App() {
               return
             }
             applySubsEvent(payload)
+          },
+          onGeoUpdated: () => {
+            if (bootstrapped) {
+              setSavedPrefsSeq((s) => s + 1)
+            }
           },
         })
         if (cancelled) {
@@ -410,6 +426,11 @@ export default function App() {
         }
         bufferedLogs.length = 0
         readyRef.current = true
+        lastGeoPrefsRef.current = {
+          activePresetId: boot.prefs.activePresetId,
+          presets: boot.prefs.presets,
+          geoSource: boot.prefs.geoSource,
+        }
         setReady(true)
         setSavedPrefsSeq((s) => s + 1)
       } catch (err: unknown) {
@@ -454,7 +475,7 @@ export default function App() {
     }
     const timer = window.setTimeout(() => {
       saveTimerRef.current = null
-      void flushDirtyPrefs().catch((err: unknown) => setBannerError(extractErr(err)))
+      void flushDirtyPrefs().catch(showSaveError)
     }, 300)
     saveTimerRef.current = timer
     return () => {
@@ -775,11 +796,26 @@ export default function App() {
     updatePrefs((prev) => ({ ...prev, theme: next }))
   }
 
+  function showSaveError(err: unknown) {
+    const msg = extractErr(err)
+    lastSaveErrorRef.current = msg
+    setBannerError(msg)
+  }
+
   function setProxyMode(mode: ProxyMode) {
     if (mode === 'tun' && !appInfo.isElevated) {
       setUacActivateTun(true)
       setUacOpen(true)
       return
+    }
+    if (appInfo.sessionProxyModeOverride) {
+      commitProxyModeNextRef.current = true
+      setAppInfo((prev) => ({ ...prev, sessionProxyModeOverride: false }))
+      if (mode === latestPrefsRef.current.proxyMode) {
+        updatePrefs((prev) => ({ ...prev, proxyMode: mode }))
+        setStatusMessage(`Режим ${modeLabel(mode)} сохранён постоянно.`)
+        return
+      }
     }
     updatePrefs((prev) => ({ ...prev, proxyMode: mode }))
   }
@@ -803,20 +839,50 @@ export default function App() {
       const targetVersion = dirtyVersionRef.current
       if (targetVersion <= savedVersionRef.current) break
       const snapshot = latestPrefsRef.current
+      const commitMode = commitProxyModeNextRef.current
+      commitProxyModeNextRef.current = false
       const seq = ++saveSeqRef.current
       const run = (async () => {
-        const nextConn = await savePreferences(snapshot)
-        if (targetVersion > savedVersionRef.current) {
-          savedVersionRef.current = targetVersion
-        }
-        if (seq === saveSeqRef.current) {
-          setBannerError(nextConn.error ?? null)
-          latestConnectionRef.current = nextConn
-          setConnection(nextConn)
-          setSavedPrefsSeq((s) => s + 1)
-          if (nextConn.needsElevatedTaskRemoval) {
-            setTaskDeleteOpen(true)
+        try {
+          const nextConn = await savePreferences(snapshot, commitMode)
+          if (targetVersion > savedVersionRef.current) {
+            savedVersionRef.current = targetVersion
           }
+          if (seq === saveSeqRef.current) {
+            if (nextConn.error) {
+              lastSaveErrorRef.current = nextConn.error
+              setBannerError(nextConn.error)
+            } else if (lastSaveErrorRef.current !== null) {
+              const prevSaveErr = lastSaveErrorRef.current
+              lastSaveErrorRef.current = null
+              setBannerError((cur) => (cur === prevSaveErr ? null : cur))
+            }
+            latestConnectionRef.current = nextConn
+            setConnection(nextConn)
+            const prevGeo = lastGeoPrefsRef.current
+            if (
+              !prevGeo ||
+              prevGeo.activePresetId !== snapshot.activePresetId ||
+              prevGeo.presets !== snapshot.presets ||
+              prevGeo.geoSource !== snapshot.geoSource
+            ) {
+              lastGeoPrefsRef.current = {
+                activePresetId: snapshot.activePresetId,
+                presets: snapshot.presets,
+                geoSource: snapshot.geoSource,
+              }
+              setSavedPrefsSeq((s) => s + 1)
+            }
+            if (nextConn.needsElevatedTaskRemoval) {
+              setTaskDeleteOpen(true)
+            }
+          }
+        } catch (err) {
+          if (commitMode) {
+            commitProxyModeNextRef.current = true
+            setAppInfo((prev) => ({ ...prev, sessionProxyModeOverride: true }))
+          }
+          throw err
         }
       })()
       const tracked = run.catch(() => {})
@@ -936,7 +1002,7 @@ export default function App() {
   async function handleInstallUpdate() {
     if (installingUpdate) return
     setInstallingUpdate(true)
-    setUpdateProgress(null)
+    setUpdateProgressStore(null)
     setBannerError(null)
     try {
       await flushDirtyPrefs()
@@ -946,7 +1012,7 @@ export default function App() {
       setBannerError(extractErr(err))
     } finally {
       setInstallingUpdate(false)
-      setUpdateProgress(null)
+      setUpdateProgressStore(null)
     }
   }
 
@@ -1001,31 +1067,21 @@ export default function App() {
         return
       }
       await flushDirtyPrefs()
-      const wasConnected = latestConnectionRef.current.connected
       const curMode = latestPrefsRef.current.proxyMode
-      if (wasConnected) {
-        setStatusMessage('Отключение…')
-        const next = await disconnectCore()
-        latestConnectionRef.current = next
-        setConnection(next)
-        resetTrafficStore()
-        setStatusMessage('Отключено.')
+      setStatusMessage(
+        curMode === 'tun'
+          ? 'Запуск Xray-core и поднятие интерфейса Wintun…'
+          : 'Запуск Xray-core…',
+      )
+      const next = await connectCore()
+      latestConnectionRef.current = next
+      setConnection(next)
+      if (next.connected) {
+        setStatusMessage(`Подключено: ${next.serverName ?? ''} (${modeLabel(next.proxyMode)}).`)
+      } else if (next.error) {
+        setStatusMessage(next.error)
       } else {
-        setStatusMessage(
-          curMode === 'tun'
-            ? 'Запуск Xray-core и поднятие интерфейса Wintun…'
-            : 'Запуск Xray-core…',
-        )
-        const next = await connectCore()
-        latestConnectionRef.current = next
-        setConnection(next)
-        if (next.connected) {
-          setStatusMessage(`Подключено: ${next.serverName ?? ''} (${modeLabel(next.proxyMode)}).`)
-        } else if (next.error) {
-          setStatusMessage(next.error)
-        } else {
-          setStatusMessage('Отключено.')
-        }
+        setStatusMessage('Отключено.')
       }
     } catch (err) {
       const msg = extractErr(err)
@@ -1065,6 +1121,11 @@ export default function App() {
       confirmedActiveServerIdRef.current = id
       latestConnectionRef.current = next
       setConnection(next)
+      if (next.error) {
+        setBannerError(next.error)
+        setStatusMessage(next.error)
+        return false
+      }
       setBannerError(null)
       return true
     } catch (err) {
@@ -1101,6 +1162,8 @@ export default function App() {
     try {
       const res = await importConfigs(importText)
       selectSeqRef.current += 1
+      const s = ++subMutSeqRef.current
+      lastAppliedSubMutSeqRef.current = s
       setServers(res.servers)
       setSubscriptions(res.subscriptions)
       confirmedActiveServerIdRef.current = res.activeServerId
@@ -1142,6 +1205,8 @@ export default function App() {
             : ''
       const res = await addSubscription(subName, subUrl, subViaTunnel, resolvedUa)
       selectSeqRef.current += 1
+      const s = ++subMutSeqRef.current
+      lastAppliedSubMutSeqRef.current = s
       setSubscriptions(res.subscriptions)
       setServers(res.servers)
       confirmedActiveServerIdRef.current = res.activeServerId
@@ -1185,6 +1250,8 @@ export default function App() {
     try {
       const res = await refreshSubscription(id)
       selectSeqRef.current += 1
+      const s = ++subMutSeqRef.current
+      lastAppliedSubMutSeqRef.current = s
       setSubscriptions(res.subscriptions)
       setServers(res.servers)
       confirmedActiveServerIdRef.current = res.activeServerId
@@ -1209,18 +1276,26 @@ export default function App() {
   }
 
   async function handleToggleSubViaTunnel(id: string, viaTunnel: boolean) {
+    const seq = ++subMutSeqRef.current
     try {
       const updated = await setSubscriptionViaTunnel(id, viaTunnel)
-      setSubscriptions(updated)
+      if (seq > lastAppliedSubMutSeqRef.current) {
+        lastAppliedSubMutSeqRef.current = seq
+        setSubscriptions(updated)
+      }
     } catch (err) {
       setBannerError(extractErr(err))
     }
   }
 
   async function handleChangeSubUserAgent(id: string, userAgent: string) {
+    const seq = ++subMutSeqRef.current
     try {
       const updated = await setSubscriptionUserAgent(id, userAgent)
-      setSubscriptions(updated)
+      if (seq > lastAppliedSubMutSeqRef.current) {
+        lastAppliedSubMutSeqRef.current = seq
+        setSubscriptions(updated)
+      }
     } catch (err) {
       setBannerError(extractErr(err))
     }
@@ -1284,6 +1359,13 @@ export default function App() {
       const boot = await importEncryptedBackup(backupImportRaw, backupPassword)
       saveSeqRef.current += 1
       selectSeqRef.current += 1
+      const s = ++subMutSeqRef.current
+      lastAppliedSubMutSeqRef.current = s
+      lastGeoPrefsRef.current = {
+        activePresetId: boot.prefs.activePresetId,
+        presets: boot.prefs.presets,
+        geoSource: boot.prefs.geoSource,
+      }
       savedVersionRef.current = dirtyVersionRef.current
       setFieldErrors({})
       setAppInfo(boot.info)
@@ -1324,7 +1406,7 @@ export default function App() {
       // Restore dirty state if decryption/import failed so unsaved edits before opening modal persist.
       if (prevSavedVersion < dirtyVersionRef.current) {
         savedVersionRef.current = Math.min(savedVersionRef.current, prevSavedVersion)
-        void flushDirtyPrefs().catch((e: unknown) => setBannerError(extractErr(e)))
+        void flushDirtyPrefs().catch(showSaveError)
       }
       setBackupFeedback(extractErr(err))
     } finally {
@@ -1414,6 +1496,8 @@ export default function App() {
     if (refreshingSubId || deletingSubId || deletingServerId) return
     setDeletingSubId(id)
     selectSeqRef.current += 1
+    const s = ++subMutSeqRef.current
+    lastAppliedSubMutSeqRef.current = s
     try {
       const res = await deleteSubscription(id)
       setSubscriptions(res.subscriptions)
@@ -1831,6 +1915,32 @@ export default function App() {
     }))
   }
 
+  // Keep ServerRow memo effective by passing stable ref-backed callbacks into ServersView.
+  const serverRowActionsRef = useRef({
+    select: handleSelectServer,
+    copy: handleCopyServerUri,
+    showQr: handleShowServerQr,
+    del: handleDeleteServer,
+  })
+  serverRowActionsRef.current = {
+    select: handleSelectServer,
+    copy: handleCopyServerUri,
+    showQr: handleShowServerQr,
+    del: handleDeleteServer,
+  }
+  const onSelectServerStable = useCallback((id: string) => {
+    void serverRowActionsRef.current.select(id)
+  }, [])
+  const onCopyServerUriStable = useCallback((srv: ServerView) => {
+    void serverRowActionsRef.current.copy(srv)
+  }, [])
+  const onShowServerQrStable = useCallback((srv: ServerView) => {
+    void serverRowActionsRef.current.showQr(srv)
+  }, [])
+  const onDeleteServerStable = useCallback((id: string) => {
+    void serverRowActionsRef.current.del(id)
+  }, [])
+
   const ThemeIcon = prefs.theme === 'dark' ? Moon : prefs.theme === 'light' ? Sun : Monitor
   const isBeta = appInfo.version.startsWith('0.')
   const displayVersion = formatVer(appInfo.version)
@@ -1983,6 +2093,11 @@ export default function App() {
                   type="button"
                   aria-pressed={active}
                   onClick={() => setProxyMode(mode)}
+                  title={
+                    active && appInfo.sessionProxyModeOverride
+                      ? 'Временно для этой сессии (в настройках сохранён TUN). Нажмите ещё раз, чтобы сохранить System Proxy постоянно.'
+                      : undefined
+                  }
                   className={cn(
                     'h-7 whitespace-nowrap rounded-md px-2.5 font-medium transition-colors cursor-pointer',
                     active
@@ -1990,7 +2105,7 @@ export default function App() {
                       : 'text-muted-foreground hover:text-foreground',
                   )}
                 >
-                  {label}
+                  {active && appInfo.sessionProxyModeOverride ? `${label} (сессия)` : label}
                 </button>
               )
             })}
@@ -2086,10 +2201,10 @@ export default function App() {
             onChangeSubUserAgent={(id, ua) => void handleChangeSubUserAgent(id, ua)}
             onRefreshSubscription={(id) => void handleRefreshSubscription(id)}
             onDeleteSubscription={requestDeleteSubscription}
-            onSelectServer={(id) => void handleSelectServer(id)}
-            onCopyServerUri={(srv) => void handleCopyServerUri(srv)}
-            onShowServerQr={(srv) => void handleShowServerQr(srv)}
-            onDeleteServer={(id) => void handleDeleteServer(id)}
+            onSelectServer={onSelectServerStable}
+            onCopyServerUri={onCopyServerUriStable}
+            onShowServerQr={onShowServerQrStable}
+            onDeleteServer={onDeleteServerStable}
           />
         ) : null}
 
@@ -2210,8 +2325,9 @@ export default function App() {
             actionNotice={logActionNotice}
             onToggleDebugMode={(v) => updatePrefs((prev) => ({ ...prev, debugMode: v }))}
             onClearLogs={() => {
-              void clearCoreLogs().catch((err: unknown) => setBannerError(extractErr(err)))
-              clearLogsStore()
+              void clearCoreLogs()
+                .then(() => clearLogsStore())
+                .catch((err: unknown) => setBannerError(extractErr(err)))
             }}
             onOpenDiagnostics={() => void handleOpenDiagnostics()}
             onAddDomainRule={handleAddDomainFromLog}
@@ -2247,7 +2363,6 @@ export default function App() {
         onRevealDiagnostics={(p) => void handleRevealDiagnostics(p)}
         updateOpen={updateOpen}
         updateResult={updateResult}
-        updateProgress={updateProgress}
         installingUpdate={installingUpdate}
         onUpdateOpenChange={setUpdateOpen}
         onOpenReleasePage={(url) => void handleOpenReleasePage(url)}

@@ -16,9 +16,28 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub settings: Arc<Mutex<NoctisSettings>>,
     pub xray: Arc<XrayManager>,
-    pub geo_index: Arc<Mutex<Option<GeoIndex>>>,
+    pub geo_index: Arc<Mutex<Option<Arc<GeoIndex>>>>,
+    /// One-session proxy mode override (e.g. `"system"` when TUN UAC auto-elevation was skipped
+    /// or cancelled) so persisted `"tun"` in `settings.json` is never silently overwritten.
+    pub session_proxy_mode: Arc<Mutex<Option<String>>>,
     pub startup_warning: Option<String>,
+    pub uac_safety_warning: Option<String>,
     pub read_only: bool,
+}
+
+impl AppState {
+    pub fn effective_prefs(&self, persisted: &store::Preferences) -> store::Preferences {
+        let mut prefs = persisted.clone();
+        if let Some(mode) = self
+            .session_proxy_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            prefs.proxy_mode = mode.clone();
+        }
+        prefs
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -101,17 +120,23 @@ pub fn run() {
                 let _ = store_for_setup.save(&loaded.settings);
             }
 
+            let uac_safety_warning = if !elevated {
+                std::env::current_exe().ok().and_then(|exe| {
+                    system::autostart::check_uac_elevation_safety(&exe, store_for_setup.data_dir())
+                })
+            } else {
+                None
+            };
+            let mut session_proxy_override: Option<String> = None;
+
             // Auto-elevate on startup if the user opted into TUN auto-elevation and we are not yet elevated.
             if loaded.settings.prefs.proxy_mode == "tun"
                 && loaded.settings.prefs.tun_auto_elevate
                 && !elevated
             {
-                let safety_warning = std::env::current_exe().ok().and_then(|exe| {
-                    system::autostart::check_uac_elevation_safety(&exe, store_for_setup.data_dir())
-                });
-                if let Some(warn) = safety_warning {
+                if let Some(warn) = uac_safety_warning.as_ref() {
                     // Never silently auto-elevate from a user-writable or symlinked/junctioned folder.
-                    loaded.settings.prefs.proxy_mode = "system".to_string();
+                    session_proxy_override = Some("system".to_string());
                     extra_notices.push(format!(
                         "Автоповышение прав для TUN пропущено — эта сессия запущена в режиме System Proxy. {warn}"
                     ));
@@ -122,15 +147,16 @@ pub fn run() {
                             return Ok(());
                         }
                         Ok(false) => {
-                            // Keep `tun_auto_elevate` saved on disk, but fall back this session to System Proxy.
-                            loaded.settings.prefs.proxy_mode = "system".to_string();
+                            // Keep `proxy_mode: "tun"` and `tun_auto_elevate` saved on disk,
+                            // falling back ONLY this session to System Proxy.
+                            session_proxy_override = Some("system".to_string());
                             extra_notices.push(
                                 "Окно UAC было отменено — эта сессия запущена в режиме System Proxy (настройка автоповышения для TUN сохранена)."
                                     .to_string(),
                             );
                         }
                         Err(err) => {
-                            loaded.settings.prefs.proxy_mode = "system".to_string();
+                            session_proxy_override = Some("system".to_string());
                             extra_notices.push(err);
                         }
                     }
@@ -141,7 +167,6 @@ pub fn run() {
             system::autostart::sync_portable_autostart_on_startup(
                 store_for_setup.is_portable(),
                 loaded.settings.prefs.autostart,
-                elevated,
             );
             if elevated {
                 system::autostart::cleanup_stale_task_xml_files();
@@ -154,7 +179,9 @@ pub fn run() {
                 settings: Arc::new(Mutex::new(loaded.settings)),
                 xray: Arc::new(XrayManager::new()),
                 geo_index: Arc::clone(&geo_index),
+                session_proxy_mode: Arc::new(Mutex::new(session_proxy_override)),
                 startup_warning,
+                uac_safety_warning,
                 read_only: loaded.read_only,
             });
 
@@ -184,9 +211,10 @@ pub fn run() {
                 .settings
                 .lock()
                 .map(|g| {
-                    g.prefs.auto_connect_on_start
+                    let eff = state.effective_prefs(&g.prefs);
+                    eff.auto_connect_on_start
                         && !g.servers.is_empty()
-                        && (g.prefs.proxy_mode != "tun" || elevated)
+                        && (eff.proxy_mode != "tun" || elevated)
                 })
                 .unwrap_or(false);
             if should_auto_connect {
@@ -369,7 +397,7 @@ fn run_scheduler_tick(
                 g.subscriptions
                     .iter()
                     .filter_map(|sub| {
-                        let hours = sub.update_interval_hours.filter(|&h| h >= 1)?;
+                        let hours = sub.update_interval_hours.filter(|&h| h >= 1).unwrap_or(24);
                         let age = now.saturating_sub(sub.updated_at.unwrap_or(0));
                         if age < u64::from(hours) * 3600 {
                             return None;
@@ -410,13 +438,10 @@ fn run_scheduler_tick(
             }
             Err(err) => {
                 last_failed.insert(sub_id, std::time::Instant::now());
-                let host = xray::parser::subscription_display_host(&sub_url);
                 state.xray.push_log(
                     Some(app),
                     "WARN",
-                    format!(
-                        "Не удалось обновить подписку «{sub_name_hint}» ({host}) по расписанию: {err}"
-                    ),
+                    format!("Не удалось обновить подписку «{sub_name_hint}» по расписанию: {err}"),
                 );
                 continue;
             }
@@ -444,19 +469,13 @@ fn run_scheduler_tick(
                 continue;
             }
             *guard = updated;
-            let connected_orphaned = status.connected
-                && status
-                    .server_id
-                    .as_deref()
-                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-            let connecting_orphaned = state.xray.is_connecting()
-                && prev_active_id
-                    .as_deref()
-                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-            let orphaned = connected_orphaned || connecting_orphaned;
-            if orphaned {
-                state.xray.bump_generation();
-            }
+            let orphaned = commands::check_and_mark_orphaned_server(
+                &state.xray,
+                &status,
+                prev_active_id.as_deref(),
+                &guard.servers,
+                None,
+            );
             let payload = SubscriptionsUpdatedEvent {
                 subscriptions: guard
                     .subscriptions
@@ -524,6 +543,7 @@ fn run_scheduler_tick(
         ) {
             Ok(idx) => {
                 *last_geo_failed = None;
+                let _ = app.emit("geo-updated", ());
                 state.xray.push_log(
                     Some(app),
                     "INFO",

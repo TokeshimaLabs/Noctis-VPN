@@ -257,20 +257,19 @@ fn run_netwatch_tick(
         .settings
         .lock()
         .map(|g| {
-            (
-                g.prefs.auto_reconnect_network,
-                g.prefs.tun_name.clone(),
-                g.prefs.proxy_mode.clone(),
-            )
+            let eff = state.effective_prefs(&g.prefs);
+            (eff.auto_reconnect_network, eff.tun_name, eff.proxy_mode)
         })
         .unwrap_or((false, String::new(), String::new()));
 
     // Clear pending retry if user manually disconnected/reconnected, disabled the option,
     // switched to Manual mode, or exceeded retry limits.
     let mode_supported = matches!(proxy_mode.as_str(), "tun" | "system");
+    let desired_connected = state.xray.is_desired_connected();
     if let Some(ref r) = retry {
         let user_acted = state.xray.current_generation() != r.expected_gen;
         if status.connected
+            || !desired_connected
             || user_acted
             || !enabled
             || !mode_supported
@@ -285,11 +284,6 @@ fn run_netwatch_tick(
     // bringing it up before `session` is stored) so manual connects never trigger a 7s retry.
     let tun_luid = win::resolve_interface_luid(&tun_name);
     IGNORED_TUN_LUID.store(tun_luid, Ordering::Release);
-
-    let in_startup_cooldown = state
-        .xray
-        .elapsed_since_last_start()
-        .is_some_and(|d| d < Duration::from_secs(STARTUP_COOLDOWN_SECS));
 
     let cur_resume_seq = RESUME_EVENT_SEQ.load(Ordering::Acquire);
     let cur_net_seq = NET_EVENT_SEQ.load(Ordering::Acquire);
@@ -306,7 +300,7 @@ fn run_netwatch_tick(
         let cur_phys_route = win::physical_default_route(tun_luid);
         if cur_phys_route != *last_phys_route {
             *last_phys_route = cur_phys_route;
-            if !in_startup_cooldown && cur_phys_route.is_some() && pending.is_none() {
+            if cur_phys_route.is_some() && pending.is_none() {
                 *pending = Some((Instant::now(), "смена сетевого маршрута", false));
             }
         }
@@ -334,7 +328,9 @@ fn run_netwatch_tick(
                 *pending = None;
                 let can_reconnect = enabled
                     && mode_supported
-                    && ((status.connected && status.proxy_mode == proxy_mode) || retry.is_some());
+                    && ((status.connected && status.proxy_mode == proxy_mode)
+                        || retry.is_some()
+                        || desired_connected);
                 can_reconnect.then_some(reason)
             }
         } else if let Some(ref r) = retry {
@@ -352,6 +348,9 @@ fn run_netwatch_tick(
     let Some(reason) = should_attempt else {
         return;
     };
+    if crate::xray::updater::is_xray_update_in_progress() {
+        return;
+    }
 
     let expected_gen = retry
         .as_ref()

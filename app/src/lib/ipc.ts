@@ -157,7 +157,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.4.6',
+        version: __APP_VERSION__,
         xrayVersion: 'v26.11.9',
         xrayPinnedVersion: 'v26.11.9',
         xrayIsCustom: false,
@@ -167,6 +167,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
         startupWarning: null,
         uacSafetyWarning: null,
         readOnly: false,
+        sessionProxyModeOverride: false,
       },
       prefs: DEFAULT_PREFS,
       servers: [],
@@ -180,9 +181,12 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   return call<BootstrapState>('get_bootstrap_state')
 }
 
-export async function savePreferences(prefs: Preferences): Promise<ConnectionStatus> {
+export async function savePreferences(
+  prefs: Preferences,
+  commitProxyMode = false,
+): Promise<ConnectionStatus> {
   if (!isTauriRuntime()) return EMPTY_CONNECTION
-  return call<ConnectionStatus>('save_preferences', { prefs })
+  return call<ConnectionStatus>('save_preferences', { prefs, commitProxyMode })
 }
 
 export async function selectServer(id: string): Promise<ConnectionStatus> {
@@ -407,8 +411,8 @@ export async function importEncryptedBackup(raw: string, password: string): Prom
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: '0.4.6',
-      latestVersion: '0.4.6',
+      currentVersion: __APP_VERSION__,
+      latestVersion: __APP_VERSION__,
       updateAvailable: false,
       isPortable: false,
       canAutoInstall: false,
@@ -437,6 +441,7 @@ export async function subscribeCoreEvents(handlers: {
   onLog: (entry: LogEntry) => void
   onUpdateProgress: (progress: UpdateProgress) => void
   onSubscriptionsUpdated: (payload: SubscriptionsUpdatedPayload) => void
+  onGeoUpdated?: () => void
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {}
   const { listen } = await import('@tauri-apps/api/event')
@@ -457,6 +462,10 @@ export async function subscribeCoreEvents(handlers: {
         handlers.onSubscriptionsUpdated(e.payload),
       ),
     )
+    if (handlers.onGeoUpdated) {
+      const onGeoUpdated = handlers.onGeoUpdated
+      unlisteners.push(await listen('geo-updated', () => onGeoUpdated()))
+    }
   } catch (err) {
     for (const fn of unlisteners) fn()
     throw err

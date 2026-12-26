@@ -206,11 +206,12 @@ pub async fn update_geo_files(
 pub async fn preview_diagnostics_archive(
     state: State<'_, AppState>,
 ) -> Result<DiagnosticsPreview, String> {
-    let settings = state
+    let mut settings = state
         .settings
         .lock()
         .map_err(|_| "settings lock poisoned".to_string())?
         .clone();
+    settings.prefs = state.effective_prefs(&settings.prefs);
     let conn = state.xray.status();
     let logs = state.xray.logs();
     let is_portable = state.store.is_portable();
@@ -236,11 +237,12 @@ pub async fn export_diagnostics_archive(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<DiagnosticsExportResult, String> {
-    let settings = state
+    let mut settings = state
         .settings
         .lock()
         .map_err(|_| "settings lock poisoned".to_string())?
         .clone();
+    settings.prefs = state.effective_prefs(&settings.prefs);
     let conn = state.xray.status();
     let logs = state.xray.logs();
     let is_portable = state.store.is_portable();
@@ -414,11 +416,11 @@ pub async fn import_encrypted_backup(
     let store = Arc::clone(&state.store);
     let settings_arc = Arc::clone(&state.settings);
     let xray = Arc::clone(&state.xray);
+    let session_mode_arc = Arc::clone(&state.session_proxy_mode);
     let app_clone = app.clone();
 
     let needs_task_removal = tauri::async_runtime::spawn_blocking(move || {
         let mut restored = parse_encrypted_backup(&raw, &password)?;
-        let _ = xray.stop(Some(&app_clone));
         let autostart_resync = {
             let mut guard = settings_arc
                 .lock()
@@ -431,8 +433,10 @@ pub async fn import_encrypted_backup(
             let should_sync = restored.prefs.autostart && prev_needs_task != next_needs_task;
             store.save(&restored)?;
             *guard = restored;
+            *session_mode_arc.lock().unwrap_or_else(|e| e.into_inner()) = None;
             should_sync.then_some(next_needs_task)
         };
+        let _ = xray.stop(Some(&app_clone));
         let mut needs_elevated_task_removal = false;
         if let Some(needs_task) = autostart_resync {
             match crate::system::autostart::sync_autostart(true, needs_task, is_elevated(), false) {
@@ -485,7 +489,8 @@ pub async fn update_xray_core(
             .or_else(|| guard.servers.first())
             .cloned();
         let preset = guard.prefs.active_preset().cloned();
-        let ctx = srv.zip(preset).map(|(s, p)| (guard.prefs.clone(), s, p));
+        let eff_prefs = state.effective_prefs(&guard.prefs);
+        let ctx = srv.zip(preset).map(|(s, p)| (eff_prefs, s, p));
         (socks, ctx)
     };
 
@@ -523,7 +528,22 @@ pub async fn update_xray_core(
             });
         };
 
-        let (was_active, activate_res) =
+        // Validate active preset geo tags BEFORE stopping VPN so invalid geo rules never
+        // trigger a false Xray-core rollback blaming the new binary.
+        if let Some((_, _, ref preset)) = user_ctx {
+            let (_, geo_idx) =
+                get_or_load_geo_index(&st_ref.geo_index, &data_dir, res_dir.as_deref())?;
+            let issues = validate_preset_geo_tags(preset, &geo_idx);
+            if !issues.is_empty() {
+                let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
+                return Err(format!(
+                    "Обновление ядра отменено: неизвестные geo-теги в активном пресете ({}). Исправьте правила или обновите geo-базу.",
+                    tags.join(", ")
+                ));
+            }
+        }
+
+        let (was_active, post_gen, activate_res) =
             st_ref
                 .xray
                 .stop_and_run_exclusive(Some(&app_clone), false, || {
@@ -533,19 +553,26 @@ pub async fn update_xray_core(
             Ok(b) => b,
             Err(err) => {
                 if was_active {
-                    let _ = crate::commands::connection::connect_blocking(&app_clone, &st_ref);
+                    let _ = crate::commands::connection::connect_blocking_if_gen(
+                        &app_clone, &st_ref, post_gen,
+                    );
                 }
                 return Err(err);
             }
         };
 
         let connection = if was_active {
-            match crate::commands::connection::connect_blocking(&app_clone, &st_ref) {
-                Ok(conn) => {
+            match crate::commands::connection::connect_blocking_if_gen(
+                &app_clone, &st_ref, post_gen,
+            ) {
+                crate::commands::connection::CasConnectOutcome::Connected
+                | crate::commands::connection::CasConnectOutcome::Superseded => {
                     crate::xray::updater::cleanup_xray_backup(&backup);
-                    Some(conn)
+                    Some(st_ref.xray.status())
                 }
-                Err(start_err) => {
+                crate::commands::connection::CasConnectOutcome::Failed {
+                    error: start_err, ..
+                } => {
                     st_ref.xray.push_log(
                         Some(&app_clone),
                         "WARN",
@@ -554,14 +581,18 @@ pub async fn update_xray_core(
                             staged.version
                         ),
                     );
-                    let _ = st_ref
-                        .xray
-                        .stop_and_run_exclusive(Some(&app_clone), true, || {
-                            crate::xray::updater::rollback_xray_backup(&backup);
-                        });
-                    if let Err(rollback_err) =
-                        crate::commands::connection::connect_blocking(&app_clone, &st_ref)
-                    {
+                    let (_, rb_gen, _) =
+                        st_ref
+                            .xray
+                            .stop_and_run_exclusive(Some(&app_clone), true, || {
+                                crate::xray::updater::rollback_xray_backup(&backup);
+                            });
+                    if let crate::commands::connection::CasConnectOutcome::Failed {
+                        error: rollback_err,
+                        ..
+                    } = crate::commands::connection::connect_blocking_if_gen(
+                        &app_clone, &st_ref, rb_gen,
+                    ) {
                         st_ref.xray.push_log(
                             Some(&app_clone),
                             "ERROR",
@@ -616,7 +647,7 @@ pub async fn reset_xray_core(
         // Verify elevation/reparse preconditions BEFORE stopping the live VPN connection.
         crate::xray::updater::preflight_modify_xray_core(&data_dir, "сброса")?;
         let st_ref = app_clone.state::<AppState>();
-        let (was_active, remove_res) =
+        let (was_active, post_gen, remove_res) =
             st_ref
                 .xray
                 .stop_and_run_exclusive(Some(&app_clone), false, || {
@@ -624,14 +655,21 @@ pub async fn reset_xray_core(
                 });
         if let Err(err) = remove_res {
             if was_active {
-                let _ = crate::commands::connection::connect_blocking(&app_clone, &st_ref);
+                let _ = crate::commands::connection::connect_blocking_if_gen(
+                    &app_clone, &st_ref, post_gen,
+                );
             }
             return Err(err);
         }
         let connection = if was_active {
-            match crate::commands::connection::connect_blocking(&app_clone, &st_ref) {
-                Ok(conn) => Some(conn),
-                Err(err) => {
+            match crate::commands::connection::connect_blocking_if_gen(
+                &app_clone, &st_ref, post_gen,
+            ) {
+                crate::commands::connection::CasConnectOutcome::Connected
+                | crate::commands::connection::CasConnectOutcome::Superseded => {
+                    Some(st_ref.xray.status())
+                }
+                crate::commands::connection::CasConnectOutcome::Failed { error: err, .. } => {
                     let mut st = st_ref.xray.status();
                     st.error = Some(err);
                     Some(st)

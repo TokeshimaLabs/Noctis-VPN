@@ -1,15 +1,20 @@
 [package]
 name = "noctis"
-version = "0.4.6"
+version = "0.4.7"
 description = "Noctis — Windows desktop VPN client powered by Xray-core"
 authors = ["Tokeshima"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.97"
 
 [lib]
 name = "noctis_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

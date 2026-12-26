@@ -7,6 +7,8 @@ use std::{
 };
 
 const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024; // 1 MB per file (2 files max: noctis.log + noctis.log.1)
+const MAX_ROTATE_FAIL_BYTES: u64 = MAX_LOG_FILE_BYTES * 2;
+const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 const LOG_FILE_NAME: &str = "noctis.log";
 const LOG_BACKUP_NAME: &str = "noctis.log.1";
@@ -17,6 +19,8 @@ struct DiskLogger {
     writer: Option<BufWriter<File>>,
     written_bytes: u64,
     last_flush: Instant,
+    last_rotate_fail: Option<Instant>,
+    disabled: bool,
 }
 
 impl DiskLogger {
@@ -27,11 +31,32 @@ impl DiskLogger {
             writer: None,
             written_bytes: 0,
             last_flush: Instant::now(),
+            last_rotate_fail: None,
+            disabled: false,
         }
+    }
+
+    fn check_elevated_safety(&mut self) -> bool {
+        if self.disabled {
+            return false;
+        }
+        if crate::system::is_elevated()
+            && crate::system::autostart::has_reparse_point_in_data_dir(&self.dir)
+        {
+            if let Some(mut w) = self.writer.take() {
+                let _ = w.flush();
+            }
+            self.disabled = true;
+            return false;
+        }
+        true
     }
 
     fn ensure_open(&mut self) -> std::io::Result<()> {
         if self.writer.is_some() {
+            return Ok(());
+        }
+        if !self.check_elevated_safety() {
             return Ok(());
         }
         let active = self.dir.join(LOG_FILE_NAME);
@@ -43,14 +68,27 @@ impl DiskLogger {
     }
 
     fn rotate(&mut self) -> std::io::Result<()> {
+        if !self.check_elevated_safety() {
+            return Ok(());
+        }
+        if self
+            .last_rotate_fail
+            .is_some_and(|t| t.elapsed() < ROTATE_RETRY_BACKOFF)
+        {
+            return Ok(());
+        }
         if let Some(mut w) = self.writer.take() {
             let _ = w.flush();
         }
         let active = self.dir.join(LOG_FILE_NAME);
         let backup = self.dir.join(LOG_BACKUP_NAME);
         if active.exists() {
-            // If rename fails (e.g. AV sharing violation), keep real file length instead of resetting to 0.
-            let _ = fs::rename(&active, &backup);
+            if fs::rename(&active, &backup).is_err() {
+                // Back off on AV/sharing lock instead of retrying rename on every single log line.
+                self.last_rotate_fail = Some(Instant::now());
+            } else {
+                self.last_rotate_fail = None;
+            }
         }
         let file = OpenOptions::new().create(true).append(true).open(&active)?;
         self.written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -62,14 +100,23 @@ impl DiskLogger {
     fn write_line(&mut self, ts: u64, level: &str, message: &str) -> std::io::Result<()> {
         // Never persist DEBUG lines to disk: avoids high-frequency pipe stalls during Debug bursts
         // and prevents visited domains from accumulating permanently in `noctis.log`.
-        if level.eq_ignore_ascii_case("DEBUG") {
+        if level.eq_ignore_ascii_case("DEBUG") || self.disabled {
             return Ok(());
         }
         self.ensure_open()?;
+        if self.disabled {
+            return Ok(());
+        }
         let formatted = format!("[{ts}] [{level}] {message}\n");
         let line_len = formatted.len() as u64;
         if self.written_bytes.saturating_add(line_len) > self.max_bytes {
             self.rotate()?;
+        }
+        // Cap growth if rotation keeps failing (e.g. locked by AV) so noctis.log never grows unbounded.
+        if self.written_bytes.saturating_add(line_len)
+            > MAX_ROTATE_FAIL_BYTES.max(self.max_bytes * 2)
+        {
+            return Ok(());
         }
         if let Some(ref mut w) = self.writer {
             w.write_all(formatted.as_bytes())?;

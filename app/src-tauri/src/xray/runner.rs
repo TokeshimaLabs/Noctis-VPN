@@ -1,5 +1,4 @@
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Read, Write},
@@ -23,7 +22,7 @@ use crate::{
         pick_free_local_port, random_hex_128, restore_system_proxy, tray::refresh_tray_status,
         wfp::WfpKillSwitch, JobGuard,
     },
-    xray::config::{build_delay_probe_config, build_xray_config},
+    xray::config::{build_delay_probe_config, build_xray_config_for_version},
 };
 
 const MAX_LOG_LINES: usize = 500;
@@ -32,7 +31,7 @@ const STARTUP_WAIT_MS: u64 = 3000;
 const STARTUP_WAIT_TUN_MS: u64 = 6500;
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::system::CREATE_NO_WINDOW;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +94,8 @@ pub struct XrayManager {
     /// restarts (e.g. `save_preferences` finishing after user clicked Disconnect) are dropped.
     generation: Arc<AtomicU64>,
     in_flight_connects: AtomicUsize,
+    /// Tracks whether the user intends VPN to stay connected (cleared only by explicit `stop()`).
+    desired_connected: AtomicBool,
     degraded: AtomicBool,
     last_start: Mutex<Option<Instant>>,
     session: Arc<Mutex<Option<ActiveSession>>>,
@@ -117,6 +118,7 @@ impl XrayManager {
             lifecycle: Arc::new(Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
             in_flight_connects: AtomicUsize::new(0),
+            desired_connected: AtomicBool::new(false),
             degraded: AtomicBool::new(false),
             last_start: Mutex::new(None),
             session: Arc::new(Mutex::new(None)),
@@ -171,6 +173,10 @@ impl XrayManager {
 
     pub fn is_connecting(&self) -> bool {
         self.in_flight_connects.load(Ordering::Acquire) > 0
+    }
+
+    pub fn is_desired_connected(&self) -> bool {
+        self.desired_connected.load(Ordering::Acquire)
     }
 
     pub fn is_tun_fakeip_active(&self) -> bool {
@@ -299,7 +305,8 @@ impl XrayManager {
         };
 
         let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
-        let xray_bin = resolve_xray_binary_for(data_dir)?;
+        let resolved_xray = crate::xray::updater::resolve_active_xray(data_dir)?;
+        let xray_bin = resolved_xray.binary_path;
         if is_tun {
             let wintun = xray_bin
                 .parent()
@@ -315,13 +322,14 @@ impl XrayManager {
             let _ = restore_system_proxy(data_dir);
         }
 
-        let config = build_xray_config(
+        let config = build_xray_config_for_version(
             prefs,
             server,
             preset,
             metrics_port,
             local_sys_http_port,
             Some((health_port, health_pass.as_str())),
+            Some(resolved_xray.version.as_str()),
         )?;
         let config_json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
 
@@ -345,7 +353,7 @@ impl XrayManager {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let started_flag = Arc::new(AtomicBool::new(false));
-        let startup_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let startup_lines = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(32)));
 
         // Stream stdout/stderr immediately so startup readiness and errors are captured live.
         for stream in [
@@ -373,9 +381,10 @@ impl XrayManager {
                     }
                     {
                         let mut buf = captured.lock().unwrap_or_else(|e| e.into_inner());
-                        if buf.len() < 32 {
-                            buf.push(redacted.clone());
+                        if buf.len() >= 32 {
+                            buf.pop_front();
                         }
+                        buf.push_back(redacted.clone());
                     }
                     let level = classify_xray_log_level(trimmed);
                     push_log_shared(&logs, &seq, Some(&app_clone), level, redacted);
@@ -537,6 +546,7 @@ impl XrayManager {
                 data_dir: data_dir.to_path_buf(),
                 health_probe: (health_port, health_pass),
             });
+            self.desired_connected.store(true, Ordering::Release);
         }
 
         // Poll /debug/vars for live traffic & detect unexpected process exit.
@@ -670,33 +680,42 @@ impl XrayManager {
     }
 
     pub fn stop(&self, app: Option<&AppHandle>) -> Result<ConnectionStatus, String> {
-        // Invalidate any in-flight `save_preferences`/`select_server` restart before waiting on lifecycle.
+        // Clear desired_connected and invalidate any in-flight restart before waiting on lifecycle,
+        // then clear again under `lifecycle` so a racing `start()` can never leave it set.
+        self.desired_connected.store(false, Ordering::Release);
         self.bump_generation();
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        self.desired_connected.store(false, Ordering::Release);
         self.stop_session_internal(app, true)
     }
 
     /// Stops any running/in-flight Xray session and executes `f` while holding `lifecycle` so
     /// binary swaps/resets never race with concurrent `start()`, `netwatch`, or `health` restarts.
-    /// Returns `(was_active_or_connecting, f_result)`.
+    /// Returns `(was_active_or_connecting, post_gen, f_result)`.
     pub fn stop_and_run_exclusive<T, F: FnOnce() -> T>(
         &self,
         app: Option<&AppHandle>,
         preserve_kill_switch: bool,
         f: F,
-    ) -> (bool, T) {
+    ) -> (bool, u64, T) {
         let was_connecting = self.is_connecting();
-        self.bump_generation();
+        let post_gen = self.bump_generation();
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let was_connected = self
             .session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
+        let had_ks = self
+            .kill_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         let was_active = was_connected || was_connecting;
-        // Preserve WFP Kill Switch across a planned reconnect or rollback so no packets leak.
-        let _ = self.stop_session_internal(app, !(was_active || preserve_kill_switch));
-        (was_active, f())
+        // Preserve any already-active WFP Kill Switch across planned swaps or rollbacks so
+        // core updates/resets can never silently drop a crash-held Kill Switch.
+        let _ = self.stop_session_internal(app, !(was_active || preserve_kill_switch || had_ks));
+        (was_active, post_gen, f())
     }
 
     fn stop_session_internal(
@@ -777,7 +796,7 @@ pub fn probe_real_delays(
 
     let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
     let Some(_probe_guard) = crate::xray::updater::acquire_probe_xray_read_guard() else {
-        return Ok(servers.iter().map(|s| (s.id.clone(), -1)).collect());
+        return Err("Выполняется обновление ядра Xray-core — повторите замер позже.".to_string());
     };
     let xray_bin = resolve_xray_binary_for(data_dir)?;
     let overall_deadline = Instant::now() + PROBE_OVERALL_DEADLINE;
@@ -791,6 +810,10 @@ pub fn probe_real_delays(
         overall_deadline,
         &mut final_results,
     )?;
+
+    if crate::xray::updater::is_probe_cancel_requested() {
+        return Err("Замер Real Delay прерван из-за обновления ядра Xray-core.".to_string());
+    }
 
     for srv in servers {
         final_results.entry(srv.id.clone()).or_insert(-1);
@@ -1105,6 +1128,7 @@ pub fn resolve_xray_binary_for(data_dir: &Path) -> Result<PathBuf, String> {
     crate::xray::updater::resolve_active_xray(data_dir).map(|r| r.binary_path)
 }
 
+#[cfg(test)]
 pub fn resolve_xray_binary() -> Result<PathBuf, String> {
     resolve_bundled_xray_binary()
 }
@@ -1161,11 +1185,40 @@ fn spawn_xray_with_stdin(
     Ok((child, job))
 }
 
-fn fetch_debug_vars(port: u16) -> Result<Value, String> {
+#[derive(Deserialize, Default)]
+struct XrayDebugVars {
+    #[serde(default)]
+    stats: Option<XrayStatsSection>,
+}
+
+#[derive(Deserialize, Default)]
+struct XrayStatsSection {
+    #[serde(default)]
+    outbound: Option<XrayOutboundStats>,
+}
+
+#[derive(Deserialize, Default)]
+struct XrayOutboundStats {
+    #[serde(default)]
+    proxy: Option<XrayTrafficCounter>,
+}
+
+#[derive(Deserialize, Default)]
+struct XrayTrafficCounter {
+    #[serde(default)]
+    uplink: u64,
+    #[serde(default)]
+    downlink: u64,
+}
+
+fn fetch_debug_vars(port: u16) -> Result<XrayDebugVars, String> {
     fetch_debug_vars_with_timeout(port, Duration::from_millis(600))
 }
 
-fn fetch_debug_vars_with_timeout(port: u16, connect_timeout: Duration) -> Result<Value, String> {
+fn fetch_debug_vars_with_timeout(
+    port: u16,
+    connect_timeout: Duration,
+) -> Result<XrayDebugVars, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream =
         TcpStream::connect_timeout(&addr, connect_timeout).map_err(|e| e.to_string())?;
@@ -1192,17 +1245,17 @@ fn fetch_debug_vars_with_timeout(port: u16, connect_timeout: Duration) -> Result
     serde_json::from_slice(body).map_err(|e| e.to_string())
 }
 
-fn parse_outbound_traffic(vars: &Value) -> (u64, u64) {
+fn parse_outbound_traffic(vars: &XrayDebugVars) -> (u64, u64) {
     // Count only VPN tunnel (`proxy`) outbound bytes; exclude `direct`, `block`, and internal tags.
     let Some(proxy) = vars
-        .pointer("/stats/outbound/proxy")
-        .and_then(Value::as_object)
+        .stats
+        .as_ref()
+        .and_then(|s| s.outbound.as_ref())
+        .and_then(|o| o.proxy.as_ref())
     else {
         return (0, 0);
     };
-    let up = proxy.get("uplink").and_then(Value::as_u64).unwrap_or(0);
-    let down = proxy.get("downlink").and_then(Value::as_u64).unwrap_or(0);
-    (up, down)
+    (proxy.uplink, proxy.downlink)
 }
 
 fn classify_xray_log_level(line: &str) -> &'static str {
@@ -1233,8 +1286,7 @@ fn classify_xray_log_level(line: &str) -> &'static str {
 }
 
 pub(crate) fn redact_log_line(line: &str) -> String {
-    let mut out = line.to_string();
-    for marker in [
+    const MARKERS: &[&str] = &[
         "password=",
         "pbk=",
         "sid=",
@@ -1243,23 +1295,8 @@ pub(crate) fn redact_log_line(line: &str) -> String {
         "token=",
         "secret=",
         "auth=",
-    ] {
-        let mut cursor = 0;
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(rel) = lower[cursor..].find(marker) else {
-                break;
-            };
-            let start = cursor + rel + marker.len();
-            let end = out[start..]
-                .find(['&', ' ', '"', '\'', ',', ';'])
-                .map(|i| start + i)
-                .unwrap_or(out.len());
-            out.replace_range(start..end, "***");
-            cursor = start + 3;
-        }
-    }
-    out
+    ];
+    crate::system::diagnostics::redact_kv_markers_with(line, MARKERS, "***")
 }
 
 fn push_log_shared(
@@ -1305,7 +1342,7 @@ mod tests {
 
     #[test]
     fn counts_only_proxy_outbound_traffic() {
-        let vars = json!({
+        let vars: XrayDebugVars = serde_json::from_value(json!({
             "stats": {
                 "outbound": {
                     "proxy": { "uplink": 1200, "downlink": 4800 },
@@ -1313,7 +1350,8 @@ mod tests {
                     "block": { "uplink": 999, "downlink": 999 }
                 }
             }
-        });
+        }))
+        .unwrap();
         assert_eq!(parse_outbound_traffic(&vars), (1200, 4800));
     }
 

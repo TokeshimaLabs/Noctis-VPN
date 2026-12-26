@@ -21,6 +21,9 @@ use std::{
 
 pub const PROXY_OVERRIDE_LIST: &str = "<local>;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*";
 
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 const PROXY_BACKUP_FILE: &str = "proxy-backup.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -187,7 +190,6 @@ mod win {
 
     const INTERNET_SETTINGS_PATH: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     /// Windows Job Object with `KILL_ON_JOB_CLOSE`: dropping this guard (or crashing Noctis)
     /// terminates every assigned child process (`xray.exe`) immediately.
@@ -252,28 +254,32 @@ mod win {
         }
     }
 
-    /// Checks whether the current Noctis process holds an elevated Administrator token.
+    /// Checks whether the current Noctis process holds an elevated Administrator token
+    /// (cached for the lifetime of the process since token elevation cannot change).
     pub fn is_elevated() -> bool {
-        let mut token: HANDLE = null_mut();
-        // SAFETY: pseudo-handle from GetCurrentProcess() is valid for OpenProcessToken.
-        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-        if opened == 0 || token.is_null() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-        let mut ret_len = 0u32;
-        // SAFETY: `elevation` buffer matches `TokenElevation` size.
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenElevation,
-                (&raw mut elevation).cast::<c_void>(),
-                size_of::<TOKEN_ELEVATION>() as u32,
-                &mut ret_len,
-            )
-        };
-        unsafe { CloseHandle(token) };
-        ok != 0 && elevation.TokenIsElevated != 0
+        static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            let mut token: HANDLE = null_mut();
+            // SAFETY: pseudo-handle from GetCurrentProcess() is valid for OpenProcessToken.
+            let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+            if opened == 0 || token.is_null() {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut ret_len = 0u32;
+            // SAFETY: `elevation` buffer matches `TokenElevation` size.
+            let ok = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    (&raw mut elevation).cast::<c_void>(),
+                    size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut ret_len,
+                )
+            };
+            unsafe { CloseHandle(token) };
+            ok != 0 && elevation.TokenIsElevated != 0
+        })
     }
 
     /// Flushes the Windows DNS resolver cache so FakeIP entries (`198.18.x.x` / `fc00::x`)

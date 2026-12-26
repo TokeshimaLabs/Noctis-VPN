@@ -90,6 +90,8 @@ fn build_http_agent(socks_proxy_url: Option<&str>) -> Result<ureq::Agent, String
             format!("Не удалось настроить SOCKS5-прокси для проверки обновлений: {e}")
         })?;
         cfg = cfg.proxy(Some(proxy));
+    } else {
+        cfg = cfg.proxy(None);
     }
     Ok(cfg.build().into())
 }

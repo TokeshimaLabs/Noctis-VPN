@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -156,7 +156,7 @@ fn ensure_geo_files_with_version(
     }
 
     if version_changed {
-        write_geo_meta_atomic(
+        let _ = write_geo_meta_atomic(
             &geo_dir,
             &GeoMeta {
                 origin: "bundled".to_string(),
@@ -170,17 +170,20 @@ fn ensure_geo_files_with_version(
     Ok((geo_dir, updated))
 }
 
-fn write_geo_meta_atomic(geo_dir: &Path, meta: &GeoMeta) {
-    let Ok(payload) = serde_json::to_string_pretty(meta) else {
-        return;
-    };
+fn write_geo_meta_atomic(geo_dir: &Path, meta: &GeoMeta) -> Result<(), String> {
+    let payload = serde_json::to_string_pretty(meta)
+        .map_err(|e| format!("Не удалось сериализовать метаданные geo: {e}"))?;
     let tmp = geo_dir.join(format!("{GEO_META_FILE}.tmp"));
     let target = geo_dir.join(GEO_META_FILE);
-    if let Ok(mut f) = File::create(&tmp) {
-        if f.write_all(payload.as_bytes()).is_ok() && f.sync_all().is_ok() {
-            let _ = fs::rename(&tmp, &target);
-        }
-    }
+    let mut f =
+        File::create(&tmp).map_err(|e| format!("Не удалось создать {}: {e}", tmp.display()))?;
+    f.write_all(payload.as_bytes())
+        .map_err(|e| format!("Не удалось записать {}: {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("Не удалось синхронизировать {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &target)
+        .map_err(|e| format!("Не удалось сохранить {}: {e}", target.display()))?;
+    Ok(())
 }
 
 /// Returns the unix timestamp of the last geo-database install/update from `.geo-meta.json`.
@@ -196,11 +199,11 @@ pub fn geo_last_updated_at(data_dir: &Path) -> Option<u64> {
 /// verifies SHA-256 against upstream `.sha256sum`, writes atomically under the geo lock, marks
 /// `.geo-meta.json` as `"custom"`, and refreshes [`GeoIndex`].
 pub fn update_geo_databases(
-    geo_cache: &Mutex<Option<GeoIndex>>,
+    geo_cache: &Mutex<Option<Arc<GeoIndex>>>,
     data_dir: &Path,
     geo_source: &str,
     socks_proxy_url: Option<&str>,
-) -> Result<GeoIndex, String> {
+) -> Result<Arc<GeoIndex>, String> {
     let (geoip_url, geoip_sum_url, geosite_url, geosite_sum_url) = match geo_source {
         "ru-blocked" => (
             "https://github.com/runetfreedom/russia-v2ray-rules-dat/releases/latest/download/geoip.dat",
@@ -224,6 +227,8 @@ pub fn update_geo_databases(
         let proxy = ureq::Proxy::new(proxy_url)
             .map_err(|e| format!("Не удалось настроить SOCKS5 для загрузки geo-баз: {e}"))?;
         cfg = cfg.proxy(Some(proxy));
+    } else {
+        cfg = cfg.proxy(None);
     }
     let agent: ureq::Agent = cfg.build().into();
 
@@ -274,14 +279,52 @@ pub fn update_geo_databases(
         }
         staged.push((tmp, dst));
     }
+    let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(2);
     for (tmp, dst) in &staged {
+        let prev = geo_dir.join(format!(
+            "{}.prev",
+            dst.file_name().and_then(|n| n.to_str()).unwrap_or("geo")
+        ));
+        let _ = fs::remove_file(&prev);
+        if dst.exists() {
+            if let Err(e) = fs::rename(dst, &prev) {
+                // Roll back any already-swapped files and invalidate in-memory cache.
+                for (bak, orig) in backed_up.iter().rev() {
+                    let _ = fs::rename(bak, orig);
+                }
+                for (rem_tmp, _) in &staged {
+                    let _ = fs::remove_file(rem_tmp);
+                }
+                *cache_guard = None;
+                return Err(format!(
+                    "Не удалось подготовить замену {}: {e}",
+                    dst.display()
+                ));
+            }
+            backed_up.push((prev.clone(), dst.clone()));
+        }
         if let Err(e) = fs::rename(tmp, dst) {
+            for (bak, orig) in backed_up.iter().rev() {
+                let _ = fs::rename(bak, orig);
+            }
             for (rem_tmp, _) in &staged {
                 let _ = fs::remove_file(rem_tmp);
             }
+            *cache_guard = None;
             return Err(format!("Не удалось заменить {}: {e}", dst.display()));
         }
     }
+    for (bak, _) in &backed_up {
+        let _ = fs::remove_file(bak);
+    }
+
+    // Update the in-memory index BEFORE writing `.geo-meta.json` so a metadata write failure
+    // never leaves the cache stale relative to the new `.dat` files already on disk.
+    let idx = Arc::new(GeoIndex {
+        geosite: parse_geo_dat_codes(&geosite_bytes),
+        geoip: parse_geo_dat_codes(&geoip_bytes),
+    });
+    *cache_guard = Some(Arc::clone(&idx));
 
     write_geo_meta_atomic(
         &geo_dir,
@@ -291,13 +334,8 @@ pub fn update_geo_databases(
             bundled_version: XRAY_PINNED_VERSION.to_string(),
             updated_at: crate::system::now_unix_secs(),
         },
-    );
+    )?;
 
-    let idx = GeoIndex {
-        geosite: parse_geo_dat_codes(&geosite_bytes),
-        geoip: parse_geo_dat_codes(&geoip_bytes),
-    };
-    *cache_guard = Some(idx.clone());
     Ok(idx)
 }
 
@@ -355,19 +393,19 @@ fn download_verified_dat(
 /// Ensures bundled geo `.dat` files are up to date and loads/reuses [`GeoIndex`]
 /// under a single lock so concurrent warmup and validation calls never see partial files.
 pub fn get_or_load_geo_index(
-    geo_cache: &Mutex<Option<GeoIndex>>,
+    geo_cache: &Mutex<Option<Arc<GeoIndex>>>,
     data_dir: &Path,
     resource_dir: Option<&Path>,
-) -> Result<(PathBuf, GeoIndex), String> {
+) -> Result<(PathBuf, Arc<GeoIndex>), String> {
     let mut cache_guard = geo_cache.lock().unwrap_or_else(|e| e.into_inner());
     let (geo_dir, updated) = ensure_geo_files(data_dir, resource_dir)?;
     if !updated {
         if let Some(cached) = cache_guard.as_ref() {
-            return Ok((geo_dir, cached.clone()));
+            return Ok((geo_dir, Arc::clone(cached)));
         }
     }
-    let idx = load_geo_index(&geo_dir);
-    *cache_guard = Some(idx.clone());
+    let idx = Arc::new(load_geo_index(&geo_dir));
+    *cache_guard = Some(Arc::clone(&idx));
     Ok((geo_dir, idx))
 }
 
@@ -650,7 +688,8 @@ mod tests {
                 bundled_version: "v2".to_string(),
                 updated_at: 100,
             },
-        );
+        )
+        .unwrap();
         fs::write(geo_dir.join("geoip.dat"), b"custom-user-geoip").unwrap();
         fs::write(res.join("geoip.dat"), b"v3-bundled").unwrap();
         let (_, updated4) = ensure_geo_files_with_version(&data, Some(&res), "v3").unwrap();

@@ -4,6 +4,6 @@
   "description": "Minimal capabilities for the Noctis main window",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:event:default"
   ]
 }

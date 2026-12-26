@@ -5,7 +5,10 @@ use std::{
 use tauri::{AppHandle, State};
 
 use crate::{
-    commands::{ensure_writable, now_unix_secs, SubscriptionMutationResponse},
+    commands::{
+        check_and_mark_orphaned_server, ensure_writable, now_unix_secs,
+        SubscriptionMutationResponse,
+    },
     store::{NoctisSettings, ServerProfile, ServerView, Subscription, SubscriptionView},
     xray::parser::{
         fetch_subscription, next_id, subscription_name_from_url, SubscriptionFetchResult,
@@ -13,24 +16,117 @@ use crate::{
     AppState,
 };
 
-/// Preserves existing server IDs for matching `(name, address, port)` entries during
-/// subscription refresh so active connections and selection stay linked to the same ID.
+fn server_identity_key(srv: &ServerProfile) -> Option<String> {
+    if let Some(uri) = srv.raw_uri.as_deref() {
+        let base = uri.split('#').next().unwrap_or(uri).trim();
+        if !base.is_empty() {
+            return Some(format!("uri:{base}"));
+        }
+    }
+    if srv.outbound.is_object() {
+        let mut normalized = srv.outbound.clone();
+        if let Some(obj) = normalized.as_object_mut() {
+            obj.retain(|k, _| !k.eq_ignore_ascii_case("tag"));
+        }
+        return Some(format!(
+            "json:{}",
+            serde_json::to_string(&normalized).unwrap_or_default()
+        ));
+    }
+    None
+}
+
+/// Preserves existing server IDs and measured `ping_ms` across subscription refresh:
+/// 1. Pass 1 matches exact `(name, address, port)`.
+/// 2. Pass 2 matches remaining servers by canonical config identity (`raw_uri` without `#fragment`
+///    or `outbound` without `tag`) so panels like 3x-ui/Marzban that rename nodes with traffic
+///    counters preserve identity even when multiple transports share the same CDN `host:port`.
+/// 3. Pass 3 matches remaining servers by `(protocol, transport, security, address, port)`.
 pub(crate) fn preserve_subscription_server_ids(
     old_sub_servers: &[ServerProfile],
     new_servers: &mut [ServerProfile],
 ) {
-    let mut old_ids: HashMap<(String, String, u16), VecDeque<String>> = HashMap::new();
-    for srv in old_sub_servers {
-        old_ids
+    let mut exact_buckets: HashMap<(String, String, u16), VecDeque<usize>> = HashMap::new();
+    for (idx, srv) in old_sub_servers.iter().enumerate() {
+        exact_buckets
             .entry((srv.name.clone(), srv.address.clone(), srv.port))
             .or_default()
-            .push_back(srv.id.clone());
+            .push_back(idx);
     }
-    for srv in new_servers {
+
+    let mut used_old = vec![false; old_sub_servers.len()];
+    let mut matched_new = vec![false; new_servers.len()];
+
+    for (new_idx, srv) in new_servers.iter_mut().enumerate() {
         let key = (srv.name.clone(), srv.address.clone(), srv.port);
-        if let Some(bucket) = old_ids.get_mut(&key) {
-            if let Some(existing_id) = bucket.pop_front() {
-                srv.id = existing_id;
+        if let Some(bucket) = exact_buckets.get_mut(&key) {
+            if let Some(old_idx) = bucket.pop_front() {
+                srv.id = old_sub_servers[old_idx].id.clone();
+                srv.ping_ms = old_sub_servers[old_idx].ping_ms;
+                used_old[old_idx] = true;
+                matched_new[new_idx] = true;
+            }
+        }
+    }
+
+    let mut identity_buckets: HashMap<String, VecDeque<usize>> = HashMap::new();
+    for (idx, srv) in old_sub_servers.iter().enumerate() {
+        if !used_old[idx] {
+            if let Some(key) = server_identity_key(srv) {
+                identity_buckets.entry(key).or_default().push_back(idx);
+            }
+        }
+    }
+
+    for (new_idx, srv) in new_servers.iter_mut().enumerate() {
+        if matched_new[new_idx] {
+            continue;
+        }
+        let Some(key) = server_identity_key(srv) else {
+            continue;
+        };
+        if let Some(bucket) = identity_buckets.get_mut(&key) {
+            if let Some(old_idx) = bucket.pop_front() {
+                srv.id = old_sub_servers[old_idx].id.clone();
+                srv.ping_ms = old_sub_servers[old_idx].ping_ms;
+                used_old[old_idx] = true;
+                matched_new[new_idx] = true;
+            }
+        }
+    }
+
+    let mut endpoint_buckets: HashMap<(String, String, String, String, u16), VecDeque<usize>> =
+        HashMap::new();
+    for (idx, srv) in old_sub_servers.iter().enumerate() {
+        if !used_old[idx] {
+            endpoint_buckets
+                .entry((
+                    srv.protocol.to_ascii_lowercase(),
+                    srv.transport.to_ascii_lowercase(),
+                    srv.security.to_ascii_lowercase(),
+                    srv.address.clone(),
+                    srv.port,
+                ))
+                .or_default()
+                .push_back(idx);
+        }
+    }
+
+    for (new_idx, srv) in new_servers.iter_mut().enumerate() {
+        if matched_new[new_idx] {
+            continue;
+        }
+        let key = (
+            srv.protocol.to_ascii_lowercase(),
+            srv.transport.to_ascii_lowercase(),
+            srv.security.to_ascii_lowercase(),
+            srv.address.clone(),
+            srv.port,
+        );
+        if let Some(bucket) = endpoint_buckets.get_mut(&key) {
+            if let Some(old_idx) = bucket.pop_front() {
+                srv.id = old_sub_servers[old_idx].id.clone();
+                srv.ping_ms = old_sub_servers[old_idx].ping_ms;
             }
         }
     }
@@ -85,16 +181,21 @@ pub(crate) fn apply_subscription_refresh(
         .as_ref()
         .is_some_and(|aid| updated.servers.iter().any(|s| &s.id == aid));
     if !active_still_exists {
-        if let Some(name) = prev_active_name {
-            updated.active_server_id = updated
+        let same_sub_first = || {
+            updated
                 .servers
                 .iter()
-                .find(|s| s.subscription_id.as_deref() == Some(sub_id.as_str()) && s.name == name)
-                .or_else(|| updated.servers.first())
-                .map(|s| s.id.clone());
-        } else {
-            updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
-        }
+                .find(|s| s.subscription_id.as_deref() == Some(sub_id.as_str()))
+        };
+        updated.active_server_id = prev_active_name
+            .and_then(|name| {
+                updated.servers.iter().find(|s| {
+                    s.subscription_id.as_deref() == Some(sub_id.as_str()) && s.name == name
+                })
+            })
+            .or_else(same_sub_first)
+            .or_else(|| updated.servers.first())
+            .map(|s| s.id.clone());
     }
 
     (sub_name, imported_count)
@@ -152,6 +253,9 @@ pub async fn add_subscription(
     let warning = fetched.warning.clone();
     let errors = fetched.errors.clone();
 
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
     let (
         subs_view,
         servers_view,
@@ -160,12 +264,11 @@ pub async fn add_subscription(
         imported_count,
         was_duplicate,
         should_stop,
-    ) = {
-        let mut guard = state
-            .settings
+    ) = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = settings_arc
             .lock()
             .map_err(|_| "settings lock poisoned".to_string())?;
-        let status = state.xray.status();
+        let status = xray.status();
         let prev_active_id = guard.active_server_id.clone();
         let mut updated = guard.clone();
         let (final_name, final_count, deduped) = if let Some(existing_idx) = updated
@@ -207,22 +310,16 @@ pub async fn add_subscription(
         if updated.active_server_id.is_none() {
             updated.active_server_id = updated.servers.first().map(|s| s.id.clone());
         }
-        state.store.save(&updated)?;
+        store.save(&updated)?;
         *guard = updated;
-        let connected_orphaned = status.connected
-            && status
-                .server_id
-                .as_deref()
-                .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-        let connecting_orphaned = state.xray.is_connecting()
-            && prev_active_id
-                .as_deref()
-                .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-        let orphaned = connected_orphaned || connecting_orphaned;
-        if orphaned {
-            state.xray.bump_generation();
-        }
-        (
+        let orphaned = check_and_mark_orphaned_server(
+            &xray,
+            &status,
+            prev_active_id.as_deref(),
+            &guard.servers,
+            None,
+        );
+        Ok::<_, String>((
             guard
                 .subscriptions
                 .iter()
@@ -234,8 +331,10 @@ pub async fn add_subscription(
             final_count,
             deduped,
             orphaned,
-        )
-    };
+        ))
+    })
+    .await
+    .map_err(|e| format!("Ошибка сохранения подписки: {e}"))??;
 
     let connection = if should_stop {
         let xray = Arc::clone(&state.xray);
@@ -333,49 +432,48 @@ pub async fn refresh_subscription(
     let warning = fetched.warning.clone();
     let errors = fetched.errors.clone();
 
-    let (subs_view, servers_view, active_server_id, imported_count, should_stop) = {
-        let mut guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        let status = state.xray.status();
-        let mut updated = guard.clone();
-        let sub_idx = updated
-            .subscriptions
-            .iter()
-            .position(|s| s.id == id)
-            .ok_or_else(|| "Подписка не найдена.".to_string())?;
-        let prev_active_id = guard.active_server_id.clone();
-        let (_, imported_count) = apply_subscription_refresh(&mut updated, sub_idx, fetched);
-
-        state.store.save(&updated)?;
-        *guard = updated;
-
-        let connected_orphaned = status.connected
-            && status
-                .server_id
-                .as_deref()
-                .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-        let connecting_orphaned = state.xray.is_connecting()
-            && prev_active_id
-                .as_deref()
-                .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-        let orphaned = connected_orphaned || connecting_orphaned;
-        if orphaned {
-            state.xray.bump_generation();
-        }
-        (
-            guard
+    let store = Arc::clone(&state.store);
+    let settings_arc = Arc::clone(&state.settings);
+    let xray = Arc::clone(&state.xray);
+    let (subs_view, servers_view, active_server_id, imported_count, should_stop) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut guard = settings_arc
+                .lock()
+                .map_err(|_| "settings lock poisoned".to_string())?;
+            let status = xray.status();
+            let mut updated = guard.clone();
+            let sub_idx = updated
                 .subscriptions
                 .iter()
-                .map(SubscriptionView::from)
-                .collect(),
-            guard.servers.iter().map(ServerView::from).collect(),
-            guard.active_server_id.clone(),
-            imported_count,
-            orphaned,
-        )
-    };
+                .position(|s| s.id == id)
+                .ok_or_else(|| "Подписка не найдена.".to_string())?;
+            let prev_active_id = guard.active_server_id.clone();
+            let (_, imported_count) = apply_subscription_refresh(&mut updated, sub_idx, fetched);
+
+            store.save(&updated)?;
+            *guard = updated;
+
+            let orphaned = check_and_mark_orphaned_server(
+                &xray,
+                &status,
+                prev_active_id.as_deref(),
+                &guard.servers,
+                None,
+            );
+            Ok::<_, String>((
+                guard
+                    .subscriptions
+                    .iter()
+                    .map(SubscriptionView::from)
+                    .collect(),
+                guard.servers.iter().map(ServerView::from).collect(),
+                guard.active_server_id.clone(),
+                imported_count,
+                orphaned,
+            ))
+        })
+        .await
+        .map_err(|e| format!("Ошибка сохранения подписки: {e}"))??;
 
     let (connection, stop_notice) = if should_stop {
         let xray = Arc::clone(&state.xray);
@@ -524,19 +622,13 @@ pub async fn delete_subscription(
             store.save(&updated)?;
             *guard = updated;
 
-            let connected_orphaned = status.connected
-                && status
-                    .server_id
-                    .as_deref()
-                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-            let connecting_orphaned = xray.is_connecting()
-                && prev_active_id
-                    .as_deref()
-                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-            let orphaned = connected_orphaned || connecting_orphaned;
-            if orphaned {
-                xray.bump_generation();
-            }
+            let orphaned = check_and_mark_orphaned_server(
+                &xray,
+                &status,
+                prev_active_id.as_deref(),
+                &guard.servers,
+                None,
+            );
             (
                 guard
                     .subscriptions
@@ -617,5 +709,130 @@ mod tests {
         preserve_subscription_server_ids(&old, &mut refreshed);
         assert_eq!(refreshed[0].id, "old-1");
         assert_eq!(refreshed[1].id, "new-b");
+    }
+
+    #[test]
+    fn preserves_id_and_ping_when_panel_renames_server_with_dynamic_traffic() {
+        let old = vec![ServerProfile {
+            id: "old-de".to_string(),
+            name: "DE 📊9.8GB ⏳12D".to_string(),
+            protocol: "VLESS".to_string(),
+            address: "de.example.com".to_string(),
+            port: 443,
+            ping_ms: Some(42),
+            ..Default::default()
+        }];
+        let mut refreshed = vec![ServerProfile {
+            id: "new-de".to_string(),
+            name: "DE 📊8.1GB ⏳11D".to_string(),
+            protocol: "VLESS".to_string(),
+            address: "de.example.com".to_string(),
+            port: 443,
+            ping_ms: None,
+            ..Default::default()
+        }];
+        preserve_subscription_server_ids(&old, &mut refreshed);
+        assert_eq!(refreshed[0].id, "old-de");
+        assert_eq!(refreshed[0].ping_ms, Some(42));
+    }
+
+    #[test]
+    fn preserves_distinct_transports_on_same_host_and_port_when_reordered_or_deleted() {
+        let old = vec![
+            ServerProfile {
+                id: "id-ws".to_string(),
+                name: "CDN WS 📊10GB".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "WS".to_string(),
+                address: "cdn.example.com".to_string(),
+                port: 443,
+                ping_ms: Some(35),
+                raw_uri: Some(
+                    "vless://u1@cdn.example.com:443?type=ws&security=tls#CDN%20WS".to_string(),
+                ),
+                ..Default::default()
+            },
+            ServerProfile {
+                id: "id-grpc".to_string(),
+                name: "CDN gRPC 📊10GB".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "gRPC".to_string(),
+                address: "cdn.example.com".to_string(),
+                port: 443,
+                ping_ms: Some(80),
+                raw_uri: Some(
+                    "vless://u1@cdn.example.com:443?type=grpc&security=tls#CDN%20gRPC".to_string(),
+                ),
+                ..Default::default()
+            },
+        ];
+        // Panel removes WS node and renames gRPC node: gRPC must keep its own id/ping, NOT inherit id-ws!
+        let mut refreshed = vec![ServerProfile {
+            id: "new-grpc".to_string(),
+            name: "CDN gRPC 📊8GB".to_string(),
+            protocol: "VLESS".to_string(),
+            security: "TLS".to_string(),
+            transport: "gRPC".to_string(),
+            address: "cdn.example.com".to_string(),
+            port: 443,
+            ping_ms: None,
+            raw_uri: Some(
+                "vless://u1@cdn.example.com:443?type=grpc&security=tls#CDN%20gRPC%208GB"
+                    .to_string(),
+            ),
+            ..Default::default()
+        }];
+        preserve_subscription_server_ids(&old, &mut refreshed);
+        assert_eq!(refreshed[0].id, "id-grpc");
+        assert_eq!(refreshed[0].ping_ms, Some(80));
+    }
+
+    #[test]
+    fn refresh_fallback_prefers_same_subscription_before_other_groups() {
+        let mut settings = NoctisSettings::default();
+        settings.subscriptions.push(Subscription {
+            id: "sub-a".to_string(),
+            name: "Sub A".to_string(),
+            ..Default::default()
+        });
+        settings.servers.push(ServerProfile {
+            id: "manual-1".to_string(),
+            name: "Manual".to_string(),
+            address: "1.1.1.1".to_string(),
+            port: 443,
+            subscription_id: None,
+            ..Default::default()
+        });
+        settings.servers.push(ServerProfile {
+            id: "sub-a-old".to_string(),
+            name: "OldNode".to_string(),
+            address: "2.2.2.2".to_string(),
+            port: 443,
+            subscription_id: Some("sub-a".to_string()),
+            ..Default::default()
+        });
+        settings.active_server_id = Some("sub-a-old".to_string());
+
+        let fetched = SubscriptionFetchResult {
+            servers: vec![ServerProfile {
+                id: "sub-a-new".to_string(),
+                name: "NewNode".to_string(),
+                address: "3.3.3.3".to_string(),
+                port: 443,
+                ..Default::default()
+            }],
+            name_hint: None,
+            upload: None,
+            download: None,
+            total: None,
+            expire: None,
+            update_interval_hours: None,
+            warning: None,
+            errors: Vec::new(),
+        };
+        apply_subscription_refresh(&mut settings, 0, fetched);
+        assert_eq!(settings.active_server_id.as_deref(), Some("sub-a-new"));
     }
 }

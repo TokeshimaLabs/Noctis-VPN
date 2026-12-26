@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 4;
@@ -436,6 +439,9 @@ fn default_presets() -> Vec<RoutingPreset> {
 pub struct Store {
     data_dir: PathBuf,
     portable: bool,
+    /// In-memory `SHA-256(plaintext) -> dpapi:v1:...` ciphertext cache so saving unchanged
+    /// secrets across large subscriptions avoids hundreds of `CryptProtectData` Win32 calls.
+    dpapi_cache: Arc<Mutex<HashMap<[u8; 32], String>>>,
 }
 
 impl Store {
@@ -455,6 +461,7 @@ impl Store {
                 return Ok(Self {
                     data_dir: dir.join("data"),
                     portable: true,
+                    dpapi_cache: Arc::new(Mutex::new(HashMap::new())),
                 });
             }
         }
@@ -466,6 +473,7 @@ impl Store {
         Ok(Self {
             data_dir: base.join("Noctis"),
             portable: false,
+            dpapi_cache: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -473,9 +481,14 @@ impl Store {
         fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())
     }
 
+    #[cfg(test)]
     pub fn new_at(data_dir: PathBuf, portable: bool) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
-        Ok(Self { data_dir, portable })
+        Ok(Self {
+            data_dir,
+            portable,
+            dpapi_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 
     pub fn is_portable(&self) -> bool {
@@ -490,6 +503,7 @@ impl Store {
         self.data_dir.join("settings.json")
     }
 
+    #[cfg(test)]
     pub fn load_with_recovery(&self) -> LoadOutcome {
         self.load_with_recovery_opts(false)
     }
@@ -540,7 +554,7 @@ impl Store {
                 if ver > u64::from(CURRENT_SCHEMA_VERSION) {
                     let mut settings =
                         serde_json::from_value::<NoctisSettings>(value).unwrap_or_default();
-                    let warning = match decrypt_settings_secrets(&mut settings) {
+                    let warning = match decrypt_settings_secrets(&mut settings, None) {
                         Ok(()) => format!(
                             "Файл settings.json создан более новой версией Noctis (schema v{ver}). Сохранение заблокировано, чтобы не потерять новые настройки — обновите приложение."
                         ),
@@ -565,7 +579,9 @@ impl Store {
                 let needs_dpapi_migration = !self.portable
                     && (parsed.schema_version < CURRENT_SCHEMA_VERSION
                         || has_unencrypted_secrets(&parsed));
-                if let Err(dpapi_err) = decrypt_settings_secrets(&mut parsed) {
+                if let Err(dpapi_err) =
+                    decrypt_settings_secrets(&mut parsed, Some(&self.dpapi_cache))
+                {
                     return LoadOutcome {
                         settings: NoctisSettings::default(),
                         warning: Some(format!(
@@ -647,7 +663,7 @@ impl Store {
         normalized.prefs.lan_user = normalized.prefs.lan_user.trim().to_string();
 
         if !self.portable {
-            encrypt_settings_secrets(&mut normalized)?;
+            encrypt_settings_secrets(&mut normalized, &self.dpapi_cache)?;
         }
 
         let payload = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
@@ -685,21 +701,59 @@ fn has_unencrypted_secrets(settings: &NoctisSettings) -> bool {
     })
 }
 
-fn encrypt_settings_secrets(settings: &mut NoctisSettings) -> Result<(), String> {
-    use crate::system::dpapi::{encrypt_string, is_encrypted};
+const MAX_DPAPI_CACHE_ENTRIES: usize = 8192;
+
+fn sha256_key(plain: &str) -> [u8; 32] {
+    let digest = Sha256::digest(plain.as_bytes());
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn encrypt_cached(
+    plain: &str,
+    cache: &Mutex<HashMap<[u8; 32], String>>,
+    used_keys: &mut HashSet<[u8; 32]>,
+) -> Result<String, String> {
+    use crate::system::dpapi::encrypt_string;
+    let key = sha256_key(plain);
+    used_keys.insert(key);
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let encrypted = encrypt_string(plain)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_DPAPI_CACHE_ENTRIES {
+        guard.clear();
+    }
+    guard.insert(key, encrypted.clone());
+    Ok(encrypted)
+}
+
+fn encrypt_settings_secrets(
+    settings: &mut NoctisSettings,
+    cache: &Mutex<HashMap<[u8; 32], String>>,
+) -> Result<(), String> {
+    use crate::system::dpapi::is_encrypted;
+    let mut used_keys = HashSet::new();
 
     if !settings.prefs.lan_pass.is_empty() && !is_encrypted(&settings.prefs.lan_pass) {
-        settings.prefs.lan_pass = encrypt_string(&settings.prefs.lan_pass)?;
+        settings.prefs.lan_pass = encrypt_cached(&settings.prefs.lan_pass, cache, &mut used_keys)?;
     }
     for sub in &mut settings.subscriptions {
         if !sub.url.is_empty() && !is_encrypted(&sub.url) {
-            sub.url = encrypt_string(&sub.url)?;
+            sub.url = encrypt_cached(&sub.url, cache, &mut used_keys)?;
         }
     }
     for srv in &mut settings.servers {
         if let Some(ref mut uri) = srv.raw_uri {
             if !uri.is_empty() && !is_encrypted(uri) {
-                *uri = encrypt_string(uri)?;
+                *uri = encrypt_cached(uri, cache, &mut used_keys)?;
             }
         }
         if srv.outbound.is_null() {
@@ -709,30 +763,52 @@ fn encrypt_settings_secrets(settings: &mut NoctisSettings) -> Result<(), String>
             continue;
         }
         let raw = serde_json::to_string(&srv.outbound).map_err(|e| e.to_string())?;
-        srv.outbound = serde_json::Value::String(encrypt_string(&raw)?);
+        srv.outbound = serde_json::Value::String(encrypt_cached(&raw, cache, &mut used_keys)?);
     }
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|k, _| used_keys.contains(k));
     Ok(())
 }
 
-fn decrypt_settings_secrets(settings: &mut NoctisSettings) -> Result<(), String> {
-    use crate::system::dpapi::{decrypt_string, is_encrypted};
+fn decrypt_and_cache(
+    enc: &str,
+    cache: Option<&Mutex<HashMap<[u8; 32], String>>>,
+) -> Result<String, String> {
+    let plain = crate::system::dpapi::decrypt_string(enc)?;
+    if let Some(c) = cache {
+        let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_DPAPI_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(sha256_key(&plain), enc.to_string());
+    }
+    Ok(plain)
+}
+
+fn decrypt_settings_secrets(
+    settings: &mut NoctisSettings,
+    cache: Option<&Mutex<HashMap<[u8; 32], String>>>,
+) -> Result<(), String> {
+    use crate::system::dpapi::is_encrypted;
 
     if is_encrypted(&settings.prefs.lan_pass) {
-        settings.prefs.lan_pass = decrypt_string(&settings.prefs.lan_pass)?;
+        settings.prefs.lan_pass = decrypt_and_cache(&settings.prefs.lan_pass, cache)?;
     }
     for sub in &mut settings.subscriptions {
         if is_encrypted(&sub.url) {
-            sub.url = decrypt_string(&sub.url)?;
+            sub.url = decrypt_and_cache(&sub.url, cache)?;
         }
     }
     for srv in &mut settings.servers {
         if let Some(ref mut uri) = srv.raw_uri {
             if is_encrypted(uri) {
-                *uri = decrypt_string(uri)?;
+                *uri = decrypt_and_cache(uri, cache)?;
             }
         }
         if let Some(enc) = srv.outbound.as_str().filter(|s| is_encrypted(s)) {
-            let plain = decrypt_string(enc)?;
+            let plain = decrypt_and_cache(enc, cache)?;
             srv.outbound = serde_json::from_str(&plain)
                 .map_err(|e| format!("Повреждённый JSON в расшифрованном профиле сервера: {e}"))?;
         }

@@ -87,12 +87,14 @@ describe('settings validators', () => {
     expect(validateTunName('a'.repeat(33)).ok).toBe(false)
   })
 
-  it('validates DNS servers across IP, DoH, DoT, DoQ, and rejects http:// or spaces', () => {
+  it('validates DNS servers across IP, DoH, TCP, UDP, and rejects unsupported schemes or spaces', () => {
     expect(validateDnsValue('https://1.1.1.1/dns-query')).toEqual({
       ok: true,
       value: 'https://1.1.1.1/dns-query',
     })
-    expect(validateDnsValue('tls://dns.google')).toEqual({ ok: true, value: 'tls://dns.google' })
+    expect(validateDnsValue('tcp://1.1.1.1:53')).toEqual({ ok: true, value: 'tcp://1.1.1.1:53' })
+    expect(validateDnsValue('tls://dns.google').ok).toBe(false)
+    expect(validateDnsValue('quic://dns.adguard-dns.com').ok).toBe(false)
     expect(validateDnsValue('77.88.8.8')).toEqual({ ok: true, value: '77.88.8.8' })
     expect(validateDnsValue('[2606:4700:4700::1111]')).toEqual({
       ok: true,

@@ -261,7 +261,10 @@ mod win {
     use windows_sys::{
         core::{GUID, PWSTR},
         Win32::{
-            Foundation::{CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE},
+            Foundation::{
+                CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE,
+                INVALID_HANDLE_VALUE,
+            },
             Security::{
                 AclSizeInformation,
                 Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
@@ -270,7 +273,8 @@ mod win {
                 OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
             },
             Storage::FileSystem::{
-                GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+                FindClose, FindFirstFileW, GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT,
+                INVALID_FILE_ATTRIBUTES, WIN32_FIND_DATAW,
             },
             System::{
                 Com::CoTaskMemFree,
@@ -290,8 +294,11 @@ mod win {
     };
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
+    use crate::system::CREATE_NO_WINDOW;
     const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const ACCESS_DENIED_ACE_TYPE: u8 = 1;
     const INHERIT_ONLY_ACE: u8 = 0x08;
@@ -329,12 +336,26 @@ mod win {
         matches!(sid, SID_SYSTEM | SID_ADMINS | SID_TRUSTED_INSTALLER)
     }
 
-    /// Returns `true` when `path` exists and has `FILE_ATTRIBUTE_REPARSE_POINT` (junction or symlink).
+    /// Returns `true` when `path` is a symlink, junction/mount point, or other name-surrogate
+    /// reparse point (allowing non-redirecting cloud placeholder tags like OneDrive Cloud Files).
     pub(super) fn is_reparse_point(path: &Path) -> bool {
         let path_w = to_wide(&path.to_string_lossy());
         // SAFETY: `path_w` is NUL-terminated UTF-16.
         let attrs = unsafe { GetFileAttributesW(path_w.as_ptr()) };
-        attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        if attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return false;
+        }
+        let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        let handle = unsafe { FindFirstFileW(path_w.as_ptr(), &mut find_data) };
+        if handle == INVALID_HANDLE_VALUE {
+            // Fail closed if the reparse tag cannot be inspected.
+            return true;
+        }
+        unsafe { FindClose(handle) };
+        let tag = find_data.dwReserved0;
+        tag == IO_REPARSE_TAG_SYMLINK
+            || tag == IO_REPARSE_TAG_MOUNT_POINT
+            || (tag & IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0
     }
 
     /// Verifies the live Windows owner & DACL on `path` using a strict allowlist:
@@ -736,11 +757,7 @@ mod win {
     }
 
     /// In Portable mode, verifies stored `HKCU\Run` path on startup and updates it if the folder moved.
-    pub fn sync_portable_autostart_on_startup(
-        is_portable: bool,
-        autostart_enabled: bool,
-        _is_elevated: bool,
-    ) {
+    pub fn sync_portable_autostart_on_startup(is_portable: bool, autostart_enabled: bool) {
         if !is_portable || !autostart_enabled {
             return;
         }
@@ -819,12 +836,7 @@ mod win {
         true
     }
 
-    pub fn sync_portable_autostart_on_startup(
-        _is_portable: bool,
-        _autostart_enabled: bool,
-        _is_elevated: bool,
-    ) {
-    }
+    pub fn sync_portable_autostart_on_startup(_is_portable: bool, _autostart_enabled: bool) {}
 
     pub fn cleanup_stale_task_xml_files() {}
 

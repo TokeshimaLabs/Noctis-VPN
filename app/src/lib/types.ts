@@ -99,6 +99,7 @@ export interface AppInfo {
   startupWarning: string | null
   uacSafetyWarning: string | null
   readOnly: boolean
+  sessionProxyModeOverride?: boolean
 }
 
 export interface ConnectionStatus {

@@ -3,8 +3,8 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::{
     commands::{
-        ensure_writable, now_unix_secs, subscriptions::apply_subscription_refresh,
-        DeleteServerResponse, ImportResponse,
+        check_and_mark_orphaned_server, ensure_writable, now_unix_secs,
+        subscriptions::apply_subscription_refresh, DeleteServerResponse, ImportResponse,
     },
     routing::{get_or_load_geo_index, validate_preset_geo_tags, GeoIndex},
     store::{
@@ -29,7 +29,7 @@ use std::sync::Mutex;
 pub(crate) fn validate_and_start_xray(
     app: &AppHandle,
     xray: &XrayManager,
-    geo_cache: &Mutex<Option<GeoIndex>>,
+    geo_cache: &Mutex<Option<Arc<GeoIndex>>>,
     data_dir: &Path,
     res_dir: Option<&Path>,
     prefs: &Preferences,
@@ -102,7 +102,7 @@ pub(crate) fn connect_blocking_if_gen(
         let Some(my_gen) = state.xray.try_bump_generation(expected_gen) else {
             return CasConnectOutcome::Superseded;
         };
-        (guard.prefs.clone(), srv, preset, my_gen)
+        (state.effective_prefs(&guard.prefs), srv, preset, my_gen)
     };
 
     let res_dir = app.path().resource_dir().ok();
@@ -156,7 +156,7 @@ pub(crate) fn connect_blocking(
         // Bump generation INSIDE `settings.lock()` so a concurrent `save_preferences` or
         // `select_server` that acquires `settings.lock()` afterward always gets a strictly higher gen.
         let my_gen = state.xray.bump_generation();
-        (guard.prefs.clone(), srv, preset, my_gen)
+        (state.effective_prefs(&guard.prefs), srv, preset, my_gen)
     };
 
     let res_dir = app.path().resource_dir().ok();
@@ -206,6 +206,7 @@ pub async fn select_server(
     let settings_arc = Arc::clone(&state.settings);
     let xray = Arc::clone(&state.xray);
     let geo_cache = Arc::clone(&state.geo_index);
+    let session_mode_arc = Arc::clone(&state.session_proxy_mode);
     let res_dir = app.path().resource_dir().ok();
 
     tauri::async_runtime::spawn_blocking(move || {
@@ -234,9 +235,17 @@ pub async fn select_server(
             if active_or_connecting && status.server_id.as_deref() != Some(id.as_str()) {
                 _connecting_guard = Some(xray.begin_connecting());
                 let gen_val = xray.bump_generation();
+                let mut eff = guard.prefs.clone();
+                if let Some(mode) = session_mode_arc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    eff.proxy_mode = mode.clone();
+                }
                 (
                     Some(srv),
-                    Some(guard.prefs.clone()),
+                    Some(eff),
                     guard.prefs.active_preset().cloned(),
                     gen_val,
                 )
@@ -246,7 +255,7 @@ pub async fn select_server(
         };
 
         if let (Some(srv), Some(prefs), Some(preset)) = (reconnect_target, prefs, preset) {
-            return validate_and_start_xray(
+            return match validate_and_start_xray(
                 &app,
                 &xray,
                 &geo_cache,
@@ -257,7 +266,22 @@ pub async fn select_server(
                 &preset,
                 Some(my_gen),
                 false,
-            );
+            ) {
+                Ok(st) => Ok(st),
+                Err(err) => {
+                    // `active_server_id` is already saved, so return Ok with `status.error`
+                    // instead of Err so the UI keeps selection synced with persisted state.
+                    let mut st = xray.status();
+                    st.error = Some(err);
+                    crate::system::tray::refresh_tray_status(
+                        &app,
+                        st.connected,
+                        st.server_name.as_deref(),
+                        st.degraded,
+                    );
+                    Ok(st)
+                }
+            };
         }
 
         let st = xray.status();
@@ -419,19 +443,13 @@ pub async fn import_configs(
             store.save(&updated)?;
             *guard = updated;
 
-            let connected_orphaned = status.connected
-                && status
-                    .server_id
-                    .as_deref()
-                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-            let connecting_orphaned = xray.is_connecting()
-                && prev_active_id
-                    .as_deref()
-                    .is_some_and(|sid| !guard.servers.iter().any(|s| s.id == sid));
-            let orphaned = connected_orphaned || connecting_orphaned;
-            if orphaned {
-                xray.bump_generation();
-            }
+            let orphaned = check_and_mark_orphaned_server(
+                &xray,
+                &status,
+                prev_active_id.as_deref(),
+                &guard.servers,
+                None,
+            );
             (
                 guard.servers.iter().map(ServerView::from).collect(),
                 guard
@@ -504,17 +522,13 @@ pub async fn delete_server(
             *guard = updated;
 
             let status = xray.status();
-            let connected_orphaned = status.connected
-                && status
-                    .server_id
-                    .as_deref()
-                    .is_some_and(|sid| sid == id || !guard.servers.iter().any(|s| s.id == sid));
-            let connecting_orphaned =
-                xray.is_connecting() && prev_active_id.as_deref().is_some_and(|sid| sid == id);
-            let orphaned = connected_orphaned || connecting_orphaned;
-            if orphaned {
-                xray.bump_generation();
-            }
+            let orphaned = check_and_mark_orphaned_server(
+                &xray,
+                &status,
+                prev_active_id.as_deref(),
+                &guard.servers,
+                Some(id.as_str()),
+            );
             (
                 guard.servers.iter().map(ServerView::from).collect(),
                 guard.active_server_id.clone(),

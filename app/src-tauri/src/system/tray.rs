@@ -260,11 +260,9 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                         {
                             _connecting_guard = Some(state.xray.begin_connecting());
                             let my_gen = state.xray.bump_generation();
-                            guard
-                                .prefs
-                                .active_preset()
-                                .cloned()
-                                .map(|preset| (srv, guard.prefs.clone(), preset, my_gen))
+                            guard.prefs.active_preset().cloned().map(|preset| {
+                                (srv, state.effective_prefs(&guard.prefs), preset, my_gen)
+                            })
                         } else {
                             None
                         };

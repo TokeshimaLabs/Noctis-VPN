@@ -1,5 +1,5 @@
 use serde_json::{json, Map, Value};
-use std::net::IpAddr;
+use std::{collections::HashSet, net::IpAddr};
 use url::Url;
 
 use crate::{
@@ -14,9 +14,10 @@ pub enum DnsHost {
 }
 
 /// Extracts the host/IP from a DNS server string (`1.1.1.1`, `https://1.1.1.1/dns-query`,
-/// `https://dns.google/dns-query`, `tls://1.1.1.1`, `[2606:4700:4700::1111]`, etc.).
+/// `https://dns.google/dns-query`, `udp://77.88.8.8:5353`, `tcp://1.1.1.1:53`, `[2606:4700:4700::1111]`, etc.).
 /// Rejects bare `ip:port` / schemeless paths (which cause Xray exit 23), `*+local://` schemes
-/// (which bypass Xray's Router and leak Remote DNS or stall in TUN), and `"localhost"`/`"fakedns"`.
+/// (which bypass Xray's Router and leak Remote DNS or stall in TUN), unsupported `tls://`/`quic://`,
+/// and `"localhost"`/`"fakedns"`.
 pub fn dns_host(raw: &str) -> Option<DnsHost> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
@@ -55,12 +56,7 @@ pub fn dns_host(raw: &str) -> Option<DnsHost> {
         format!("https://{trimmed}")
     };
     let parsed = Url::parse(&candidate).ok()?;
-    if has_scheme
-        && !matches!(
-            parsed.scheme(),
-            "https" | "tls" | "quic" | "udp" | "tcp" | "h2c"
-        )
-    {
+    if has_scheme && !matches!(parsed.scheme(), "https" | "h2c" | "tcp" | "udp") {
         return None;
     }
     let host = parsed.host_str()?;
@@ -150,10 +146,73 @@ pub(crate) fn sanitize_outbound_json(outbound: &mut Map<String, Value>) {
     }
 }
 
-fn get_ci<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+pub(crate) fn is_allowed_proxy_protocol(proto: &str) -> bool {
+    matches!(
+        proto.to_ascii_lowercase().as_str(),
+        "vless" | "vmess" | "trojan" | "shadowsocks"
+    )
+}
+
+/// Returns `true` if any JSON object in `val` contains two distinct keys that collide
+/// case-insensitively (e.g. `{"Protocol":"vless","protocol":"freedom"}`), which would let a
+/// malicious subscription bypass Rust's first-key lookup while Go's `encoding/json` picks the last.
+pub(crate) fn has_duplicate_ci_keys(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            let mut seen = HashSet::with_capacity(map.len());
+            for (k, v) in map {
+                if !seen.insert(k.to_ascii_lowercase()) {
+                    return true;
+                }
+                if has_duplicate_ci_keys(v) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(arr) => arr.iter().any(has_duplicate_ci_keys),
+        _ => false,
+    }
+}
+
+pub(crate) fn get_ci<'a>(obj: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
     obj.iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v)
+}
+
+fn get_ci_obj_mut<'a>(
+    obj: &'a mut Map<String, Value>,
+    name: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    let key = obj.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned()?;
+    obj.get_mut(&key).and_then(Value::as_object_mut)
+}
+
+/// Emits `"address"` (and `"port"` for `udp://host[:port]`) into a DNS server JSON object so
+/// `udp://` works identically on both bundled Xray v26.11.9 and v26.12.22+.
+fn set_dns_entry_address(entry: &mut Map<String, Value>, raw_addr: &str) {
+    let trimmed = raw_addr.trim();
+    // Safe UTF-8 boundary check: `trimmed.get(..6)` never panics on non-ASCII DNS hosts like `dns1.яндекс`.
+    if trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("udp://"))
+    {
+        if let Ok(parsed) = Url::parse(trimmed) {
+            if let Some(host) = parsed.host_str() {
+                let bare = host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(host);
+                entry.insert("address".to_string(), Value::String(bare.to_string()));
+                if let Some(port) = parsed.port() {
+                    entry.insert("port".to_string(), json!(port));
+                }
+                return;
+            }
+        }
+    }
+    entry.insert("address".to_string(), Value::String(trimmed.to_string()));
 }
 
 fn has_key_ci(obj: &Map<String, Value>, name: &str) -> bool {
@@ -203,33 +262,10 @@ fn ensure_use_ip_domain_strategy(stream_obj: &mut Map<String, Value>) {
 }
 
 fn ensure_nested_download_use_ip(stream_obj: &mut Map<String, Value>) {
-    let Some(xhttp_key) = stream_obj
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case("xhttpSettings"))
-        .cloned()
-    else {
-        return;
-    };
-    if let Some(xhttp_obj) = stream_obj
-        .get_mut(&xhttp_key)
-        .and_then(Value::as_object_mut)
-    {
-        if let Some(extra_key) = xhttp_obj
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case("extra"))
-            .cloned()
-        {
-            if let Some(extra_obj) = xhttp_obj.get_mut(&extra_key).and_then(Value::as_object_mut) {
-                if let Some(dl_key) = extra_obj
-                    .keys()
-                    .find(|k| k.eq_ignore_ascii_case("downloadSettings"))
-                    .cloned()
-                {
-                    if let Some(dl_obj) = extra_obj.get_mut(&dl_key).and_then(Value::as_object_mut)
-                    {
-                        ensure_use_ip_domain_strategy(dl_obj);
-                    }
-                }
+    if let Some(xhttp_obj) = get_ci_obj_mut(stream_obj, "xhttpSettings") {
+        if let Some(extra_obj) = get_ci_obj_mut(xhttp_obj, "extra") {
+            if let Some(dl_obj) = get_ci_obj_mut(extra_obj, "downloadSettings") {
+                ensure_use_ip_domain_strategy(dl_obj);
             }
         }
     }
@@ -268,19 +304,6 @@ fn collect_proxy_bootstrap_domains(
         if let Some(addr) = get_ci(settings, "address").and_then(Value::as_str) {
             push_domain_if_hostname(addr, &mut domains);
         }
-        for list_key in ["vnext", "servers"] {
-            if let Some(items) = get_ci(settings, list_key).and_then(Value::as_array) {
-                for item in items {
-                    if let Some(addr) = item
-                        .as_object()
-                        .and_then(|o| get_ci(o, "address"))
-                        .and_then(Value::as_str)
-                    {
-                        push_domain_if_hostname(addr, &mut domains);
-                    }
-                }
-            }
-        }
     }
 
     if let Some(dl_addr) = get_ci(proxy_obj, "streamSettings")
@@ -301,6 +324,12 @@ fn collect_proxy_bootstrap_domains(
 }
 
 const UNEXPECTED_BOOTSTRAP_IPS: [&str; 4] = ["0.0.0.0/8", "198.18.0.0/15", "::/128", "fc00::/18"];
+const FALLBACK_IP_DNS_RESOLVERS: [&str; 4] = [
+    "https://8.8.8.8/dns-query",
+    "https://1.1.1.1/dns-query",
+    "https://[2606:4700:4700::1111]/dns-query",
+    "8.8.8.8",
+];
 
 /// Appends dedicated `dns-bootstrap` entries (user direct DNS -> encrypted IP DoH IPv4/IPv6 ->
 /// plain IP, plus OS `"localhost"` fallback in non-TUN modes) with `skipFallback: true`,
@@ -317,18 +346,9 @@ fn push_bootstrap_dns_entries(
     }
     let mut resolvers: Vec<String> = Vec::new();
     if let Some(primary) = primary_direct.map(str::trim).filter(|s| !s.is_empty()) {
-        let disallowed_in_bootstrap = primary.eq_ignore_ascii_case("fakedns")
-            || (!allow_localhost_fallback && primary.eq_ignore_ascii_case("localhost"));
-        if !disallowed_in_bootstrap {
-            resolvers.push(primary.to_string());
-        }
+        resolvers.push(primary.to_string());
     }
-    for fallback in [
-        "https://8.8.8.8/dns-query",
-        "https://1.1.1.1/dns-query",
-        "https://[2606:4700:4700::1111]/dns-query",
-        "8.8.8.8",
-    ] {
+    for fallback in FALLBACK_IP_DNS_RESOLVERS {
         if !resolvers
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(fallback))
@@ -348,17 +368,19 @@ fn push_bootstrap_dns_entries(
 
     let last_idx = resolvers.len() - 1;
     for (idx, addr) in resolvers.into_iter().enumerate() {
-        let mut entry = json!({
-            "tag": "dns-bootstrap",
-            "address": addr,
-            "domains": domains,
-            "unexpectedIPs": UNEXPECTED_BOOTSTRAP_IPS,
-            "skipFallback": true
-        });
+        let mut entry = Map::new();
+        entry.insert(
+            "tag".to_string(),
+            Value::String("dns-bootstrap".to_string()),
+        );
+        set_dns_entry_address(&mut entry, &addr);
+        entry.insert("domains".to_string(), json!(domains));
+        entry.insert("unexpectedIPs".to_string(), json!(UNEXPECTED_BOOTSTRAP_IPS));
+        entry.insert("skipFallback".to_string(), Value::Bool(true));
         if idx == last_idx {
-            entry["finalQuery"] = Value::Bool(true);
+            entry.insert("finalQuery".to_string(), Value::Bool(true));
         }
-        dns_servers.push(entry);
+        dns_servers.push(Value::Object(entry));
     }
 }
 
@@ -405,35 +427,120 @@ fn apply_socket_stability_defaults(proxy_obj: &mut Map<String, Value>) {
     }
 }
 
-fn has_any_flow(outbound: &Map<String, Value>) -> bool {
-    get_ci(outbound, "settings")
-        .and_then(Value::as_object)
-        .and_then(|s| get_ci(s, "vnext"))
-        .and_then(Value::as_array)
-        .is_some_and(|vnext| {
-            vnext.iter().any(|entry| {
-                entry
-                    .as_object()
-                    .and_then(|e| get_ci(e, "users"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|users| {
-                        users.iter().any(|u| {
-                            u.as_object()
-                                .and_then(|uo| get_ci(uo, "flow"))
-                                .and_then(Value::as_str)
-                                .is_some_and(|f| !f.trim().is_empty())
-                        })
-                    })
-            })
-        })
+fn insert_if_missing_ci(map: &mut Map<String, Value>, key: String, val: Value) {
+    if !has_key_ci(map, &key) {
+        map.insert(key, val);
+    }
 }
 
-/// Builds a complete Xray-core v26.11.9 JSON config for System Proxy / TUN / Manual mode.
-/// - When `local_sys_http_port` is `Some(port)`, adds a loopback-only unauthenticated HTTP inbound
-///   for Windows System Proxy so LAN proxy credentials never break local Windows apps with 407.
-/// - When `health_probe` is `Some((port, pass))`, adds a loopback-only authenticated `health-in`
-///   SOCKS5 inbound routed unconditionally to `proxy` as the first rule so liveness probes always
-///   traverse the active VPN server regardless of preset `defaultOutbound` or block rules.
+fn take_ci(map: &mut Map<String, Value>, name: &str) -> Option<Value> {
+    let keys: Vec<String> = map
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case(name))
+        .cloned()
+        .collect();
+    let mut found = None;
+    for k in keys {
+        if let Some(v) = map.remove(&k) {
+            if found.is_none() {
+                found = Some(v);
+            }
+        }
+    }
+    found
+}
+
+/// Converts legacy nested outbound `settings.vnext` (VLESS/VMess) and `settings.servers`
+/// (Trojan/Shadowsocks/SOCKS/HTTP) into the flat `settings` schema required by Xray-core v26.12.22+
+/// and already supported natively by Xray-core v26.11.9. Already-flat outbounds pass through cleanly.
+pub(crate) fn flatten_outbound_settings(outbound: &mut Map<String, Value>) {
+    let Some(proto) = get_ci(outbound, "protocol")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+    else {
+        return;
+    };
+    let Some(settings) = get_ci_obj_mut(outbound, "settings") else {
+        return;
+    };
+
+    match proto.as_str() {
+        "vless" | "vmess" => {
+            if let Some(Value::Array(mut arr)) = take_ci(settings, "vnext") {
+                if let Some(Value::Object(mut entry)) = arr.drain(..).next() {
+                    let users = take_ci(&mut entry, "users");
+                    for (k, v) in entry {
+                        insert_if_missing_ci(settings, k, v);
+                    }
+                    if let Some(Value::Array(mut uarr)) = users {
+                        if let Some(Value::Object(user_obj)) = uarr.drain(..).next() {
+                            for (k, v) in user_obj {
+                                if proto == "vmess" && k.eq_ignore_ascii_case("alterId") {
+                                    continue;
+                                }
+                                insert_if_missing_ci(settings, k, v);
+                            }
+                        }
+                    }
+                }
+            }
+            if proto == "vless" {
+                let needs_enc = !get_ci(settings, "encryption")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if needs_enc {
+                    let _ = take_ci(settings, "encryption");
+                    settings.insert("encryption".to_string(), Value::String("none".to_string()));
+                }
+            }
+        }
+        "trojan" | "shadowsocks" => {
+            if let Some(Value::Array(mut arr)) = take_ci(settings, "servers") {
+                if let Some(Value::Object(entry)) = arr.drain(..).next() {
+                    for (k, v) in entry {
+                        insert_if_missing_ci(settings, k, v);
+                    }
+                }
+            }
+            if proto == "trojan" {
+                // Legacy panels sometimes emit deprecated `flow` on Trojan, which causes exit 23 on v26.11.9.
+                let _ = take_ci(settings, "flow");
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_outbound_multiplex(outbound: &mut Map<String, Value>) {
+    outbound.retain(|k, _| !k.eq_ignore_ascii_case("mux"));
+    if let Some(settings) = get_ci_obj_mut(outbound, "settings") {
+        settings.retain(|k, _| !k.eq_ignore_ascii_case("multiplex"));
+    }
+}
+
+fn is_xray_v26_12_or_newer(xray_version: Option<&str>) -> bool {
+    xray_version.is_some_and(|ver| {
+        matches!(
+            crate::xray::updater::compare_xray_versions(ver, "v26.12.0"),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        )
+    })
+}
+
+fn has_any_flow(outbound: &Map<String, Value>) -> bool {
+    let Some(settings) = get_ci(outbound, "settings").and_then(Value::as_object) else {
+        return false;
+    };
+    get_ci(settings, "flow")
+        .and_then(Value::as_str)
+        .is_some_and(|f| !f.trim().is_empty())
+}
+
+/// Builds a complete Xray-core JSON config for System Proxy / TUN / Manual mode using the
+/// bundled-core baseline (`v26.11.9` schema). Call [`build_xray_config_for_version`] when the
+/// target Xray version is known so `v26.12+` features (`settings.multiplex`, `freedom` firewall
+/// block outbound) are emitted cleanly without deprecation warnings.
+#[cfg(test)]
 pub fn build_xray_config(
     prefs: &Preferences,
     server: &ServerProfile,
@@ -442,42 +549,118 @@ pub fn build_xray_config(
     local_sys_http_port: Option<u16>,
     health_probe: Option<(u16, &str)>,
 ) -> Result<Value, String> {
+    build_xray_config_for_version(
+        prefs,
+        server,
+        preset,
+        metrics_port,
+        local_sys_http_port,
+        health_probe,
+        None,
+    )
+}
+
+/// Builds a complete Xray-core JSON config tailored to `xray_version` (e.g. `v26.11.9` or
+/// `v26.12.22+`).
+/// - Always normalizes proxy outbounds to flat `settings` (accepted by both `v26.11.9` and
+///   `v26.12.22+`, where legacy `vnext`/`servers` were removed).
+/// - When `local_sys_http_port` is `Some(port)`, adds a loopback-only unauthenticated HTTP inbound
+///   for Windows System Proxy so LAN proxy credentials never break local Windows apps with 407.
+/// - When `health_probe` is `Some((port, pass))`, adds a loopback-only authenticated `health-in`
+///   SOCKS5 inbound routed unconditionally to `proxy` as the first rule so liveness probes always
+///   traverse the active VPN server regardless of preset `defaultOutbound` or block rules.
+pub fn build_xray_config_for_version(
+    prefs: &Preferences,
+    server: &ServerProfile,
+    preset: &RoutingPreset,
+    metrics_port: u16,
+    local_sys_http_port: Option<u16>,
+    health_probe: Option<(u16, &str)>,
+    xray_version: Option<&str>,
+) -> Result<Value, String> {
     prefs.validate()?;
 
+    let modern_v26_12 = is_xray_v26_12_or_newer(xray_version);
+    if has_duplicate_ci_keys(&server.outbound) {
+        return Err(
+            "Профиль сервера содержит дублирующиеся JSON-ключи в разном регистре (отклонено по соображениям безопасности)."
+                .to_string(),
+        );
+    }
     let mut proxy_outbound = server.outbound.clone();
     let Some(proxy_obj) = proxy_outbound.as_object_mut() else {
         return Err("Профиль сервера не содержит корректный outbound JSON.".to_string());
     };
+    let proto = get_ci(proxy_obj, "protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !is_allowed_proxy_protocol(proto) {
+        return Err(format!(
+            "Недопустимый протокол outbound в профиле сервера: «{proto}»."
+        ));
+    }
     proxy_obj.insert("tag".to_string(), Value::String("proxy".to_string()));
     sanitize_outbound_json(proxy_obj);
+    flatten_outbound_settings(proxy_obj);
     apply_socket_stability_defaults(proxy_obj);
     let server_bootstrap_domains = collect_proxy_bootstrap_domains(server, proxy_obj);
 
-    // Mux breaks XTLS Vision flow; strip any casing of `mux` first (Go JSON is case-insensitive).
-    proxy_obj.retain(|k, _| !k.eq_ignore_ascii_case("mux"));
+    // Mux breaks XTLS Vision flow; strip both legacy `mux` and native `settings.multiplex` first.
+    strip_outbound_multiplex(proxy_obj);
     let uses_flow = has_any_flow(proxy_obj);
     if prefs.mux_enabled && !uses_flow {
-        proxy_obj.insert(
-            "mux".to_string(),
-            json!({ "enabled": true, "concurrency": 8 }),
-        );
+        if modern_v26_12 {
+            // Xray v26.12+ moved Mux to `settings.multiplex` (VLESS/VMess only; XHTTP uses XMUX).
+            let proto_supports_mux = get_ci(proxy_obj, "protocol")
+                .and_then(Value::as_str)
+                .is_some_and(|p| {
+                    p.eq_ignore_ascii_case("vless") || p.eq_ignore_ascii_case("vmess")
+                });
+            let is_xhttp = get_ci(proxy_obj, "streamSettings")
+                .and_then(Value::as_object)
+                .and_then(|s| get_ci(s, "network"))
+                .and_then(Value::as_str)
+                .is_some_and(|n| {
+                    n.eq_ignore_ascii_case("xhttp") || n.eq_ignore_ascii_case("splithttp")
+                });
+            if proto_supports_mux && !is_xhttp {
+                if let Some(settings_obj) = entry_object_ci(proxy_obj, "settings") {
+                    settings_obj.insert(
+                        "multiplex".to_string(),
+                        json!({
+                            "maxInnerConns": 8,
+                            "xudpMaxInnerConns": 16,
+                            "xudpProxyUDP443": "reject"
+                        }),
+                    );
+                }
+            }
+        } else {
+            proxy_obj.insert(
+                "mux".to_string(),
+                json!({ "enabled": true, "concurrency": 8 }),
+            );
+        }
     }
 
     if prefs.tls_fragment {
         // Xray v26.11+: use streamSettings.finalmask.tcp (Freedom fragment is deprecated).
+        // Preserve any existing server-configured `finalmask.tcp` chain instead of overwriting it.
         if let Some(stream_obj) = entry_object_ci(proxy_obj, "streamSettings") {
             if let Some(fm_obj) = entry_object_ci(stream_obj, "finalmask") {
-                fm_obj.insert(
-                    "tcp".to_string(),
-                    json!([{
-                        "type": "fragment",
-                        "settings": {
-                            "packets": "tlshello",
-                            "length": "100-200",
-                            "delay": "10-20"
-                        }
-                    }]),
-                );
+                if !has_key_ci(fm_obj, "tcp") {
+                    fm_obj.insert(
+                        "tcp".to_string(),
+                        json!([{
+                            "type": "fragment",
+                            "settings": {
+                                "packets": "tlshello",
+                                "length": "100-200",
+                                "delay": "10-20"
+                            }
+                        }]),
+                    );
+                }
             }
         }
     }
@@ -490,11 +673,23 @@ pub fn build_xray_config(
             "sockopt": { "domainStrategy": "UseIP" }
         }
     });
-    let block_outbound = json!({
-        "tag": "block",
-        "protocol": "blackhole",
-        "settings": {}
-    });
+    let block_outbound = if modern_v26_12 {
+        // Xray v26.12+ deprecated `blackhole` in favor of `freedom` with a blocking `firewall` rule.
+        // Set `"delay": 0` explicitly — omitting it triggers Xray's 30–90s tarpit default!
+        json!({
+            "tag": "block",
+            "protocol": "freedom",
+            "settings": {
+                "firewall": [{ "action": "block", "delay": 0 }]
+            }
+        })
+    } else {
+        json!({
+            "tag": "block",
+            "protocol": "blackhole",
+            "settings": {}
+        })
+    };
     let dns_outbound = json!({
         "tag": "dns-out",
         "protocol": "dns"
@@ -662,17 +857,19 @@ pub fn build_xray_config(
         }
         if let Some((last_act, last_doms)) = dns_runs.last_mut() {
             if *last_act == rule.action.as_str() {
+                let mut seen: HashSet<String> = last_doms.iter().cloned().collect();
                 for d in doms {
-                    if !last_doms.iter().any(|x| x == &d) {
+                    if seen.insert(d.clone()) {
                         last_doms.push(d);
                     }
                 }
                 continue;
             }
         }
+        let mut seen: HashSet<String> = HashSet::with_capacity(doms.len());
         let mut deduped = Vec::with_capacity(doms.len());
         for d in doms {
-            if !deduped.iter().any(|x| x == &d) {
+            if seen.insert(d.clone()) {
                 deduped.push(d);
             }
         }
@@ -708,40 +905,33 @@ pub fn build_xray_config(
     let mut has_dns_direct = default_is_direct;
     let mut has_dns_remote = !default_is_direct;
     for (action, domains) in dns_runs {
+        let mut entry = Map::new();
         if action == "direct" {
             has_dns_direct = true;
-            dns_servers.push(json!({
-                "address": direct_dns,
-                "domains": domains,
-                "skipFallback": true,
-                "finalQuery": true,
-                "tag": "dns-direct"
-            }));
+            set_dns_entry_address(&mut entry, direct_dns);
+            entry.insert("tag".to_string(), Value::String("dns-direct".to_string()));
         } else {
             has_dns_remote = true;
-            dns_servers.push(json!({
-                "address": remote_dns,
-                "domains": domains,
-                "skipFallback": true,
-                "finalQuery": true,
-                "tag": "dns-remote"
-            }));
+            set_dns_entry_address(&mut entry, remote_dns);
+            entry.insert("tag".to_string(), Value::String("dns-remote".to_string()));
         }
+        entry.insert("domains".to_string(), json!(domains));
+        entry.insert("skipFallback".to_string(), Value::Bool(true));
+        entry.insert("finalQuery".to_string(), Value::Bool(true));
+        dns_servers.push(Value::Object(entry));
     }
     if use_fake_ip {
         dns_servers.push(Value::String("fakedns".to_string()));
     }
+    let mut default_dns = Map::new();
     if default_is_direct {
-        dns_servers.push(json!({
-            "address": direct_dns,
-            "tag": "dns-direct"
-        }));
+        set_dns_entry_address(&mut default_dns, direct_dns);
+        default_dns.insert("tag".to_string(), Value::String("dns-direct".to_string()));
     } else {
-        dns_servers.push(json!({
-            "address": remote_dns,
-            "tag": "dns-remote"
-        }));
+        set_dns_entry_address(&mut default_dns, remote_dns);
+        default_dns.insert("tag".to_string(), Value::String("dns-remote".to_string()));
     }
+    dns_servers.push(Value::Object(default_dns));
 
     let dns_block = json!({
         "tag": "dns-in",
@@ -902,12 +1092,22 @@ pub fn build_delay_probe_config(
     let mut tag_map: Vec<(String, String)> = Vec::with_capacity(servers.len());
 
     for (idx, srv) in servers.iter().enumerate() {
+        if has_duplicate_ci_keys(&srv.outbound) {
+            continue;
+        }
         if let Some(mut obj) = srv.outbound.as_object().cloned() {
+            let proto = get_ci(&obj, "protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !is_allowed_proxy_protocol(proto) {
+                continue;
+            }
             let tag = format!("p-{idx}");
             obj.insert("tag".to_string(), Value::String(tag.clone()));
             sanitize_outbound_json(&mut obj);
-            // Strip mux so imported XTLS Vision JSON profiles don't fail Real Delay probing.
-            obj.retain(|k, _| !k.eq_ignore_ascii_case("mux"));
+            flatten_outbound_settings(&mut obj);
+            // Strip legacy `mux` and native `settings.multiplex` so Vision / Xray v26.12+ profiles probe cleanly.
+            strip_outbound_multiplex(&mut obj);
             // Force Xray's built-in IP DNS instead of Windows GetAddrInfoW (which loops into dead TUN).
             if let Some(stream_obj) = entry_object_ci(&mut obj, "streamSettings") {
                 ensure_use_ip_domain_strategy(stream_obj);
@@ -932,13 +1132,11 @@ pub fn build_delay_probe_config(
             probe_addrs.push(raw.to_string());
         }
     }
-    for fallback in [
-        "https://8.8.8.8/dns-query",
-        "https://1.1.1.1/dns-query",
-        "https://[2606:4700:4700::1111]/dns-query",
-        "8.8.8.8",
-        "1.1.1.1",
-    ] {
+    for fallback in FALLBACK_IP_DNS_RESOLVERS
+        .iter()
+        .copied()
+        .chain(std::iter::once("1.1.1.1"))
+    {
         if !probe_addrs
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(fallback))
@@ -949,10 +1147,10 @@ pub fn build_delay_probe_config(
     let probe_dns: Vec<Value> = probe_addrs
         .into_iter()
         .map(|addr| {
-            json!({
-                "address": addr,
-                "unexpectedIPs": UNEXPECTED_BOOTSTRAP_IPS
-            })
+            let mut entry = Map::new();
+            set_dns_entry_address(&mut entry, &addr);
+            entry.insert("unexpectedIPs".to_string(), json!(UNEXPECTED_BOOTSTRAP_IPS));
+            Value::Object(entry)
         })
         .collect();
 
@@ -1863,6 +2061,8 @@ mod tests {
             r"1.1.1.1\foo",
             "https+local://1.1.1.1/dns-query",
             "udp+local://77.88.8.8",
+            "tls://1.1.1.1",
+            "quic://dns.adguard-dns.com",
             "localhost",
             "fakedns",
             "https://localhost/dns-query",
@@ -2037,5 +2237,198 @@ mod tests {
         let (probe_null_cfg, _) =
             build_delay_probe_config(&[null_sockopt_srv], 19017, "pass", Some("77.88.8.8"));
         assert!(probe_null_cfg.pointer("/outbounds/1/mux").is_none());
+        assert!(probe_null_cfg
+            .pointer("/outbounds/1/settings/multiplex")
+            .is_none());
+    }
+
+    #[test]
+    fn flattens_legacy_nested_outbounds_and_emits_v26_12_multiplex_and_firewall() {
+        let legacy_vless = ServerProfile {
+            id: "s-vless".into(),
+            name: "Legacy VLESS".into(),
+            protocol: "VLESS".into(),
+            security: "TLS".into(),
+            transport: "WS".into(),
+            address: "edge.example.com".into(),
+            port: 443,
+            ping_ms: None,
+            subscription_id: None,
+            allow_insecure: false,
+            raw_uri: None,
+            outbound: json!({
+                "protocol": "vless",
+                "settings": {
+                    "Vnext": [{
+                        "address": "edge.example.com",
+                        "port": 443,
+                        "users": [{
+                            "id": "11111111-1111-1111-1111-111111111111",
+                            "encryption": "none"
+                        }]
+                    }]
+                },
+                "streamSettings": { "network": "ws", "security": "tls" }
+            }),
+        };
+        let legacy_trojan = ServerProfile {
+            id: "s-trojan".into(),
+            name: "Legacy Trojan".into(),
+            protocol: "Trojan".into(),
+            security: "TLS".into(),
+            transport: "TCP".into(),
+            address: "tj.example.com".into(),
+            port: 443,
+            ping_ms: None,
+            subscription_id: None,
+            allow_insecure: false,
+            raw_uri: None,
+            outbound: json!({
+                "protocol": "trojan",
+                "settings": {
+                    "servers": [{
+                        "address": "tj.example.com",
+                        "port": 443,
+                        "password": "secret"
+                    }]
+                },
+                "streamSettings": { "network": "tcp", "security": "tls" }
+            }),
+        };
+        let prefs = Preferences {
+            mux_enabled: true,
+            ..Default::default()
+        };
+        let preset = prefs.active_preset().unwrap().clone();
+
+        // v26.12.22: flat settings, native settings.multiplex on VLESS WS, freedom firewall block.
+        let cfg12 = build_xray_config_for_version(
+            &prefs,
+            &legacy_vless,
+            &preset,
+            19021,
+            None,
+            None,
+            Some("v26.12.22"),
+        )
+        .unwrap();
+        assert!(cfg12.pointer("/outbounds/0/settings/vnext").is_none());
+        assert!(cfg12.pointer("/outbounds/0/settings/Vnext").is_none());
+        assert_eq!(
+            cfg12.pointer("/outbounds/0/settings/address"),
+            Some(&json!("edge.example.com"))
+        );
+        assert_eq!(
+            cfg12.pointer("/outbounds/0/settings/id"),
+            Some(&json!("11111111-1111-1111-1111-111111111111"))
+        );
+        assert!(cfg12.pointer("/outbounds/0/mux").is_none());
+        assert_eq!(
+            cfg12.pointer("/outbounds/0/settings/multiplex/maxInnerConns"),
+            Some(&json!(8))
+        );
+        assert_eq!(
+            cfg12.pointer("/outbounds/2/protocol"),
+            Some(&json!("freedom"))
+        );
+        assert_eq!(
+            cfg12.pointer("/outbounds/2/settings/firewall/0/action"),
+            Some(&json!("block"))
+        );
+        assert_eq!(
+            cfg12.pointer("/outbounds/2/settings/firewall/0/delay"),
+            Some(&json!(0))
+        );
+
+        // `udp://host:port` translates to `{ address, port }` so both v26.11.9 and v26.12.22 work.
+        let mut udp_prefs = prefs.clone();
+        udp_prefs.dns.direct_dns = "udp://77.88.8.8:5353".to_string();
+        let udp_cfg =
+            build_xray_config(&udp_prefs, &legacy_vless, &preset, 19024, None, None).unwrap();
+        let direct_dns_entry = udp_cfg
+            .pointer("/dns/servers")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s.get("tag").and_then(Value::as_str) == Some("dns-direct"))
+            .unwrap();
+        assert_eq!(direct_dns_entry.get("address"), Some(&json!("77.88.8.8")));
+        assert_eq!(direct_dns_entry.get("port"), Some(&json!(5353)));
+
+        // Minimal VLESS missing `encryption` gets `"none"` and legacy Trojan `flow` is stripped.
+        let mut minimal_vless = legacy_vless.clone();
+        minimal_vless.outbound = json!({
+            "protocol": "vless",
+            "settings": { "address": "edge.example.com", "port": 443, "id": "11111111-1111-1111-1111-111111111111" },
+            "streamSettings": { "network": "tcp", "security": "tls", "finalmask": { "tcp": [{ "type": "custom" }] } }
+        });
+        let mut frag_prefs = prefs.clone();
+        frag_prefs.tls_fragment = true;
+        let min_cfg =
+            build_xray_config(&frag_prefs, &minimal_vless, &preset, 19025, None, None).unwrap();
+        assert_eq!(
+            min_cfg.pointer("/outbounds/0/settings/encryption"),
+            Some(&json!("none"))
+        );
+        // Existing server `finalmask.tcp` is preserved even when global `tls_fragment` is enabled.
+        assert_eq!(
+            min_cfg.pointer("/outbounds/0/streamSettings/finalmask/tcp/0/type"),
+            Some(&json!("custom"))
+        );
+
+        let mut legacy_tr_flow = legacy_trojan.clone();
+        legacy_tr_flow.outbound["settings"]["servers"][0]["flow"] = json!("xtls-rprx-direct");
+        let tr_flow_cfg =
+            build_xray_config(&prefs, &legacy_tr_flow, &preset, 19026, None, None).unwrap();
+        assert!(tr_flow_cfg.pointer("/outbounds/0/settings/flow").is_none());
+
+        // Trojan on v26.12.22: flattened `servers`, no `mux` and no `settings.multiplex`.
+        let tj12 = build_xray_config_for_version(
+            &prefs,
+            &legacy_trojan,
+            &preset,
+            19022,
+            None,
+            None,
+            Some("v26.12.22"),
+        )
+        .unwrap();
+        assert!(tj12.pointer("/outbounds/0/settings/servers").is_none());
+        assert_eq!(
+            tj12.pointer("/outbounds/0/settings/password"),
+            Some(&json!("secret"))
+        );
+        assert!(tj12.pointer("/outbounds/0/mux").is_none());
+        assert!(tj12.pointer("/outbounds/0/settings/multiplex").is_none());
+
+        // Vision flow in flat settings still suppresses both legacy mux and native multiplex.
+        let vision_srv = sample_vless();
+        let vis12 = build_xray_config_for_version(
+            &prefs,
+            &vision_srv,
+            &preset,
+            19023,
+            None,
+            None,
+            Some("v26.12.22"),
+        )
+        .unwrap();
+        assert!(vis12.pointer("/outbounds/0/mux").is_none());
+        assert!(vis12.pointer("/outbounds/0/settings/multiplex").is_none());
+
+        // Non-ASCII DNS hostname must NEVER panic on byte-slice boundary (`dns1.яндекс`).
+        let mut cyr_prefs = prefs.clone();
+        cyr_prefs.dns.direct_dns = "dns1.яндекс".to_string();
+        assert!(build_xray_config(&cyr_prefs, &legacy_vless, &preset, 19027, None, None).is_ok());
+
+        // Duplicate case-insensitive JSON keys (`{"Protocol":"vless","protocol":"freedom"}`) must be rejected.
+        let mut hijack = legacy_vless.clone();
+        hijack.outbound = json!({
+            "Protocol": "vless",
+            "protocol": "freedom",
+            "settings": { "address": "127.0.0.1", "port": 80 }
+        });
+        assert!(build_xray_config(&prefs, &hijack, &preset, 19028, None, None).is_err());
     }
 }

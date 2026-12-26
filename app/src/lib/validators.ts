@@ -57,7 +57,7 @@ export function validateTunName(
   return { ok: true, value: trimmed }
 }
 
-const ALLOWED_DNS_SCHEMES = new Set(['https:', 'tls:', 'quic:', 'udp:', 'tcp:', 'h2c:'])
+const ALLOWED_DNS_SCHEMES = new Set(['https:', 'h2c:', 'tcp:', 'udp:'])
 
 export function validateDnsValue(
   raw: string,
@@ -98,7 +98,7 @@ export function validateDnsValue(
   if (hasScheme && !ALLOWED_DNS_SCHEMES.has(parsed.protocol.toLowerCase())) {
     return {
       ok: false,
-      error: 'Допустимы IP, домен или https:// / tls:// / quic:// / udp:// / tcp:// (без +local).',
+      error: 'Допустимы IP, домен или https:// / h2c:// / tcp:// / udp:// (без +local).',
     }
   }
   const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()

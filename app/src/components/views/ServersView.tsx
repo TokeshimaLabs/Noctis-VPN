@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { memo, useMemo } from 'react'
 import {
   ArrowUpDown,
   Check,
@@ -58,6 +58,128 @@ interface ServersViewProps {
   onShowServerQr: (srv: ServerView) => void
   onDeleteServer: (id: string) => void
 }
+
+interface ServerRowProps {
+  srv: ServerView
+  active: boolean
+  copied: boolean
+  deleteDisabled: boolean
+  onSelect: (id: string) => void
+  onCopy: (srv: ServerView) => void
+  onShowQr: (srv: ServerView) => void
+  onDelete: (id: string) => void
+}
+
+const ServerRow = memo(function ServerRow({
+  srv,
+  active,
+  copied,
+  deleteDisabled,
+  onSelect,
+  onCopy,
+  onShowQr,
+  onDelete,
+}: ServerRowProps) {
+  const pingClass =
+    srv.pingMs === null
+      ? 'text-muted-foreground'
+      : srv.pingMs < 0
+        ? 'text-destructive'
+        : srv.pingMs < 200
+          ? 'text-turq-text'
+          : 'text-warn'
+
+  return (
+    <tr
+      tabIndex={0}
+      aria-current={active ? 'true' : undefined}
+      onClick={() => onSelect(srv.id)}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onSelect(srv.id)
+        }
+      }}
+      className={cn(
+        'cursor-pointer transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring',
+        active ? 'bg-turq-soft' : 'hover:bg-elevated',
+      )}
+    >
+      <td className="truncate px-4 py-3 font-medium">{srv.name}</td>
+      <td className="overflow-hidden px-3 py-3">
+        <div className="flex flex-wrap items-center gap-1">
+          <ProtocolBadges protocol={srv.protocol} security={srv.security} />
+          {srv.transport !== 'TCP' && srv.transport !== srv.security ? (
+            <Badge variant="muted">{srv.transport}</Badge>
+          ) : null}
+          {srv.allowInsecure ? (
+            <Badge
+              variant="destructive"
+              title="Проверка TLS-сертификата отключена (allowInsecure)"
+            >
+              Insecure
+            </Badge>
+          ) : null}
+        </div>
+      </td>
+      <td className="hidden truncate px-3 py-3 font-mono-num text-xs text-muted-foreground lg:table-cell">
+        {srv.address}:{srv.port}
+      </td>
+      <td
+        className={cn(
+          'whitespace-nowrap px-3 py-3 text-right font-mono-num text-xs',
+          pingClass,
+        )}
+      >
+        {srv.pingMs === null ? '—' : srv.pingMs < 0 ? 'Таймаут' : `${srv.pingMs} ms`}
+      </td>
+      <td className="px-3 py-3 text-right">
+        <div className="inline-flex items-center justify-end gap-0.5">
+          <Button
+            variant="ghost"
+            size="icon"
+            className={cn('size-7', copied && 'text-turq-text')}
+            title={copied ? 'Скопировано' : 'Скопировать ссылку профиля'}
+            aria-label={`Скопировать ссылку ${srv.name}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onCopy(srv)
+            }}
+          >
+            {copied ? <Check /> : <Copy />}
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-7"
+            title="Показать QR-код профиля"
+            aria-label={`QR-код ${srv.name}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onShowQr(srv)
+            }}
+          >
+            <QrCode />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            disabled={deleteDisabled}
+            aria-label={`Удалить профиль ${srv.name}`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onDelete(srv.id)
+            }}
+            className="size-7 text-muted-foreground hover:text-destructive"
+          >
+            <Trash2 />
+          </Button>
+        </div>
+      </td>
+    </tr>
+  )
+})
 
 export function ServersView({
   servers,
@@ -319,118 +441,21 @@ export function ServersView({
             </tr>
           </thead>
           <tbody className="divide-y divide-border text-sm">
-            {filteredServers.map((srv) => {
-                const active = srv.id === activeServerId
-                const pingClass =
-                  srv.pingMs === null
-                    ? 'text-muted-foreground'
-                    : srv.pingMs < 0
-                      ? 'text-destructive'
-                      : srv.pingMs < 200
-                        ? 'text-turq-text'
-                        : 'text-warn'
-                return (
-                  <tr
-                    key={srv.id}
-                    tabIndex={0}
-                    aria-current={active ? 'true' : undefined}
-                    onClick={() => onSelectServer(srv.id)}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        onSelectServer(srv.id)
-                      }
-                    }}
-                    className={cn(
-                      'cursor-pointer transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring',
-                      active ? 'bg-turq-soft' : 'hover:bg-elevated',
-                    )}
-                  >
-                    <td className="truncate px-4 py-3 font-medium">{srv.name}</td>
-                    <td className="overflow-hidden px-3 py-3">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <ProtocolBadges protocol={srv.protocol} security={srv.security} />
-                        {srv.transport !== 'TCP' && srv.transport !== srv.security ? (
-                          <Badge variant="muted">{srv.transport}</Badge>
-                        ) : null}
-                        {srv.allowInsecure ? (
-                          <Badge
-                            variant="destructive"
-                            title="Проверка TLS-сертификата отключена (allowInsecure)"
-                          >
-                            Insecure
-                          </Badge>
-                        ) : null}
-                      </div>
-                    </td>
-                    <td className="hidden truncate px-3 py-3 font-mono-num text-xs text-muted-foreground lg:table-cell">
-                      {srv.address}:{srv.port}
-                    </td>
-                    <td
-                      className={cn(
-                        'whitespace-nowrap px-3 py-3 text-right font-mono-num text-xs',
-                        pingClass,
-                      )}
-                    >
-                      {srv.pingMs === null
-                        ? '—'
-                        : srv.pingMs < 0
-                          ? 'Таймаут'
-                          : `${srv.pingMs} ms`}
-                    </td>
-                    <td className="px-3 py-3 text-right">
-                      <div className="inline-flex items-center justify-end gap-0.5">
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className={cn('size-7', copiedServerId === srv.id && 'text-turq-text')}
-                          title={
-                            copiedServerId === srv.id ? 'Скопировано' : 'Скопировать ссылку профиля'
-                          }
-                          aria-label={`Скопировать ссылку ${srv.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onCopyServerUri(srv)
-                          }}
-                        >
-                          {copiedServerId === srv.id ? <Check /> : <Copy />}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="size-7"
-                          title="Показать QR-код профиля"
-                          aria-label={`QR-код ${srv.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onShowServerQr(srv)
-                          }}
-                        >
-                          <QrCode />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          disabled={
-                            deletingServerId !== null ||
-                            deletingSubId !== null ||
-                            refreshingSubId !== null
-                          }
-                          aria-label={`Удалить профиль ${srv.name}`}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onDeleteServer(srv.id)
-                          }}
-                          className="size-7 text-muted-foreground hover:text-destructive"
-                        >
-                          <Trash2 />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
-                )
-              })}
+            {filteredServers.map((srv) => (
+              <ServerRow
+                key={srv.id}
+                srv={srv}
+                active={srv.id === activeServerId}
+                copied={copiedServerId === srv.id}
+                deleteDisabled={
+                  deletingServerId !== null || deletingSubId !== null || refreshingSubId !== null
+                }
+                onSelect={onSelectServer}
+                onCopy={onCopyServerUri}
+                onShowQr={onShowServerQr}
+                onDelete={onDeleteServer}
+              />
+            ))}
           </tbody>
         </table>
         {filteredServers.length === 0 ? (
