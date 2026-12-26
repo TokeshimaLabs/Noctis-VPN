@@ -267,7 +267,11 @@ export function ServersView({
                     <Button
                       variant="ghost"
                       size="icon"
-                      disabled={refreshingSubId !== null || deletingSubId !== null}
+                      disabled={
+                        refreshingSubId !== null ||
+                        deletingSubId !== null ||
+                        deletingServerId !== null
+                      }
                       aria-label={`Обновить подписку ${sub.name}`}
                       onClick={() => onRefreshSubscription(sub.id)}
                     >
@@ -276,7 +280,11 @@ export function ServersView({
                     <Button
                       variant="ghost"
                       size="icon"
-                      disabled={refreshingSubId !== null || deletingSubId !== null}
+                      disabled={
+                        refreshingSubId !== null ||
+                        deletingSubId !== null ||
+                        deletingServerId !== null
+                      }
                       aria-label={`Удалить подписку ${sub.name}`}
                       onClick={() => onDeleteSubscription(sub.id)}
                       className="text-muted-foreground hover:text-destructive"
@@ -404,7 +412,11 @@ export function ServersView({
                         <Button
                           variant="ghost"
                           size="icon"
-                          disabled={deletingServerId === srv.id || refreshingSubId !== null}
+                          disabled={
+                            deletingServerId !== null ||
+                            deletingSubId !== null ||
+                            refreshingSubId !== null
+                          }
                           aria-label={`Удалить профиль ${srv.name}`}
                           onClick={(e) => {
                             e.stopPropagation()

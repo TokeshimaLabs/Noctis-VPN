@@ -61,6 +61,8 @@ for (const theme of THEMES) {
               checkOverflow('aside') ||
               checkOverflow('main') ||
               checkOverflow('main section') ||
+              checkOverflow('main section .rounded-xl') ||
+              checkOverflow('main section .rounded-lg') ||
               checkOverflow('[role="dialog"]'),
             headerWrapped: Array.from(
               document.querySelectorAll('header [role="group"] button'),
@@ -82,10 +84,49 @@ for (const theme of THEMES) {
         })
       }
 
-      // Verify Settings footer & encrypted backup modal stay clean without overflow.
+      const assertNoDialogOverflow = async (label: string) => {
+        const overflow = await page.evaluate(() =>
+          Array.from(document.querySelectorAll('[role="dialog"]')).some(
+            (el) => el.scrollWidth > el.clientWidth + 1,
+          ),
+        )
+        expect(overflow, `dialog overflow on ${label} (${theme}) @ ${vp.name}`).toBe(false)
+      }
+
+      // Verify Connect view bottom action card stays inside the 800x600 viewport without clipping.
+      await page.locator('aside nav button', { hasText: 'Подключение' }).first().click()
+      await page.waitForTimeout(100)
+      const importBtnBox = await page
+        .locator('main section button', { hasText: 'Вставить конфиг' })
+        .boundingBox()
+      expect(importBtnBox, `Connect import button missing (${theme}) @ ${vp.name}`).not.toBeNull()
+      expect(
+        (importBtnBox?.y ?? 9999) + (importBtnBox?.height ?? 0),
+        `Connect bottom cards clipped below fold (${theme}) @ ${vp.name}`,
+      ).toBeLessThanOrEqual(vp.height)
+
+      // Verify Settings Xray-core custom 2-button state (xrayIsCustom=true), footer, and backup modal.
       await page.locator('aside nav button', { hasText: 'Настройки' }).first().click()
+      await page.getByRole('button', { name: 'Обновить ядро' }).click()
+      await expect(page.getByRole('button', { name: 'Сбросить', exact: true })).toBeVisible()
+      const xrayCardOverflow = await page.evaluate(() =>
+        Array.from(
+          document.querySelectorAll('main section .rounded-xl, main section .rounded-lg'),
+        ).some((el) => el.scrollWidth > el.clientWidth + 1),
+      )
+      expect(
+        xrayCardOverflow,
+        `Xray custom 2-button card overflow (${theme}) @ ${vp.name}`,
+      ).toBe(false)
+      await page.screenshot({
+        path: path.join(SCREENSHOT_DIR, `${theme}-${vp.name}-settings-custom-xray.png`),
+        fullPage: false,
+      })
+      await page.getByRole('button', { name: 'Сбросить', exact: true }).click()
+      await expect(page.getByRole('button', { name: 'Сбросить', exact: true })).toBeHidden()
       await page.getByRole('button', { name: 'Проверить обновления' }).click()
       await expect(page.getByText('Проверка обновлений')).toBeVisible()
+      await assertNoDialogOverflow('updates')
       await page.getByRole('button', { name: 'Закрыть' }).first().click()
       await page.locator('main section').evaluate((el) => {
         el.scrollTop = el.scrollHeight
@@ -97,6 +138,7 @@ for (const theme of THEMES) {
       })
       await page.getByRole('button', { name: 'Резервная копия' }).click()
       await expect(page.getByText('Зашифрованная резервная копия')).toBeVisible()
+      await assertNoDialogOverflow('backup')
       await page.screenshot({
         path: path.join(SCREENSHOT_DIR, `${theme}-${vp.name}-backup-dialog.png`),
         fullPage: false,
@@ -106,11 +148,13 @@ for (const theme of THEMES) {
       // Verify Import modal and Routing Rule modal render cleanly without overflow.
       await page.locator('aside button', { hasText: 'Вставить конфиг' }).click()
       await expect(page.getByText('Вставить конфиг или подписку')).toBeVisible()
+      await assertNoDialogOverflow('import')
       await page.getByRole('button', { name: 'Отмена' }).click()
 
       await page.locator('aside nav button', { hasText: 'Маршруты и DNS' }).first().click()
       await page.getByRole('button', { name: 'Правило', exact: true }).click()
       await expect(page.getByText('Новое правило маршрутизации')).toBeVisible()
+      await assertNoDialogOverflow('routing-rule')
       await expect(page.getByRole('button', { name: 'Сохранить правило' })).toBeDisabled()
       await page.getByRole('button', { name: 'Отмена' }).click()
 

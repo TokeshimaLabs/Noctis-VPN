@@ -211,11 +211,14 @@ pub fn run() {
                     }
                 });
             }
+            let active_xray_ver = xray::updater::resolve_active_xray(state.store.data_dir())
+                .map(|r| r.version)
+                .unwrap_or_else(|_| XRAY_PINNED_VERSION.to_string());
             state.xray.push_log(
                 None,
                 "INFO",
                 format!(
-                    "Noctis v{} · Xray {XRAY_PINNED_VERSION} · права админа: {} · хранилище {}",
+                    "Noctis v{} · Xray {active_xray_ver} · права админа: {} · хранилище {}",
                     env!("CARGO_PKG_VERSION"),
                     if elevated { "да" } else { "нет" },
                     state.store.data_dir().display()
@@ -262,6 +265,8 @@ pub fn run() {
             commands::reset_network_state,
             commands::list_processes,
             commands::update_geo_files,
+            commands::update_xray_core,
+            commands::reset_xray_core,
             commands::clear_logs,
             commands::preview_diagnostics_archive,
             commands::export_diagnostics_archive,

@@ -416,7 +416,7 @@ pub async fn import_encrypted_backup(
     let xray = Arc::clone(&state.xray);
     let app_clone = app.clone();
 
-    tauri::async_runtime::spawn_blocking(move || {
+    let needs_task_removal = tauri::async_runtime::spawn_blocking(move || {
         let mut restored = parse_encrypted_backup(&raw, &password)?;
         let _ = xray.stop(Some(&app_clone));
         let autostart_resync = {
@@ -433,14 +433,16 @@ pub async fn import_encrypted_backup(
             *guard = restored;
             should_sync.then_some(next_needs_task)
         };
+        let mut needs_elevated_task_removal = false;
         if let Some(needs_task) = autostart_resync {
-            if let Err(err) = crate::system::autostart::sync_autostart(
-                true,
-                needs_task,
-                is_elevated(),
-                false,
-            ) {
-                xray.push_log(Some(&app_clone), "WARN", err);
+            match crate::system::autostart::sync_autostart(true, needs_task, is_elevated(), false) {
+                Ok(outcome) => {
+                    needs_elevated_task_removal = outcome.needs_elevated_task_removal;
+                    if let Some(note) = outcome.notice {
+                        xray.push_log(Some(&app_clone), "WARN", note);
+                    }
+                }
+                Err(err) => xray.push_log(Some(&app_clone), "WARN", err),
             }
         }
         xray.push_log(
@@ -450,12 +452,210 @@ pub async fn import_encrypted_backup(
                 .to_string(),
         );
         crate::system::tray::refresh_tray_status(&app_clone, false, None, false);
-        Ok::<(), String>(())
+        Ok::<bool, String>(needs_elevated_task_removal)
     })
     .await
     .map_err(|e| format!("Ошибка импорта резервной копии: {e}"))??;
 
-    get_bootstrap_state(state)
+    let mut boot = get_bootstrap_state(state)?;
+    boot.connection.needs_elevated_task_removal = needs_task_removal;
+    Ok(boot)
+}
+
+#[tauri::command]
+pub async fn update_xray_core(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::commands::XrayUpdateResponse, String> {
+    ensure_writable(state.read_only)?;
+    let (socks_proxy_url, user_ctx) = {
+        let guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let socks = state
+            .xray
+            .status()
+            .connected
+            .then(|| guard.prefs.local_socks5_proxy_url());
+        let srv = guard
+            .active_server_id
+            .as_deref()
+            .and_then(|id| guard.servers.iter().find(|s| s.id == id))
+            .or_else(|| guard.servers.first())
+            .cloned();
+        let preset = guard.prefs.active_preset().cloned();
+        let ctx = srv.zip(preset).map(|(s, p)| (guard.prefs.clone(), s, p));
+        (socks, ctx)
+    };
+
+    let data_dir = state.store.data_dir().to_path_buf();
+    let res_dir = app.path().resource_dir().ok();
+    let app_clone = app.clone();
+
+    state.xray.push_log(
+        Some(&app),
+        "INFO",
+        "Проверка обновлений ядра Xray-core на GitHub...".to_string(),
+    );
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _busy_guard = crate::xray::updater::acquire_xray_update_guard()?;
+        let st_ref = app_clone.state::<AppState>();
+        let user_ctx_refs = user_ctx.as_ref().map(|(prefs, s, p)| (prefs, s, p));
+        let staged_opt = crate::xray::updater::stage_xray_core_update(
+            &data_dir,
+            res_dir.as_deref(),
+            socks_proxy_url.as_deref(),
+            user_ctx_refs,
+        )?;
+        let Some(staged) = staged_opt else {
+            let cur = crate::xray::updater::resolve_active_xray(&data_dir)?;
+            let msg = format!("Установлена актуальная версия Xray-core ({}).", cur.version);
+            st_ref.xray.push_log(Some(&app_clone), "INFO", msg.clone());
+            return Ok(crate::commands::XrayUpdateResponse {
+                updated: false,
+                version: cur.version,
+                pinned_version: crate::XRAY_PINNED_VERSION.to_string(),
+                is_custom: cur.is_custom,
+                message: msg,
+                connection: None,
+            });
+        };
+
+        let (was_active, activate_res) =
+            st_ref
+                .xray
+                .stop_and_run_exclusive(Some(&app_clone), false, || {
+                    crate::xray::updater::activate_staged_xray(&data_dir, &staged)
+                });
+        let backup = match activate_res {
+            Ok(b) => b,
+            Err(err) => {
+                if was_active {
+                    let _ = crate::commands::connection::connect_blocking(&app_clone, &st_ref);
+                }
+                return Err(err);
+            }
+        };
+
+        let connection = if was_active {
+            match crate::commands::connection::connect_blocking(&app_clone, &st_ref) {
+                Ok(conn) => {
+                    crate::xray::updater::cleanup_xray_backup(&backup);
+                    Some(conn)
+                }
+                Err(start_err) => {
+                    st_ref.xray.push_log(
+                        Some(&app_clone),
+                        "WARN",
+                        format!(
+                            "Новое ядро Xray-core {} не смогло запуститься ({start_err}) — выполняется автоматический откат...",
+                            staged.version
+                        ),
+                    );
+                    let _ = st_ref
+                        .xray
+                        .stop_and_run_exclusive(Some(&app_clone), true, || {
+                            crate::xray::updater::rollback_xray_backup(&backup);
+                        });
+                    if let Err(rollback_err) =
+                        crate::commands::connection::connect_blocking(&app_clone, &st_ref)
+                    {
+                        st_ref.xray.push_log(
+                            Some(&app_clone),
+                            "ERROR",
+                            format!(
+                                "Не удалось восстановить соединение после отката ядра: {rollback_err}"
+                            ),
+                        );
+                        let mut st = st_ref.xray.status();
+                        st.error = Some(rollback_err);
+                        let _ = tauri::Emitter::emit(&app_clone, "connection-state", &st);
+                    }
+                    return Err(format!(
+                        "Новое ядро Xray-core {} не смогло запуститься ({start_err}). Выполнен автоматический откат на предыдущую рабочую версию.",
+                        staged.version
+                    ));
+                }
+            }
+        } else {
+            crate::xray::updater::cleanup_xray_backup(&backup);
+            None
+        };
+
+        let msg = format!(
+            "Ядро Xray-core обновлено до {} (SHA-256 и совместимость конфига проверены).",
+            staged.version
+        );
+        st_ref.xray.push_log(Some(&app_clone), "INFO", msg.clone());
+        Ok(crate::commands::XrayUpdateResponse {
+            updated: true,
+            version: staged.version.clone(),
+            pinned_version: crate::XRAY_PINNED_VERSION.to_string(),
+            is_custom: true,
+            message: msg,
+            connection,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка обновления ядра Xray-core: {e}"))?
+}
+
+#[tauri::command]
+pub async fn reset_xray_core(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::commands::XrayUpdateResponse, String> {
+    ensure_writable(state.read_only)?;
+    let data_dir = state.store.data_dir().to_path_buf();
+    let app_clone = app.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _busy_guard = crate::xray::updater::acquire_xray_update_guard()?;
+        // Verify elevation/reparse preconditions BEFORE stopping the live VPN connection.
+        crate::xray::updater::preflight_modify_xray_core(&data_dir, "сброса")?;
+        let st_ref = app_clone.state::<AppState>();
+        let (was_active, remove_res) =
+            st_ref
+                .xray
+                .stop_and_run_exclusive(Some(&app_clone), false, || {
+                    crate::xray::updater::remove_xray_core_override(&data_dir)
+                });
+        if let Err(err) = remove_res {
+            if was_active {
+                let _ = crate::commands::connection::connect_blocking(&app_clone, &st_ref);
+            }
+            return Err(err);
+        }
+        let connection = if was_active {
+            match crate::commands::connection::connect_blocking(&app_clone, &st_ref) {
+                Ok(conn) => Some(conn),
+                Err(err) => {
+                    let mut st = st_ref.xray.status();
+                    st.error = Some(err);
+                    Some(st)
+                }
+            }
+        } else {
+            None
+        };
+        let msg = format!(
+            "Возвращено встроенное ядро Xray-core {}.",
+            crate::XRAY_PINNED_VERSION
+        );
+        st_ref.xray.push_log(Some(&app_clone), "INFO", msg.clone());
+        Ok(crate::commands::XrayUpdateResponse {
+            updated: true,
+            version: crate::XRAY_PINNED_VERSION.to_string(),
+            pinned_version: crate::XRAY_PINNED_VERSION.to_string(),
+            is_custom: false,
+            message: msg,
+            connection,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка сброса ядра Xray-core: {e}"))?
 }
 
 #[tauri::command]

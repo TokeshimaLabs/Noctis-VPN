@@ -2,6 +2,17 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.4.6] - 2026-12-26
+
+### Added
+- **Safe in-app Xray-core updater with 1-click rollback (`xray/updater.rs`, `commands/system_ops.rs`, `SettingsView.tsx`, `nsis/hooks.nsh`):** checks official `XTLS/Xray-core` stable releases via HTTPS-only verified URLs (supporting active local SOCKS5 proxy), verifies `Xray-windows-64.zip` SHA-256 against `.dgst`, extracts bare `xray.exe` and `wintun.dll` in memory with zip-slip/zip-bomb protection, runs a 4-config `xray run -test` compatibility gate (System Proxy, TUN + FakeIP + Fragment, Real Delay Probe, and active user profile/preset) before swapping, preserves WFP Kill Switch across planned swaps and automatic rollback on startup failure, isolates Admin-protected installs in `<install_dir>\core-override` with ACL/reparse validation, synchronizes with `probe_real_delays` via `RwLock` + cancellation flag, and lets users reset to the bundled core in one click.
+
+### Fixed
+- **WFP Kill Switch preservation & atomic `ALE_APP_ID` refresh (`xray/runner.rs`, `commands/system_ops.rs`, `system/wfp.rs`):** kept Kill Switch locked during automatic Xray-core update rollback (`preserve_kill_switch`), added new `ALE_APP_ID` permit filters *before* removing old ones so transient WFP errors never lock out `xray.exe` after rollback, and emitted rollback reconnect errors to the UI.
+- **DNS `skipFallback` / `finalQuery` & FakeIP in `defaultOutbound: "direct"` (`xray/config.rs`, `xray/runner.rs`):** enforced both `skipFallback: true` and `finalQuery: true` on all domain-scoped `dns-direct` and `dns-remote` entries (preventing custom `proxy` rules from disabling FakeDNS, direct IPv4-only `.ru` sites from receiving FakeIPv6, and `default: direct` blocked domains from leaking to ISP DNS), and disabled FakeIP sniffing/SSRF exemption when `defaultOutbound == "direct"`.
+- **Settings/Backup concurrency, bootstrap guard, QR modal & responsive UI (`App.tsx`, `SettingsView.tsx`, `ConnectView.tsx`, `ServersView.tsx`, `AppDialogs.tsx`, `layout.spec.ts`):** stacked the Xray-core update card so the 2-button custom-core state never collides with text at `1040x680`, guarded `updatePrefs`/`flushDirtyPrefs`/`beforeunload` behind `readyRef` so a failed bootstrap can never overwrite `settings.json` with defaults, restored dirty state when backup decryption fails (wrong password), serialized debounced `savePreferences` and symmetric server/subscription mutation guards, fixed QR modal 224px layout jump and sticky clipboard error, showed distinct busy labels on ConnectView during core update/network reset, and prevented `ConnectView` bottom-card clipping at `800x600`.
+- **CI/CD & cleanup (`.github/workflows/release.yml`, `system/mod.rs`, `system/diagnostics.rs`):** bumped `softprops/action-gh-release` to `v3.1.0` (pinned commit SHA), split `release.yml` quality gates into individual steps so `pwsh` never masks `lint`/`test`/`fmt`/`clippy` failures, updated UAC handoff timeout dialog text to `"10 секунд"`, and reused `flate2::Crc` in `diagnostics.rs`.
+
 ## [0.4.5] - 2026-12-26
 
 ### Fixed

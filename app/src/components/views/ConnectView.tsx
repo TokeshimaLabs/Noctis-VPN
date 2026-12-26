@@ -13,6 +13,7 @@ const EMPTY_SPARKLINE = Array.from({ length: SPARKLINE_POINTS }, () => 0)
 interface ConnectViewProps {
   connection: ConnectionStatus
   connecting: boolean
+  busyLabel?: string | null
   statusMessage: string
   activeServer: ServerView | null
   activePreset: RoutingPreset
@@ -26,6 +27,7 @@ interface ConnectViewProps {
 export function ConnectView({
   connection,
   connecting,
+  busyLabel,
   statusMessage,
   activeServer,
   activePreset,
@@ -70,8 +72,8 @@ export function ConnectView({
   }, [visibleHistory])
 
   return (
-    <section className="flex flex-1 flex-col justify-between gap-6 overflow-y-auto p-6">
-      <div className="flex flex-1 flex-col items-center justify-center gap-5">
+    <section className="flex flex-1 flex-col justify-between gap-4 overflow-y-auto p-5 lg:gap-6 lg:p-6">
+      <div className="flex flex-1 flex-col items-center justify-center gap-4 lg:gap-5">
         <div
           className={cn(
             'relative flex size-44 items-center justify-center',
@@ -105,7 +107,7 @@ export function ConnectView({
           </svg>
           <button
             type="button"
-            disabled={connecting}
+            disabled={connecting || Boolean(busyLabel)}
             onClick={onToggleConnection}
             className={cn(
               'btn-tactile flex size-32 flex-col items-center justify-center gap-1.5 rounded-full border bg-card cursor-pointer disabled:opacity-70',
@@ -114,7 +116,7 @@ export function ConnectView({
                 : 'border-border-strong hover:border-turq-border',
             )}
           >
-            {connecting ? (
+            {connecting || busyLabel ? (
               <Loader2 className="size-8 animate-spin text-turq-text" />
             ) : (
               <Power
@@ -134,9 +136,11 @@ export function ConnectView({
                 ? connection.connected
                   ? 'Отключение…'
                   : 'Запуск…'
-                : connection.connected
-                  ? 'Отключить'
-                  : 'Подключить'}
+                : busyLabel
+                  ? busyLabel
+                  : connection.connected
+                    ? 'Отключить'
+                    : 'Подключить'}
             </span>
           </button>
         </div>
@@ -149,7 +153,12 @@ export function ConnectView({
             {statusMessage}
           </div>
           {!connection.connected && connection.killSwitchActive ? (
-            <Button variant="destructive" size="sm" onClick={onReleaseKillSwitch}>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={connecting || Boolean(busyLabel)}
+              onClick={onReleaseKillSwitch}
+            >
               <ShieldAlert />
               Снять Kill Switch
             </Button>
@@ -192,8 +201,8 @@ export function ConnectView({
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
-        <div className="col-span-2 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
           <div className="flex items-center justify-between gap-1 text-xs text-muted-foreground">
             <span className="truncate">Трафик</span>
             <span className="shrink-0 font-mono-num text-turq-text">
@@ -221,7 +230,7 @@ export function ConnectView({
           </div>
         </div>
 
-        <div className="col-span-1 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
+        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
           <span className="text-xs text-muted-foreground">Маршрутизация</span>
           <span className="truncate text-sm font-medium">{activePreset.name}</span>
           <div className="flex items-center justify-between gap-1 text-xs">
@@ -238,7 +247,7 @@ export function ConnectView({
           </div>
         </div>
 
-        <div className="col-span-1 flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5 lg:col-span-1">
+        <div className="flex min-w-0 flex-col justify-between gap-2 rounded-xl border border-border bg-card p-3.5">
           <span className="text-xs text-muted-foreground">Быстрый импорт</span>
           <span className="text-xs text-muted-foreground">
             URI, подписка или сырой Xray JSON

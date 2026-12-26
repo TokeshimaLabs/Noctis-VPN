@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 mod win {
@@ -46,6 +46,8 @@ mod win {
     /// while automatically tearing down in the Windows kernel if `Noctis.exe` itself exits or crashes.
     pub struct WfpKillSwitch {
         engine: HANDLE,
+        xray_bin: PathBuf,
+        xray_filter_ids: Vec<u64>,
         tun_filter_ids: Vec<u64>,
     }
 
@@ -73,6 +75,8 @@ mod win {
 
             let mut ks = Self {
                 engine,
+                xray_bin: xray_bin.to_path_buf(),
+                xray_filter_ids: Vec::new(),
                 tun_filter_ids: Vec::new(),
             };
             ks.setup_base_filters(xray_bin)?;
@@ -103,7 +107,7 @@ mod win {
             }
 
             // 1. Permit all outbound traffic from xray.exe (proxy server, Direct rules, Real Delay probes).
-            self.add_xray_app_permit(xray_bin)?;
+            self.xray_filter_ids = self.add_xray_app_permit(xray_bin)?;
 
             // 2. Permit loopback on IPv4 & IPv6.
             for layer in [
@@ -214,7 +218,7 @@ mod win {
             Ok(())
         }
 
-        fn add_xray_app_permit(&mut self, xray_bin: &Path) -> Result<(), String> {
+        fn add_xray_app_permit(&mut self, xray_bin: &Path) -> Result<Vec<u64>, String> {
             let path_w = to_wide(&xray_bin.to_string_lossy());
             let mut app_blob: *mut FWP_BYTE_BLOB = null_mut();
             let st = unsafe { FwpmGetAppIdFromFileName0(path_w.as_ptr(), &mut app_blob) };
@@ -225,6 +229,7 @@ mod win {
                 ));
             }
 
+            let mut added = Vec::with_capacity(2);
             let res = (|| {
                 for layer in [
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -235,19 +240,48 @@ mod win {
                     cond.matchType = FWP_MATCH_EQUAL;
                     cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
                     cond.conditionValue.Anonymous.byteBlob = app_blob;
-                    self.add_filter(
+                    let id = self.add_filter(
                         layer,
                         "Noctis Permit Xray Core",
                         FWP_ACTION_PERMIT,
                         15,
                         &[cond],
                     )?;
+                    added.push(id);
                 }
                 Ok(())
             })();
 
             unsafe { FwpmFreeMemory0((&raw mut app_blob).cast::<*mut c_void>()) };
-            res
+            match res {
+                Ok(()) => Ok(added),
+                Err(err) => {
+                    for id in added {
+                        unsafe {
+                            let _ = FwpmFilterDeleteById0(self.engine, id);
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        /// Refreshes both `ALE_APP_ID` (when Xray core binary path changed after update/reset)
+        /// and the live Wintun interface LUID filter.
+        pub fn refresh_for(&mut self, xray_bin: &Path, tun_name: &str) -> Result<(), String> {
+            if self.xray_bin != xray_bin {
+                // Add new permits BEFORE deleting old ones so a failure never leaves WFP without
+                // permits for the previous `self.xray_bin` (e.g. during automatic core rollback).
+                let new_ids = self.add_xray_app_permit(xray_bin)?;
+                for id in self.xray_filter_ids.drain(..) {
+                    unsafe {
+                        let _ = FwpmFilterDeleteById0(self.engine, id);
+                    }
+                }
+                self.xray_filter_ids = new_ids;
+                self.xray_bin = xray_bin.to_path_buf();
+            }
+            self.refresh_tun_interface(tun_name)
         }
 
         /// Permits traffic routed through the live Wintun interface (`tun_name`).
@@ -354,7 +388,7 @@ mod win {
         pub fn activate(_xray_bin: &Path, _tun_name: &str) -> Result<Self, String> {
             Ok(Self)
         }
-        pub fn refresh_tun_interface(&mut self, _tun_name: &str) -> Result<(), String> {
+        pub fn refresh_for(&mut self, _xray_bin: &Path, _tun_name: &str) -> Result<(), String> {
             Ok(())
         }
     }

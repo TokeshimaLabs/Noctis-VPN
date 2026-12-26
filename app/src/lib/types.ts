@@ -91,6 +91,8 @@ export interface Preferences {
 export interface AppInfo {
   version: string
   xrayVersion: string
+  xrayPinnedVersion: string
+  xrayIsCustom: boolean
   isPortable: boolean
   isElevated: boolean
   dataDir: string
@@ -153,6 +155,15 @@ export interface GeoUpdateResponse {
   geositeCount: number
   geoipCount: number
   presetReports: PresetGeoReport[]
+}
+
+export interface XrayUpdateResponse {
+  updated: boolean
+  version: string
+  pinnedVersion: string
+  isCustom: boolean
+  message: string
+  connection: ConnectionStatus | null
 }
 
 export interface BootstrapState {

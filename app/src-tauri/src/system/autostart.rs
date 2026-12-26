@@ -21,7 +21,27 @@ const PROTECTED_SIDECARS: &[&str] = &[
     "xray-x86_64-pc-windows-msvc.exe",
     "binaries\\xray-x86_64-pc-windows-msvc.exe",
     "wintun.dll",
+    "core-override",
+    "core-override\\xray.exe",
+    "core-override\\wintun.dll",
 ];
+
+pub fn is_path_dacl_protected(path: &Path) -> bool {
+    win::is_path_dacl_protected(path)
+}
+
+/// Returns `true` when `exe` and its parent install directory are owned/writable only by
+/// privileged Windows principals (independent of `core-override\*`, so a weakened override ACL
+/// can never make a protected install fall back to user-writable `%APPDATA%\Noctis\core`).
+pub fn is_exe_base_dacl_protected(exe: &Path) -> bool {
+    if !win::is_path_dacl_protected(exe) {
+        return false;
+    }
+    let Some(install_dir) = exe.parent() else {
+        return false;
+    };
+    win::is_path_dacl_protected(install_dir)
+}
 
 /// Verifies owner + DACL protection on `exe`, every ancestor directory (up to `stop_root` if
 /// provided, otherwise every non-root ancestor), and colocated elevated sidecar binaries.
@@ -115,6 +135,11 @@ pub fn has_reparse_point_in_data_dir(data_dir: &Path) -> bool {
     }
     for sub in [
         "geo",
+        "geo\\geoip.dat.tmp",
+        "geo\\geosite.dat.tmp",
+        "geo\\.geo-meta.json.tmp",
+        "core",
+        "core\\.xray-meta.json.tmp",
         "backups",
         "diagnostics",
         "settings.json",

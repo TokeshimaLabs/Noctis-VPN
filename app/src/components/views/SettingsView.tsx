@@ -27,12 +27,17 @@ interface SettingsViewProps {
   lanPassDraft: string
   fieldErrors: Record<string, string>
   updatingGeo: boolean
+  xrayOp: 'update' | 'reset' | null
+  coreBusy: boolean
+  xrayUpdateNotice: string | null
   checkingUpdate: boolean
   installingUpdate: boolean
   resettingNetwork: boolean
   updateResult: UpdateCheckResult | null
   onUpdatePrefs: (updater: (prev: Preferences) => Preferences) => void
   onUpdateGeo: () => void
+  onUpdateXrayCore: () => void
+  onResetXrayCore: () => void
   onResetNetwork: () => void
   onSocksDraftChange: (v: string) => void
   onHttpDraftChange: (v: string) => void
@@ -66,12 +71,17 @@ export function SettingsView({
   lanPassDraft,
   fieldErrors,
   updatingGeo,
+  xrayOp,
+  coreBusy,
+  xrayUpdateNotice,
   checkingUpdate,
   installingUpdate,
   resettingNetwork,
   updateResult,
   onUpdatePrefs,
   onUpdateGeo,
+  onUpdateXrayCore,
+  onResetXrayCore,
   onResetNetwork,
   onSocksDraftChange,
   onHttpDraftChange,
@@ -107,6 +117,51 @@ export function SettingsView({
             <Badge variant="default">Xray-core {appInfo.xrayVersion}</Badge>
           </div>
 
+          <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-elevated p-3">
+            <div className="flex flex-col gap-2.5">
+              <div className="flex min-w-0 flex-col">
+                <span className="text-xs font-medium text-foreground">
+                  {appInfo.xrayIsCustom
+                    ? `Обновлённое ядро (встроенное: ${appInfo.xrayPinnedVersion})`
+                    : 'Обновление ядра Xray-core'}
+                </span>
+                <span className="text-[11px] text-muted-foreground">
+                  SHA-256 + тест совместимости перед заменой
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                {appInfo.xrayIsCustom ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="whitespace-nowrap"
+                    disabled={coreBusy || appInfo.readOnly}
+                    title={`Вернуть встроенное ядро ${appInfo.xrayPinnedVersion}`}
+                    onClick={onResetXrayCore}
+                  >
+                    <RotateCcw className={cn(xrayOp === 'reset' && 'animate-spin')} />
+                    {xrayOp === 'reset' ? 'Сброс…' : 'Сбросить'}
+                  </Button>
+                ) : null}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="whitespace-nowrap"
+                  disabled={coreBusy || appInfo.readOnly}
+                  onClick={onUpdateXrayCore}
+                >
+                  <RefreshCw className={cn(xrayOp === 'update' && 'animate-spin')} />
+                  {xrayOp === 'update' ? 'Обновление…' : 'Обновить ядро'}
+                </Button>
+              </div>
+            </div>
+            {xrayUpdateNotice ? (
+              <span role="status" aria-live="polite" className="text-xs text-turq-text">
+                {xrayUpdateNotice}
+              </span>
+            ) : null}
+          </div>
+
           <div className="flex flex-col gap-1.5">
             <span className="text-xs text-muted-foreground">Источник geo-баз</span>
             <div className="flex min-w-0 items-center gap-2">
@@ -130,7 +185,7 @@ export function SettingsView({
                 variant="outline"
                 size="sm"
                 className="shrink-0 whitespace-nowrap"
-                disabled={updatingGeo}
+                disabled={updatingGeo || appInfo.readOnly}
                 onClick={onUpdateGeo}
               >
                 <RefreshCw className={cn(updatingGeo && 'animate-spin')} />
@@ -443,7 +498,7 @@ export function SettingsView({
                 variant="outline"
                 size="sm"
                 className="w-full"
-                disabled={resettingNetwork}
+                disabled={coreBusy}
                 onClick={onResetNetwork}
                 title="Остановить ядро, вернуть системный прокси Windows и очистить DNS-кэш"
               >

@@ -50,6 +50,7 @@ import {
   relaunchAsAdmin,
   removeElevatedAutostartTask,
   resetNetworkState,
+  resetXrayCore,
   revealDiagnosticsArchive,
   savePreferences,
   selectServer,
@@ -58,6 +59,7 @@ import {
   subscribeCoreEvents,
   testAllDelays,
   updateGeoFiles,
+  updateXrayCore,
   validatePresetGeo,
 } from '@/lib/ipc'
 import {
@@ -124,6 +126,8 @@ function modeLabel(mode: string): string {
 }
 
 const READ_ONLY_ERR = 'Сохранение отключено: файл настроек открыт в режиме только для чтения.'
+const QR_TOO_LONG_ERR =
+  'Ссылка слишком длинная для QR-кода — скопируйте её кнопкой ниже и передайте текстом.'
 
 export default function App() {
   const [tab, setTab] = useState<TabId>('connect')
@@ -134,8 +138,10 @@ export default function App() {
   const [connection, setConnection] = useState<ConnectionStatus>(EMPTY_CONNECTION)
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
-    version: '0.4.5',
+    version: '0.4.6',
     xrayVersion: 'v26.11.9',
+    xrayPinnedVersion: 'v26.11.9',
+    xrayIsCustom: false,
     isPortable: false,
     isElevated: false,
     dataDir: '%APPDATA%\\Noctis',
@@ -144,6 +150,8 @@ export default function App() {
     readOnly: false,
   })
   const [ready, setReady] = useState(false)
+  const readyRef = useRef(false)
+  const qrTooLongRef = useRef(false)
   const [bannerError, setBannerError] = useState<string | null>(null)
   const [startupWarningDismissed, setStartupWarningDismissed] = useState(false)
   const [savedPrefsSeq, setSavedPrefsSeq] = useState(0)
@@ -153,6 +161,8 @@ export default function App() {
   const [connecting, setConnecting] = useState(false)
   const [testingDelays, setTestingDelays] = useState(false)
   const [updatingGeo, setUpdatingGeo] = useState(false)
+  const [xrayOp, setXrayOp] = useState<'update' | 'reset' | null>(null)
+  const [xrayUpdateNotice, setXrayUpdateNotice] = useState<string | null>(null)
   const [resettingNetwork, setResettingNetwork] = useState(false)
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null)
   const [copiedServerId, setCopiedServerId] = useState<string | null>(null)
@@ -374,7 +384,10 @@ export default function App() {
         setDirectDnsDraft(boot.prefs.dns.directDns)
         setLanUserDraft(boot.prefs.lanUser)
         setLanPassDraft(boot.prefs.lanPass)
-        if (boot.servers.length > 0) {
+        if (boot.connection.error) {
+          setBannerError(boot.connection.error)
+          setStatusMessage(boot.connection.error)
+        } else if (boot.servers.length > 0) {
           setStatusMessage(
             boot.connection.connected
               ? `Подключено (${modeLabel(boot.connection.proxyMode)}).`
@@ -396,9 +409,13 @@ export default function App() {
           }
         }
         bufferedLogs.length = 0
+        readyRef.current = true
         setReady(true)
         setSavedPrefsSeq((s) => s + 1)
       } catch (err: unknown) {
+        unlisten?.()
+        unlisten = null
+        bufferedLogs.length = 0
         if (!cancelled) {
           setBannerError(`Не удалось загрузить состояние приложения: ${extractErr(err)}`)
         }
@@ -429,7 +446,7 @@ export default function App() {
     latestSortByPingRef.current = sortByPing
   }, [serverFilter, serverSearch, sortByPing])
 
-  // Debounced preferences persistence with monotonic version tracking and in-flight serialization
+  // Debounced preferences persistence serialized through the single `flushDirtyPrefs` loop
   useEffect(() => {
     if (!ready || dirtyVersionRef.current <= savedVersionRef.current || appInfo.readOnly) return
     if (saveTimerRef.current !== null) {
@@ -437,34 +454,7 @@ export default function App() {
     }
     const timer = window.setTimeout(() => {
       saveTimerRef.current = null
-      const targetVersion = dirtyVersionRef.current
-      if (targetVersion <= savedVersionRef.current) return
-      const snapshot = latestPrefsRef.current
-      const seq = ++saveSeqRef.current
-      const p = savePreferences(snapshot)
-        .then((nextConn) => {
-          if (targetVersion > savedVersionRef.current) {
-            savedVersionRef.current = targetVersion
-          }
-          if (seq !== saveSeqRef.current) return
-          setBannerError(nextConn.error ?? null)
-          latestConnectionRef.current = nextConn
-          setConnection(nextConn)
-          setSavedPrefsSeq((s) => s + 1)
-          if (nextConn.needsElevatedTaskRemoval) {
-            setTaskDeleteOpen(true)
-          }
-        })
-        .catch((err: unknown) => {
-          if (seq !== saveSeqRef.current) return
-          setBannerError(extractErr(err))
-        })
-        .finally(() => {
-          if (inFlightSaveRef.current === p) {
-            inFlightSaveRef.current = null
-          }
-        })
-      inFlightSaveRef.current = p
+      void flushDirtyPrefs().catch((err: unknown) => setBannerError(extractErr(err)))
     }, 300)
     saveTimerRef.current = timer
     return () => {
@@ -477,7 +467,11 @@ export default function App() {
 
   useEffect(() => {
     const flushOnExit = () => {
-      if (dirtyVersionRef.current > savedVersionRef.current && !latestReadOnlyRef.current) {
+      if (
+        readyRef.current &&
+        dirtyVersionRef.current > savedVersionRef.current &&
+        !latestReadOnlyRef.current
+      ) {
         savedVersionRef.current = dirtyVersionRef.current
         void savePreferences(latestPrefsRef.current).catch(() => {})
       }
@@ -644,6 +638,7 @@ export default function App() {
   }, [procCandidates, procKindFilter, procSearch])
 
   function updatePrefs(updater: (prev: Preferences) => Preferences) {
+    if (!readyRef.current) return
     if (latestReadOnlyRef.current) {
       setBannerError(READ_ONLY_ERR)
       return
@@ -790,7 +785,7 @@ export default function App() {
   }
 
   async function flushDirtyPrefs() {
-    if (latestReadOnlyRef.current) return
+    if (!readyRef.current || latestReadOnlyRef.current) return
     // Loop so concurrent callers wait until EVERY pending debounced or in-flight save completes.
     while (
       saveTimerRef.current !== null ||
@@ -956,7 +951,7 @@ export default function App() {
   }
 
   async function handleResetNetwork() {
-    if (resettingNetwork) return
+    if (resettingNetwork || connecting || xrayOp !== null) return
     setResettingNetwork(true)
     setBannerError(null)
     try {
@@ -981,7 +976,7 @@ export default function App() {
   }
 
   async function handleToggleConnection() {
-    if (connecting) return
+    if (connecting || xrayOp !== null || resettingNetwork) return
     if (
       !latestConnectionRef.current.connected &&
       latestPrefsRef.current.proxyMode === 'tun' &&
@@ -1042,6 +1037,8 @@ export default function App() {
   }
 
   async function handleReleaseKillSwitch() {
+    if (connecting || xrayOp !== null || resettingNetwork) return
+    setConnecting(true)
     try {
       // Never gate Kill Switch release behind `flushDirtyPrefs()` — disk/validation errors must
       // not trap the user offline behind WFP filters.
@@ -1053,6 +1050,8 @@ export default function App() {
       setStatusMessage('Блокировка Kill Switch снята.')
     } catch (err) {
       setBannerError(extractErr(err))
+    } finally {
+      setConnecting(false)
     }
   }
 
@@ -1077,7 +1076,7 @@ export default function App() {
   }
 
   async function handleDeleteServer(id: string) {
-    if (deletingServerId !== null || refreshingSubId !== null) return
+    if (deletingServerId !== null || deletingSubId !== null || refreshingSubId !== null) return
     setDeletingServerId(id)
     selectSeqRef.current += 1
     try {
@@ -1180,7 +1179,7 @@ export default function App() {
   }
 
   async function handleRefreshSubscription(id: string) {
-    if (refreshingSubId || deletingSubId) return
+    if (refreshingSubId || deletingSubId || deletingServerId) return
     setRefreshingSubId(id)
     setBannerError(null)
     try {
@@ -1269,12 +1268,20 @@ export default function App() {
     if (backupBusy || !backupImportRaw || !backupPassword) return
     setBackupBusy(true)
     setBackupFeedback(null)
+    const prevSavedVersion = savedVersionRef.current
     try {
-      const boot = await importEncryptedBackup(backupImportRaw, backupPassword)
+      // Cancel pending debounce and drain any in-flight save BEFORE importing so stale prefs can
+      // never overwrite the restored backup on disk.
       if (saveTimerRef.current !== null) {
         window.clearTimeout(saveTimerRef.current)
         saveTimerRef.current = null
       }
+      saveSeqRef.current += 1
+      savedVersionRef.current = dirtyVersionRef.current
+      if (inFlightSaveRef.current) {
+        await inFlightSaveRef.current
+      }
+      const boot = await importEncryptedBackup(backupImportRaw, backupPassword)
       saveSeqRef.current += 1
       selectSeqRef.current += 1
       savedVersionRef.current = dirtyVersionRef.current
@@ -1289,6 +1296,9 @@ export default function App() {
       setActiveServerId(boot.activeServerId)
       latestConnectionRef.current = boot.connection
       setConnection(boot.connection)
+      if (boot.connection.needsElevatedTaskRemoval) {
+        setTaskDeleteOpen(true)
+      }
       setSavedPrefsSeq((s) => s + 1)
       seedTrafficStore(boot.traffic)
       seedLogsStore(boot.logs)
@@ -1311,6 +1321,11 @@ export default function App() {
         `Резервная копия восстановлена (серверов: ${boot.servers.length}, подписок: ${boot.subscriptions.length}).`,
       )
     } catch (err) {
+      // Restore dirty state if decryption/import failed so unsaved edits before opening modal persist.
+      if (prevSavedVersion < dirtyVersionRef.current) {
+        savedVersionRef.current = Math.min(savedVersionRef.current, prevSavedVersion)
+        void flushDirtyPrefs().catch((e: unknown) => setBannerError(extractErr(e)))
+      }
       setBackupFeedback(extractErr(err))
     } finally {
       setBackupBusy(false)
@@ -1385,7 +1400,7 @@ export default function App() {
   }, [])
 
   function requestDeleteSubscription(id: string) {
-    if (refreshingSubId || deletingSubId) return
+    if (refreshingSubId || deletingSubId || deletingServerId) return
     const sub = subscriptions.find((s) => s.id === id)
     setConfirmDialog({
       title: 'Удалить подписку?',
@@ -1396,7 +1411,7 @@ export default function App() {
   }
 
   async function handleDeleteSubscription(id: string) {
-    if (refreshingSubId || deletingSubId) return
+    if (refreshingSubId || deletingSubId || deletingServerId) return
     setDeletingSubId(id)
     selectSeqRef.current += 1
     try {
@@ -1443,6 +1458,7 @@ export default function App() {
 
   async function handleShowServerQr(srv: ServerView) {
     const req = ++qrSeqRef.current
+    qrTooLongRef.current = false
     setQrServerName(srv.name)
     setQrUri('')
     setQrDataUrl(null)
@@ -1461,9 +1477,8 @@ export default function App() {
         setQrDataUrl(dataUrl)
       } catch {
         if (req !== qrSeqRef.current) return
-        setQrError(
-          'Ссылка слишком длинная для QR-кода — скопируйте её кнопкой ниже и передайте текстом.',
-        )
+        qrTooLongRef.current = true
+        setQrError(QR_TOO_LONG_ERR)
       }
     } catch (err) {
       if (req !== qrSeqRef.current) return
@@ -1474,9 +1489,9 @@ export default function App() {
 
   async function handleCopyQrUri() {
     if (!qrUri) return
-    setQrError(null)
     try {
       await navigator.clipboard.writeText(qrUri)
+      setQrError(qrTooLongRef.current ? QR_TOO_LONG_ERR : null)
       setQrCopied(true)
       setStatusMessage(`Ссылка профиля «${qrServerName}» скопирована в буфер обмена.`)
       if (qrCopyTimerRef.current !== null) window.clearTimeout(qrCopyTimerRef.current)
@@ -1563,6 +1578,63 @@ export default function App() {
       setBannerError(extractErr(err))
     } finally {
       setUpdatingGeo(false)
+    }
+  }
+
+  async function handleUpdateXrayCore() {
+    if (xrayOp !== null || connecting || resettingNetwork || latestReadOnlyRef.current) return
+    setXrayOp('update')
+    setXrayUpdateNotice(null)
+    setBannerError(null)
+    try {
+      await flushDirtyPrefs()
+      const res = await updateXrayCore()
+      setAppInfo((prev) => ({
+        ...prev,
+        xrayVersion: res.version,
+        xrayPinnedVersion: res.pinnedVersion,
+        xrayIsCustom: res.isCustom,
+      }))
+      if (res.connection) {
+        latestConnectionRef.current = res.connection
+        setConnection(res.connection)
+      }
+      setXrayUpdateNotice(res.message)
+      setStatusMessage(res.message)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    } finally {
+      setXrayOp(null)
+    }
+  }
+
+  async function handleResetXrayCore() {
+    if (xrayOp !== null || connecting || resettingNetwork || latestReadOnlyRef.current) return
+    setXrayOp('reset')
+    setXrayUpdateNotice(null)
+    setBannerError(null)
+    try {
+      await flushDirtyPrefs()
+      const res = await resetXrayCore()
+      setAppInfo((prev) => ({
+        ...prev,
+        xrayVersion: res.version,
+        xrayPinnedVersion: res.pinnedVersion,
+        xrayIsCustom: res.isCustom,
+      }))
+      if (res.connection) {
+        latestConnectionRef.current = res.connection
+        setConnection(res.connection)
+        if (res.connection.error) {
+          setBannerError(res.connection.error)
+        }
+      }
+      setXrayUpdateNotice(res.message)
+      setStatusMessage(res.message)
+    } catch (err) {
+      setBannerError(extractErr(err))
+    } finally {
+      setXrayOp(null)
     }
   }
 
@@ -1960,6 +2032,15 @@ export default function App() {
           <ConnectView
             connection={connection}
             connecting={connecting}
+            busyLabel={
+              xrayOp === 'update'
+                ? 'Обновление…'
+                : xrayOp === 'reset'
+                  ? 'Сброс ядра…'
+                  : resettingNetwork
+                    ? 'Сброс сети…'
+                    : null
+            }
             statusMessage={statusMessage}
             activeServer={activeServer}
             activePreset={activePreset}
@@ -2074,12 +2155,17 @@ export default function App() {
             lanPassDraft={lanPassDraft}
             fieldErrors={fieldErrors}
             updatingGeo={updatingGeo}
+            xrayOp={xrayOp}
+            coreBusy={connecting || xrayOp !== null || resettingNetwork}
+            xrayUpdateNotice={xrayUpdateNotice}
             checkingUpdate={checkingUpdate}
             installingUpdate={installingUpdate}
             resettingNetwork={resettingNetwork}
             updateResult={updateResult}
             onUpdatePrefs={updatePrefs}
             onUpdateGeo={() => void handleUpdateGeo()}
+            onUpdateXrayCore={() => void handleUpdateXrayCore()}
+            onResetXrayCore={() => void handleResetXrayCore()}
             onResetNetwork={() => void handleResetNetwork()}
             onSocksDraftChange={setSocksDraft}
             onHttpDraftChange={setHttpDraft}

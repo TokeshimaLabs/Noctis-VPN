@@ -371,7 +371,7 @@ mod win {
     pub fn show_handoff_timeout_error() {
         let title = to_wide("Noctis");
         let body = to_wide(
-            "Предыдущая копия Noctis не завершилась за 3 секунды. Закройте приложение и повторите запуск.",
+            "Предыдущая копия Noctis не завершилась за 10 секунд. Закройте приложение и повторите запуск.",
         );
         // SAFETY: null owner window + static wide buffers.
         unsafe {

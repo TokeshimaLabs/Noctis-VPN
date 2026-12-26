@@ -629,8 +629,13 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     let mut parts = Vec::new();
 
     // 1. system-info.json (strictly excludes username, hostname, local IPs, MACs)
+    let (active_xray_ver, xray_is_custom) = crate::xray::updater::resolve_active_xray(ctx.data_dir)
+        .map(|r| (r.version, r.is_custom))
+        .unwrap_or_else(|_| (XRAY_PINNED_VERSION.to_string(), false));
     let sys_info = json!({
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "xrayVersion": active_xray_ver,
+        "xrayIsCustom": xray_is_custom,
         "xrayPinnedVersion": XRAY_PINNED_VERSION,
         "isPortable": ctx.is_portable,
         "isElevated": ctx.is_elevated,
@@ -911,15 +916,9 @@ fn format_explorer_select_path(canon: &Path) -> String {
 }
 
 fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(data);
+    crc.sum()
 }
 
 /// Minimal standard PKZIP writer (Store method 0, UTF-8 names, IEEE CRC-32) with zero external crates.

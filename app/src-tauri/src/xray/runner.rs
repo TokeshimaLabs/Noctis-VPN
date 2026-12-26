@@ -299,7 +299,7 @@ impl XrayManager {
         };
 
         let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
-        let xray_bin = resolve_xray_binary()?;
+        let xray_bin = resolve_xray_binary_for(data_dir)?;
         if is_tun {
             let wintun = xray_bin
                 .parent()
@@ -442,6 +442,13 @@ impl XrayManager {
             }
         }
 
+        if self.generation.load(Ordering::Acquire) != start_gen {
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            return Ok(self.status());
+        }
+
         if prefs.proxy_mode == "system" {
             let sys_port = local_sys_http_port.unwrap_or(prefs.http_port);
             if let Err(err) = enable_system_proxy(data_dir, sys_port) {
@@ -458,7 +465,7 @@ impl XrayManager {
             let mut ks_guard = self.kill_switch.lock().unwrap_or_else(|e| e.into_inner());
             let had_existing = ks_guard.is_some();
             let ks_res = match ks_guard.as_mut() {
-                Some(existing) => existing.refresh_tun_interface(prefs.tun_name.trim()),
+                Some(existing) => existing.refresh_for(&xray_bin, prefs.tun_name.trim()),
                 None => match WfpKillSwitch::activate(&xray_bin, prefs.tun_name.trim()) {
                     Ok(created) => {
                         *ks_guard = Some(created);
@@ -483,6 +490,19 @@ impl XrayManager {
                 let _ = app.emit("connection-state", self.status());
                 return Err(err);
             }
+        }
+
+        if self.generation.load(Ordering::Acquire) != start_gen {
+            if prefs.proxy_mode == "system" {
+                let _ = restore_system_proxy(data_dir);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            if is_tun {
+                flush_dns_cache();
+            }
+            return Ok(self.status());
         }
 
         let started_at = now_unix_secs();
@@ -512,7 +532,7 @@ impl XrayManager {
                 server_id: server.id.clone(),
                 server_name: server.name.clone(),
                 proxy_mode: prefs.proxy_mode.clone(),
-                fake_ip_used: is_tun && prefs.dns.fake_ip,
+                fake_ip_used: is_tun && prefs.dns.fake_ip && preset.default_outbound != "direct",
                 started_at,
                 data_dir: data_dir.to_path_buf(),
                 health_probe: (health_port, health_pass),
@@ -656,6 +676,29 @@ impl XrayManager {
         self.stop_session_internal(app, true)
     }
 
+    /// Stops any running/in-flight Xray session and executes `f` while holding `lifecycle` so
+    /// binary swaps/resets never race with concurrent `start()`, `netwatch`, or `health` restarts.
+    /// Returns `(was_active_or_connecting, f_result)`.
+    pub fn stop_and_run_exclusive<T, F: FnOnce() -> T>(
+        &self,
+        app: Option<&AppHandle>,
+        preserve_kill_switch: bool,
+        f: F,
+    ) -> (bool, T) {
+        let was_connecting = self.is_connecting();
+        self.bump_generation();
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let was_connected = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let was_active = was_connected || was_connecting;
+        // Preserve WFP Kill Switch across a planned reconnect or rollback so no packets leak.
+        let _ = self.stop_session_internal(app, !(was_active || preserve_kill_switch));
+        (was_active, f())
+    }
+
     fn stop_session_internal(
         &self,
         app: Option<&AppHandle>,
@@ -733,7 +776,10 @@ pub fn probe_real_delays(
     }
 
     let (geo_dir, _) = ensure_geo_files(data_dir, resource_dir)?;
-    let xray_bin = resolve_xray_binary()?;
+    let Some(_probe_guard) = crate::xray::updater::acquire_probe_xray_read_guard() else {
+        return Ok(servers.iter().map(|s| (s.id.clone(), -1)).collect());
+    };
+    let xray_bin = resolve_xray_binary_for(data_dir)?;
     let overall_deadline = Instant::now() + PROBE_OVERALL_DEADLINE;
     let mut final_results = HashMap::with_capacity(servers.len());
 
@@ -765,7 +811,10 @@ fn probe_batch_resilient(
 ) -> Result<(), String> {
     const MAX_PROBE_WORKERS: usize = 16;
 
-    if servers.is_empty() || Instant::now() >= overall_deadline {
+    if servers.is_empty()
+        || Instant::now() >= overall_deadline
+        || crate::xray::updater::is_probe_cancel_requested()
+    {
         return Ok(());
     }
 
@@ -784,7 +833,7 @@ fn probe_batch_resilient(
     let ready_deadline = (Instant::now() + Duration::from_millis(2500)).min(overall_deadline);
     let mut ready = false;
     let mut exited_early = false;
-    while Instant::now() < ready_deadline {
+    while Instant::now() < ready_deadline && !crate::xray::updater::is_probe_cancel_requested() {
         if let Ok(Some(_)) = child.try_wait() {
             exited_early = true;
             break;
@@ -811,7 +860,9 @@ fn probe_batch_resilient(
             let completed_c = Arc::clone(&completed);
             let pass_c = Arc::clone(&pass);
             handles.push(thread::spawn(move || loop {
-                if Instant::now() >= overall_deadline {
+                if Instant::now() >= overall_deadline
+                    || crate::xray::updater::is_probe_cancel_requested()
+                {
                     break;
                 }
                 let next = {
@@ -837,7 +888,10 @@ fn probe_batch_resilient(
 
         // Enforce the overall deadline: killing temporary xray.exe closes local sockets so
         // any blocked worker threads exit immediately rather than hanging past the deadline.
-        while completed.load(Ordering::Relaxed) < total && Instant::now() < overall_deadline {
+        while completed.load(Ordering::Relaxed) < total
+            && Instant::now() < overall_deadline
+            && !crate::xray::updater::is_probe_cancel_requested()
+        {
             thread::sleep(Duration::from_millis(50));
         }
     }
@@ -850,7 +904,12 @@ fn probe_batch_resilient(
         let _ = h.join();
     }
 
-    if !ready && exited_early && servers.len() > 1 && Instant::now() < overall_deadline {
+    if !ready
+        && exited_early
+        && servers.len() > 1
+        && Instant::now() < overall_deadline
+        && !crate::xray::updater::is_probe_cancel_requested()
+    {
         let mid = servers.len() / 2;
         probe_batch_resilient(
             xray_bin,
@@ -1019,7 +1078,7 @@ fn measure_socks5_http_rtt_opt(
     Some(rtt_start.elapsed().as_millis().clamp(1, i32::MAX as u128) as i32)
 }
 
-pub fn resolve_xray_binary() -> Result<PathBuf, String> {
+pub fn resolve_bundled_xray_binary() -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -1040,6 +1099,14 @@ pub fn resolve_xray_binary() -> Result<PathBuf, String> {
     candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
         "Не найден бинарник xray.exe. Запустите app/scripts/fetch-xray.ps1.".to_string()
     })
+}
+
+pub fn resolve_xray_binary_for(data_dir: &Path) -> Result<PathBuf, String> {
+    crate::xray::updater::resolve_active_xray(data_dir).map(|r| r.binary_path)
+}
+
+pub fn resolve_xray_binary() -> Result<PathBuf, String> {
+    resolve_bundled_xray_binary()
 }
 
 fn spawn_xray_with_stdin(

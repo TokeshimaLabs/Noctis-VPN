@@ -26,6 +26,8 @@ use crate::{
 pub struct AppInfo {
     pub version: String,
     pub xray_version: String,
+    pub xray_pinned_version: String,
+    pub xray_is_custom: bool,
     pub is_portable: bool,
     pub is_elevated: bool,
     pub data_dir: String,
@@ -96,6 +98,17 @@ pub struct GeoUpdateResponse {
     pub preset_reports: Vec<PresetGeoReport>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XrayUpdateResponse {
+    pub updated: bool,
+    pub version: String,
+    pub pinned_version: String,
+    pub is_custom: bool,
+    pub message: String,
+    pub connection: Option<ConnectionStatus>,
+}
+
 pub(crate) fn ensure_writable(read_only: bool) -> Result<(), String> {
     if read_only {
         return Err(
@@ -144,10 +157,17 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
         None
     };
 
+    let (xray_version, xray_is_custom) =
+        crate::xray::updater::resolve_active_xray(state.store.data_dir())
+            .map(|r| (r.version, r.is_custom))
+            .unwrap_or_else(|_| (XRAY_PINNED_VERSION.to_string(), false));
+
     Ok(BootstrapState {
         info: AppInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
-            xray_version: XRAY_PINNED_VERSION.to_string(),
+            xray_version,
+            xray_pinned_version: XRAY_PINNED_VERSION.to_string(),
+            xray_is_custom,
             is_portable: state.store.is_portable(),
             is_elevated: elevated,
             data_dir: state.store.data_dir().to_string_lossy().into_owned(),

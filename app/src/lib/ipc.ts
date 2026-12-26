@@ -19,6 +19,7 @@ import type {
   TrafficStats,
   UpdateCheckResult,
   UpdateProgress,
+  XrayUpdateResponse,
 } from '@/lib/types'
 
 export const DEFAULT_PREFS: Preferences = {
@@ -156,8 +157,10 @@ export async function getBootstrapState(): Promise<BootstrapState> {
   if (!isTauriRuntime()) {
     return {
       info: {
-        version: '0.4.5',
+        version: '0.4.6',
         xrayVersion: 'v26.11.9',
+        xrayPinnedVersion: 'v26.11.9',
+        xrayIsCustom: false,
         isPortable: false,
         isElevated: false,
         dataDir: '%APPDATA%\\Noctis',
@@ -312,6 +315,34 @@ export async function updateGeoFiles(): Promise<GeoUpdateResponse> {
   return call<GeoUpdateResponse>('update_geo_files')
 }
 
+export async function updateXrayCore(): Promise<XrayUpdateResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      updated: true,
+      version: 'v26.12.22',
+      pinnedVersion: 'v26.11.9',
+      isCustom: true,
+      message: 'Превью: ядро Xray-core обновлено до v26.12.22.',
+      connection: null,
+    }
+  }
+  return call<XrayUpdateResponse>('update_xray_core')
+}
+
+export async function resetXrayCore(): Promise<XrayUpdateResponse> {
+  if (!isTauriRuntime()) {
+    return {
+      updated: true,
+      version: 'v26.11.9',
+      pinnedVersion: 'v26.11.9',
+      isCustom: false,
+      message: 'Возвращено встроенное ядро Xray-core v26.11.9.',
+      connection: null,
+    }
+  }
+  return call<XrayUpdateResponse>('reset_xray_core')
+}
+
 export async function clearCoreLogs(): Promise<void> {
   if (!isTauriRuntime()) return
   await call<void>('clear_logs')
@@ -376,8 +407,8 @@ export async function importEncryptedBackup(raw: string, password: string): Prom
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: '0.4.5',
-      latestVersion: '0.4.5',
+      currentVersion: '0.4.6',
+      latestVersion: '0.4.6',
       updateAvailable: false,
       isPortable: false,
       canAutoInstall: false,

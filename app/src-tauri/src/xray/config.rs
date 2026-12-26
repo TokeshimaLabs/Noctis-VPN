@@ -524,7 +524,7 @@ pub fn build_xray_config(
         "127.0.0.1"
     };
     let is_tun = prefs.proxy_mode == "tun";
-    let use_fake_ip = is_tun && prefs.dns.fake_ip;
+    let use_fake_ip = is_tun && prefs.dns.fake_ip && preset.default_outbound != "direct";
     let has_lan_auth = prefs.has_lan_auth();
 
     let mut socks_settings = Map::new();
@@ -714,19 +714,18 @@ pub fn build_xray_config(
                 "address": direct_dns,
                 "domains": domains,
                 "skipFallback": true,
+                "finalQuery": true,
                 "tag": "dns-direct"
             }));
         } else {
             has_dns_remote = true;
-            let mut entry = json!({
+            dns_servers.push(json!({
                 "address": remote_dns,
                 "domains": domains,
+                "skipFallback": true,
+                "finalQuery": true,
                 "tag": "dns-remote"
-            });
-            if default_is_direct {
-                entry["skipFallback"] = json!(true);
-            }
-            dns_servers.push(entry);
+            }));
         }
     }
     if use_fake_ip {
@@ -1963,10 +1962,16 @@ mod tests {
             .collect();
         assert_eq!(non_bootstrap[0]["domains"], json!(["geosite:private"]));
         assert_eq!(non_bootstrap[0]["tag"], json!("dns-direct"));
+        assert_eq!(non_bootstrap[0]["skipFallback"], json!(true));
+        assert_eq!(non_bootstrap[0]["finalQuery"], json!(true));
         assert_eq!(non_bootstrap[1]["domains"], json!(["domain:override.ru"]));
         assert_eq!(non_bootstrap[1]["tag"], json!("dns-remote"));
+        assert_eq!(non_bootstrap[1]["skipFallback"], json!(true));
+        assert_eq!(non_bootstrap[1]["finalQuery"], json!(true));
         assert_eq!(non_bootstrap[2]["domains"], json!(["geosite:category-ru"]));
         assert_eq!(non_bootstrap[2]["tag"], json!("dns-direct"));
+        assert_eq!(non_bootstrap[2]["skipFallback"], json!(true));
+        assert_eq!(non_bootstrap[2]["finalQuery"], json!(true));
 
         // `default_outbound: "direct"` places `direct` at outbounds[0] and falls back to `dns-direct`.
         let mut direct_preset = preset.clone();
@@ -2003,6 +2008,31 @@ mod tests {
             direct_dns_list.last().and_then(|s| s.get("tag")),
             Some(&json!("dns-direct"))
         );
+        // TUN + FakeIP with `default_outbound: "direct"` must not add `fakedns` to DNS or sniffing.
+        let mut tun_direct_prefs = prefs.clone();
+        tun_direct_prefs.proxy_mode = "tun".to_string();
+        tun_direct_prefs.dns.fake_ip = true;
+        let tun_direct_cfg = build_xray_config(
+            &tun_direct_prefs,
+            &null_sockopt_srv,
+            &direct_preset,
+            19018,
+            None,
+            None,
+        )
+        .unwrap();
+        let tun_sniff = tun_direct_cfg
+            .pointer("/inbounds/0/sniffing/destOverride")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(!tun_sniff.iter().any(|v| v == "fakedns"));
+        let tun_dns_servers = tun_direct_cfg
+            .pointer("/dns/servers")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert!(!tun_dns_servers.iter().any(|v| v == "fakedns"));
         // Probe config strips `mux` even from Vision profiles.
         let (probe_null_cfg, _) =
             build_delay_probe_config(&[null_sockopt_srv], 19017, "pass", Some("77.88.8.8"));

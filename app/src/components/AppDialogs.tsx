@@ -219,7 +219,7 @@ export function AppDialogs(props: AppDialogsProps) {
           props.onUacOpenChange(open)
         }}
       >
-        <DialogContent>
+        <DialogContent disableClose={props.uacPending}>
           <DialogHeader>
             <DialogTitle>Требуются права администратора</DialogTitle>
             <DialogDescription>
@@ -262,7 +262,7 @@ export function AppDialogs(props: AppDialogsProps) {
           props.onTaskDeleteOpenChange(open)
         }}
       >
-        <DialogContent>
+        <DialogContent disableClose={props.taskDeletePending}>
           <DialogHeader>
             <DialogTitle>Нужно удалить задачу автозапуска администратора</DialogTitle>
             <DialogDescription>
@@ -293,7 +293,7 @@ export function AppDialogs(props: AppDialogsProps) {
           props.onDiagOpenChange(open)
         }}
       >
-        <DialogContent className="max-w-xl">
+        <DialogContent className="max-w-xl" disableClose={props.diagExporting}>
           <DialogHeader>
             <DialogTitle>Архив диагностики (.zip)</DialogTitle>
             <DialogDescription>
@@ -401,7 +401,7 @@ export function AppDialogs(props: AppDialogsProps) {
           props.onUpdateOpenChange(open)
         }}
       >
-        <DialogContent>
+        <DialogContent disableClose={props.installingUpdate}>
           <DialogHeader>
             <DialogTitle>
               {props.updateResult?.updateAvailable
@@ -508,7 +508,7 @@ export function AppDialogs(props: AppDialogsProps) {
           props.onImportOpenChange(open)
         }}
       >
-        <DialogContent>
+        <DialogContent disableClose={props.importing}>
           <DialogHeader>
             <DialogTitle>Вставить конфиг или подписку</DialogTitle>
             <DialogDescription>
@@ -610,11 +610,11 @@ export function AppDialogs(props: AppDialogsProps) {
                   className="size-56"
                 />
               </div>
-            ) : (
+            ) : !props.qrError ? (
               <div className="flex size-56 items-center justify-center rounded-xl border border-border bg-elevated text-xs text-muted-foreground">
                 Генерация QR…
               </div>
-            )}
+            ) : null}
             {props.qrUri ? (
               <div className="w-full select-text truncate rounded-lg border border-border bg-elevated px-2.5 py-2 font-mono-num text-[11px] text-muted-foreground">
                 {props.qrUri}
@@ -658,7 +658,7 @@ export function AppDialogs(props: AppDialogsProps) {
           props.onSubOpenChange(open)
         }}
       >
-        <DialogContent>
+        <DialogContent disableClose={props.subSubmitting}>
           <DialogHeader>
             <DialogTitle>Добавить подписку</DialogTitle>
             <DialogDescription>
@@ -1034,7 +1034,7 @@ export function AppDialogs(props: AppDialogsProps) {
           props.onBackupOpenChange(open)
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-md" disableClose={props.backupBusy}>
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
               <KeyRound className="size-4 text-turq-text" />
@@ -1062,11 +1062,15 @@ export function AppDialogs(props: AppDialogsProps) {
                 type="button"
                 id={`backup-tab-${t}`}
                 role="tab"
+                disabled={props.backupBusy}
                 aria-selected={props.backupTab === t}
                 aria-controls={`backup-panel-${t}`}
                 tabIndex={props.backupTab === t ? 0 : -1}
-                onClick={() => props.onBackupTabChange(t)}
+                onClick={() => {
+                  if (!props.backupBusy) props.onBackupTabChange(t)
+                }}
                 onKeyDown={(e) => {
+                  if (props.backupBusy) return
                   if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
                     e.preventDefault()
                     const next: BackupTab = props.backupTab === 'export' ? 'import' : 'export'
@@ -1118,6 +1122,7 @@ export function AppDialogs(props: AppDialogsProps) {
                     id="backup-pass-exp"
                     type="password"
                     autoComplete="new-password"
+                    disabled={props.backupBusy}
                     value={props.backupPassword}
                     onChange={(e) => props.onBackupPasswordChange(e.target.value)}
                   />
@@ -1130,6 +1135,7 @@ export function AppDialogs(props: AppDialogsProps) {
                     id="backup-pass-confirm"
                     type="password"
                     autoComplete="new-password"
+                    disabled={props.backupBusy}
                     value={props.backupPasswordConfirm}
                     onChange={(e) => props.onBackupPasswordConfirmChange(e.target.value)}
                   />
@@ -1202,6 +1208,7 @@ export function AppDialogs(props: AppDialogsProps) {
                     type="button"
                     variant="outline"
                     size="sm"
+                    disabled={props.backupBusy}
                     onClick={() => backupFileInputRef.current?.click()}
                   >
                     <Upload />
@@ -1216,6 +1223,7 @@ export function AppDialogs(props: AppDialogsProps) {
                     id="backup-pass-imp"
                     type="password"
                     autoComplete="current-password"
+                    disabled={props.backupBusy}
                     value={props.backupPassword}
                     onChange={(e) => props.onBackupPasswordChange(e.target.value)}
                   />
