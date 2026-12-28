@@ -33,6 +33,7 @@ import {
   checkForUpdates,
   clearCoreLogs,
   connectCore,
+  copySecretToClipboard,
   deleteServer,
   deleteSubscription,
   disconnectCore,
@@ -771,18 +772,27 @@ export default function App() {
   function commitLanAuth(userRaw: string, passRaw: string) {
     if (latestReadOnlyRef.current) {
       setLanUserDraft(prefs.lanUser)
-      setLanPassDraft(prefs.lanPass)
+      setLanPassDraft('')
       setBannerError(READ_ONLY_ERR)
       return
     }
-    const res = validateLanAuth(userRaw, passRaw)
+    const hasExistingPass = Boolean(appInfo?.lanPassConfigured)
+    const res = validateLanAuth(userRaw, passRaw, hasExistingPass)
     if (!res.ok) {
       setFieldErrors((prev) => ({ ...prev, lanAuth: res.error }))
       return
     }
     clearFieldError('lanAuth')
-    if (prefs.lanUser !== res.user || prefs.lanPass !== res.pass) {
+    const clearingAuth = res.user === ''
+    const changingPass = res.pass !== ''
+    if (prefs.lanUser !== res.user || changingPass || (clearingAuth && hasExistingPass)) {
       updatePrefs((prev) => ({ ...prev, lanUser: res.user, lanPass: res.pass }))
+      setAppInfo((prev) =>
+        prev
+          ? { ...prev, lanPassConfigured: clearingAuth ? false : hasExistingPass || changingPass }
+          : prev,
+      )
+      setLanPassDraft('')
     }
   }
 
@@ -1529,7 +1539,7 @@ export default function App() {
   async function handleCopyServerUri(srv: ServerView) {
     try {
       const exported = await exportServerUri(srv.id)
-      await navigator.clipboard.writeText(exported.uri)
+      await copySecretToClipboard(exported.uri)
       setBannerError(exported.warning)
       setStatusMessage(`Ссылка профиля «${srv.name}» скопирована в буфер обмена.`)
       setCopiedServerId(srv.id)
@@ -1574,7 +1584,7 @@ export default function App() {
   async function handleCopyQrUri() {
     if (!qrUri) return
     try {
-      await navigator.clipboard.writeText(qrUri)
+      await copySecretToClipboard(qrUri)
       setQrError(qrTooLongRef.current ? QR_TOO_LONG_ERR : null)
       setQrCopied(true)
       setStatusMessage(`Ссылка профиля «${qrServerName}» скопирована в буфер обмена.`)

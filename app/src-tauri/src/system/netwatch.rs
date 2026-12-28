@@ -33,9 +33,10 @@ mod win {
         Foundation::HANDLE,
         NetworkManagement::{
             IpHelper::{
-                ConvertInterfaceAliasToLuid, FreeMibTable, GetIpForwardTable2, GetIpInterfaceEntry,
-                InitializeIpInterfaceEntry, NotifyIpInterfaceChange, MIB_IPFORWARD_TABLE2,
-                MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+                ConvertInterfaceAliasToLuid, FreeMibTable, GetIfEntry2, GetIpForwardTable2,
+                GetIpInterfaceEntry, InitializeIpInterfaceEntry, NotifyIpInterfaceChange,
+                MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+                MIB_NOTIFICATION_TYPE,
             },
             Ndis::NET_LUID_LH,
         },
@@ -106,6 +107,32 @@ mod win {
         };
     }
 
+    const IF_TYPE_PROP_VIRTUAL: u32 = 53;
+
+    /// Verifies that `luid` belongs to a virtual non-hardware Wintun adapter (rejects physical
+    /// NICs such as "Ethernet" or "Wi-Fi" even if a config sets `tunName` to their alias).
+    pub fn is_wintun_interface_luid(luid: u64) -> bool {
+        if luid == 0 {
+            return false;
+        }
+        let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+        row.InterfaceLuid = NET_LUID_LH { Value: luid };
+        if unsafe { GetIfEntry2(&mut row) } != 0 {
+            return false;
+        }
+        let is_hardware = (row.InterfaceAndOperStatusFlags._bitfield & 0x01) != 0;
+        if row.Type != IF_TYPE_PROP_VIRTUAL || is_hardware {
+            return false;
+        }
+        let desc_len = row
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(row.Description.len());
+        let desc = String::from_utf16_lossy(&row.Description[..desc_len]).to_ascii_lowercase();
+        desc.contains("wintun")
+    }
+
     pub fn resolve_interface_luid(alias: &str) -> u64 {
         let trimmed = alias.trim();
         if trimmed.is_empty() {
@@ -115,7 +142,12 @@ mod win {
         let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
         let st = unsafe { ConvertInterfaceAliasToLuid(alias_w.as_ptr(), &mut luid) };
         if st == 0 {
-            unsafe { luid.Value }
+            let val = unsafe { luid.Value };
+            if is_wintun_interface_luid(val) {
+                val
+            } else {
+                0
+            }
         } else {
             0
         }
@@ -133,7 +165,8 @@ mod win {
         }
         let best = unsafe {
             let count = (*table_ptr).NumEntries as usize;
-            let rows = std::slice::from_raw_parts((*table_ptr).Table.as_ptr(), count);
+            let base = (&raw const (*table_ptr).Table).cast::<MIB_IPFORWARD_ROW2>();
+            let rows = std::slice::from_raw_parts(base, count);
             let mut winner: Option<(u32, RouteFingerprint)> = None;
             for row in rows {
                 if row.Loopback || row.DestinationPrefix.PrefixLength != 0 {
@@ -178,6 +211,27 @@ mod win {
         };
         best
     }
+
+    pub fn has_physical_ipv6_default_route(exclude_luid: u64) -> bool {
+        let mut table_ptr: *mut MIB_IPFORWARD_TABLE2 = null_mut();
+        let st = unsafe { GetIpForwardTable2(AF_INET6, &mut table_ptr) };
+        if st != 0 || table_ptr.is_null() {
+            return false;
+        }
+        let found = unsafe {
+            let count = (*table_ptr).NumEntries as usize;
+            let base = (&raw const (*table_ptr).Table).cast::<MIB_IPFORWARD_ROW2>();
+            let rows = std::slice::from_raw_parts(base, count);
+            let hit = rows.iter().any(|row| {
+                !row.Loopback
+                    && row.DestinationPrefix.PrefixLength == 0
+                    && (exclude_luid == 0 || row.InterfaceLuid.Value != exclude_luid)
+            });
+            FreeMibTable(table_ptr.cast::<c_void>());
+            hit
+        };
+        found
+    }
 }
 
 #[cfg(not(windows))]
@@ -190,13 +244,33 @@ mod win {
     pub fn physical_default_route(_exclude_luid: u64) -> Option<RouteFingerprint> {
         None
     }
+    pub fn has_physical_ipv6_default_route(_exclude_luid: u64) -> bool {
+        false
+    }
+    pub fn is_wintun_interface_luid(_luid: u64) -> bool {
+        false
+    }
 }
+
+pub use win::is_wintun_interface_luid;
 
 /// Returns `true` when the machine currently has a non-loopback upstream default route
 /// (`0.0.0.0/0` or `::/0`) outside Noctis's own Wintun interface.
 pub fn has_physical_default_route(tun_name: &str) -> bool {
     let exclude = win::resolve_interface_luid(tun_name);
     win::physical_default_route(exclude).is_some()
+}
+
+/// Returns `true` when the machine currently has a non-loopback physical IPv6 default route
+/// (`::/0`) outside Noctis's own Wintun interface.
+pub fn has_physical_ipv6_default_route(tun_name: &str) -> bool {
+    let resolved = win::resolve_interface_luid(tun_name);
+    let exclude = if resolved != 0 {
+        resolved
+    } else {
+        IGNORED_TUN_LUID.load(Ordering::Acquire)
+    };
+    win::has_physical_ipv6_default_route(exclude)
 }
 
 struct RetryState {

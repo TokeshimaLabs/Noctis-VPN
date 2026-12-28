@@ -135,10 +135,20 @@ pub fn has_reparse_point_in_data_dir(data_dir: &Path) -> bool {
     }
     for sub in [
         "geo",
+        "geo\\geoip.dat",
+        "geo\\geosite.dat",
+        "geo\\.geo-meta.json",
+        "geo\\geoip.dat.prev",
+        "geo\\geosite.dat.prev",
         "geo\\geoip.dat.tmp",
         "geo\\geosite.dat.tmp",
         "geo\\.geo-meta.json.tmp",
         "core",
+        "core\\xray.exe",
+        "core\\wintun.dll",
+        "core\\.xray-meta.json",
+        "core\\xray.exe.prev",
+        "core\\wintun.dll.prev",
         "core\\.xray-meta.json.tmp",
         "backups",
         "diagnostics",
@@ -776,10 +786,14 @@ mod win {
     }
 
     /// Removes any leftover `noctis-task-*.xml` files next to `Noctis.exe` (e.g. after a crash).
+    /// Only runs inside a DACL-protected Program Files install directory where those files are created.
     pub fn cleanup_stale_task_xml_files() {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
+        if !super::is_exe_in_protected_install_dir(&exe) {
+            return;
+        }
         let Some(dir) = exe.parent() else {
             return;
         };

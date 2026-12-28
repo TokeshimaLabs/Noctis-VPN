@@ -179,6 +179,23 @@ impl XrayManager {
         self.desired_connected.load(Ordering::Acquire)
     }
 
+    /// Returns an authenticated loopback SOCKS5 URL routed through the SSRF-hardened `health-in`
+    /// subscription accounts (`sub-proxy` or `sub-direct`), which block all private/loopback/LAN
+    /// IP destinations inside Xray before forwarding.
+    pub fn subscription_socks_url(&self, via_tunnel: bool) -> Option<String> {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let active = guard.as_ref()?;
+        let user = if via_tunnel {
+            "sub-proxy"
+        } else {
+            "sub-direct"
+        };
+        Some(crate::system::format_local_socks5_url(
+            active.health_probe.0,
+            Some((user, active.health_probe.1.as_str())),
+        ))
+    }
+
     pub fn is_tun_fakeip_active(&self) -> bool {
         self.session
             .lock()
@@ -1140,6 +1157,19 @@ fn spawn_xray_with_stdin(
     capture_output: bool,
 ) -> Result<(Child, JobGuard), String> {
     let mut cmd = Command::new(xray_bin);
+    if let Some(bin_dir) = xray_bin.parent() {
+        cmd.current_dir(bin_dir);
+    }
+    for var in [
+        "XRAY_BROWSER_DIALER",
+        "XRAY_LOCATION_CERT",
+        "XRAY_LOCATION_CONFIG",
+        "XRAY_LOCATION_CONFDIR",
+        "XRAY_CONF_GEOLOADER",
+        "SSLKEYLOGFILE",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd.args(["run", "-c", "stdin:"])
         .env("XRAY_LOCATION_ASSET", geo_dir)
         .stdin(Stdio::piped())

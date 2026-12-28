@@ -45,16 +45,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: app/package-lock.json
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: app/src-tauri -> target
 
       - name: Fetch pinned Xray-core + wintun + geo databases
         working-directory: app
@@ -89,9 +83,9 @@ jobs:
         working-directory: app/src-tauri
         run: cargo test
 
-      - name: Audit runtime npm dependencies
+      - name: Audit all npm dependencies
         working-directory: app
-        run: npm audit --omit=dev --audit-level=high
+        run: npm audit --audit-level=high
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
@@ -102,28 +96,23 @@ jobs:
         working-directory: app/src-tauri
         run: cargo audit
 
-      - name: Build Windows NSIS installer (signed for updater on tags)
+      - name: Build Windows NSIS installer (without signing private key in build env)
         working-directory: app
         shell: pwsh
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           NOCTIS_UPDATER_PUBKEY: ${{ vars.TAURI_UPDATER_PUBKEY }}
           GH_REPOSITORY: ${{ github.repository }}
           GH_REF: ${{ github.ref }}
         run: |
           $isTag = $env:GH_REF.StartsWith("refs/tags/v")
-          if ($isTag -and (-not $env:TAURI_SIGNING_PRIVATE_KEY -or -not $env:NOCTIS_UPDATER_PUBKEY)) {
-            throw "Tagged releases require both TAURI_SIGNING_PRIVATE_KEY secret and TAURI_UPDATER_PUBKEY variable so latest.json is always published."
+          if ($isTag -and -not $env:NOCTIS_UPDATER_PUBKEY) {
+            throw "Tagged releases require Repository Variable TAURI_UPDATER_PUBKEY so built-in updater can verify signed updates."
           }
-          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-            if (-not $env:NOCTIS_UPDATER_PUBKEY) {
-              throw "TAURI_SIGNING_PRIVATE_KEY is set, but Repository Variable TAURI_UPDATER_PUBKEY is missing."
-            }
-            Write-Host "Signing key + pubkey detected: enabling Tauri updater artifacts (.sig)."
+          if ($env:NOCTIS_UPDATER_PUBKEY) {
+            Write-Host "Embedding updater pubkey + release endpoint into binary (signing happens in a separate tag-only step)."
             $updaterCfgPath = "src-tauri/tauri.updater.generated.json"
             $updaterCfg = [ordered]@{
-              bundle  = [ordered]@{ createUpdaterArtifacts = $true }
+              bundle  = [ordered]@{ createUpdaterArtifacts = $false }
               plugins = [ordered]@{
                 updater = [ordered]@{
                   pubkey    = $env:NOCTIS_UPDATER_PUBKEY.Trim()
@@ -138,7 +127,7 @@ jobs:
               Remove-Item -Path $updaterCfgPath -Force -ErrorAction SilentlyContinue
             }
           } else {
-            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret (workflow_dispatch): building unsigned NSIS installer."
+            Write-Host "No TAURI_UPDATER_PUBKEY variable (workflow_dispatch): building unsigned NSIS installer."
             npx tauri build --bundles nsis
           }
 
@@ -148,6 +137,24 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: ./scripts/build-portable.ps1 -Version $env:RELEASE_VERSION
+
+      - name: Sign Windows NSIS installer for Tauri updater (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: app
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
+            throw "Tagged releases require TAURI_SIGNING_PRIVATE_KEY secret so latest.json is always published."
+          }
+          $exeFile = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
+          if (-not $exeFile) {
+            throw "NSIS installer .exe not found for signing."
+          }
+          npx tauri signer sign --app-version $env:RELEASE_VERSION $exeFile.FullName
 
       - name: Generate updater latest.json (when signed) and SHA256SUMS.txt
         shell: pwsh

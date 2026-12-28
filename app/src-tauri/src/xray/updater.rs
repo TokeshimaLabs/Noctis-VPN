@@ -122,6 +122,10 @@ impl Drop for XrayFsWriteGuard {
 struct XrayMeta {
     version: String,
     sha256: String,
+    #[serde(default)]
+    xray_sha256: Option<String>,
+    #[serde(default)]
+    wintun_sha256: Option<String>,
     updated_at: u64,
 }
 
@@ -136,6 +140,8 @@ pub struct ResolvedXray {
 pub struct StagedXrayInstall {
     pub version: String,
     pub sha256: String,
+    pub xray_sha256: String,
+    pub wintun_sha256: String,
     pub target_dir: PathBuf,
     pub staging_dir: PathBuf,
     pub is_protected_install: bool,
@@ -203,6 +209,40 @@ fn override_core_dir(data_dir: &Path) -> (PathBuf, bool) {
     (data_dir.join("core"), false)
 }
 
+const ALLOWED_XRAY_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+fn format_size_limit(bytes: usize) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{} КБ", bytes / 1024)
+    } else {
+        format!("{} МБ", bytes / (1024 * 1024))
+    }
+}
+
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    Some(sha256_hex(&bytes))
+}
+
 fn is_override_trustworthy(dir: &Path, data_dir: &Path, is_protected_install: bool) -> bool {
     let xray = dir.join("xray.exe");
     let wintun = dir.join("wintun.dll");
@@ -219,7 +259,11 @@ fn is_override_trustworthy(dir: &Path, data_dir: &Path, is_protected_install: bo
         {
             return false;
         }
-    } else if is_elevated() && has_reparse_point_in_data_dir(data_dir) {
+    } else if is_elevated() {
+        // Never load an unverified binary override from user-writable `%APPDATA%\Noctis\core`
+        // when running elevated (TUN mode) — require a DACL-protected Program Files install.
+        return false;
+    } else if has_reparse_point_in_data_dir(data_dir) {
         return false;
     }
     true
@@ -244,25 +288,31 @@ pub fn preflight_modify_xray_core(
             "Операция {action_genitive} ядра заблокирована: папка core-override имеет небезопасные права доступа или символьную ссылку."
         ));
     }
-    if !is_protected_install && is_elevated() && has_reparse_point_in_data_dir(data_dir) {
+    if !is_protected_install && is_elevated() {
         return Err(format!(
-            "Операция {action_genitive} ядра заблокирована: обнаружена символьная ссылка/junction при запуске от администратора."
+            "Операция {action_genitive} ядра от администратора заблокирована для пользовательской/портативной папки. Установите Noctis «для всех пользователей» (Program Files) либо выполните операцию без прав администратора."
         ));
     }
     Ok((target_dir, is_protected_install))
 }
 
 /// Resolves the active `xray.exe` binary and its version: uses a verified updated override only
-/// when it is strictly newer than the bundled `XRAY_PINNED_VERSION` and passes security checks;
-/// otherwise falls back to the pinned bundled binary.
+/// when it is strictly newer than the bundled `XRAY_PINNED_VERSION`, passes ACL/reparse checks,
+/// and matches recorded per-file SHA-256 digests when present; otherwise falls back to bundled.
 pub fn resolve_active_xray(data_dir: &Path) -> Result<ResolvedXray, String> {
     let (dir, is_protected_install) = override_core_dir(data_dir);
     let meta_path = dir.join(XRAY_META_FILE);
     if is_override_trustworthy(&dir, data_dir, is_protected_install) {
         if let Ok(raw) = fs::read_to_string(&meta_path) {
             if let Ok(meta) = serde_json::from_str::<XrayMeta>(&raw) {
-                if compare_xray_versions(&meta.version, XRAY_PINNED_VERSION)
-                    == Some(Ordering::Greater)
+                let hashes_ok = meta.xray_sha256.as_deref().is_none_or(|exp| {
+                    file_sha256_hex(&dir.join("xray.exe")).as_deref() == Some(exp)
+                }) && meta.wintun_sha256.as_deref().is_none_or(|exp| {
+                    file_sha256_hex(&dir.join("wintun.dll")).as_deref() == Some(exp)
+                });
+                if hashes_ok
+                    && compare_xray_versions(&meta.version, XRAY_PINNED_VERSION)
+                        == Some(Ordering::Greater)
                 {
                     return Ok(ResolvedXray {
                         binary_path: dir.join("xray.exe"),
@@ -505,9 +555,26 @@ fn wait_child_with_timeout(
     })
 }
 
+fn harden_xray_command(cmd: &mut Command, xray_bin: &Path) {
+    if let Some(bin_dir) = xray_bin.parent() {
+        cmd.current_dir(bin_dir);
+    }
+    for var in [
+        "XRAY_BROWSER_DIALER",
+        "XRAY_LOCATION_CERT",
+        "XRAY_LOCATION_CONFIG",
+        "XRAY_LOCATION_CONFDIR",
+        "XRAY_CONF_GEOLOADER",
+        "SSLKEYLOGFILE",
+    ] {
+        cmd.env_remove(var);
+    }
+}
+
 fn run_xray_config_test(xray_bin: &Path, geo_dir: &Path, config_json: &str) -> Result<(), String> {
     let job = JobGuard::new()?;
     let mut cmd = Command::new(xray_bin);
+    harden_xray_command(&mut cmd, xray_bin);
     cmd.args(["run", "-test", "-c", "stdin:"])
         .env("XRAY_LOCATION_ASSET", geo_dir)
         .stdin(Stdio::piped())
@@ -562,6 +629,7 @@ pub fn verify_staged_xray(
 ) -> Result<(), String> {
     let ver_job = JobGuard::new()?;
     let mut ver_cmd = Command::new(staged_xray);
+    harden_xray_command(&mut ver_cmd, staged_xray);
     ver_cmd
         .arg("version")
         .stdout(Stdio::piped())
@@ -720,7 +788,11 @@ pub fn verify_staged_xray(
 fn build_http_agent(socks_proxy_url: Option<&str>) -> Result<ureq::Agent, String> {
     let mut cfg = ureq::Agent::config_builder()
         .https_only(true)
-        .max_redirects(5)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        // Disable keep-alive pooling so GitHub / Azure CDN redirect sockets are never reused
+        // after remote close without TLS close_notify ("peer disconnected").
+        .max_idle_connections(0)
         .timeout_connect(Some(Duration::from_secs(XRAY_CONNECT_TIMEOUT_SECS)))
         .timeout_recv_response(Some(Duration::from_secs(XRAY_RESPONSE_TIMEOUT_SECS)))
         .timeout_recv_body(Some(Duration::from_secs(XRAY_BODY_TIMEOUT_SECS)));
@@ -732,14 +804,6 @@ fn build_http_agent(socks_proxy_url: Option<&str>) -> Result<ureq::Agent, String
         cfg = cfg.proxy(None);
     }
     Ok(cfg.build().into())
-}
-
-fn format_size_limit(bytes: usize) -> String {
-    if bytes < 1024 * 1024 {
-        format!("{} КБ", bytes / 1024)
-    } else {
-        format!("{} МБ", bytes / (1024 * 1024))
-    }
 }
 
 fn download_bytes(
@@ -757,25 +821,14 @@ fn download_bytes(
             "Заблокирован неожиданный URL загрузки {label} (допустим только официальный репозиторий XTLS/Xray-core)."
         ));
     }
-    let resp = agent
-        .get(normalized)
-        .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| format!("Не удалось загрузить {label}: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.into_body()
-        .into_reader()
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Ошибка чтения {label}: {e}"))?;
-    if bytes.len() > max_bytes {
-        return Err(format!(
-            "Файл {label} превышает допустимый лимит ({}).",
-            format_size_limit(max_bytes)
-        ));
-    }
-    Ok(bytes)
+    crate::system::fetch_https_with_allowed_redirects(
+        agent,
+        normalized,
+        ALLOWED_XRAY_HOSTS,
+        max_bytes,
+        label,
+        Some("application/vnd.github+json"),
+    )
 }
 
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -935,9 +988,14 @@ pub fn stage_xray_core_update(
         return Err(err);
     }
 
+    let xray_sha256 = sha256_hex(&xray_exe_bytes);
+    let wintun_sha256 = sha256_hex(&wintun_dll_bytes);
+
     Ok(Some(StagedXrayInstall {
         version: latest_tag,
         sha256: actual_sha256,
+        xray_sha256,
+        wintun_sha256,
         target_dir,
         staging_dir,
         is_protected_install,
@@ -946,6 +1004,9 @@ pub fn stage_xray_core_update(
 
 fn rollback_xray_backup_unlocked(backup: &PreviousXrayBackup) {
     let dir = &backup.target_dir;
+    if is_elevated() && has_reparse_point_in_ancestors(dir) {
+        return;
+    }
     let xray_dst = dir.join("xray.exe");
     let wintun_dst = dir.join("wintun.dll");
     let meta_dst = dir.join(XRAY_META_FILE);
@@ -1034,16 +1095,12 @@ pub fn activate_staged_xray(
         let meta = XrayMeta {
             version: staged.version.clone(),
             sha256: staged.sha256.clone(),
+            xray_sha256: Some(staged.xray_sha256.clone()),
+            wintun_sha256: Some(staged.wintun_sha256.clone()),
             updated_at: now_unix_secs(),
         };
-        let meta_tmp = dir.join(format!("{XRAY_META_FILE}.tmp"));
         let payload = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
-        {
-            let mut f = File::create(&meta_tmp).map_err(|e| e.to_string())?;
-            f.write_all(payload.as_bytes()).map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-        }
-        rename_with_retry(&meta_tmp, &meta_dst).map_err(|e| e.to_string())?;
+        crate::system::write_file_atomic_checked(dir, XRAY_META_FILE, payload.as_bytes())?;
         if !is_override_trustworthy(dir, data_dir, staged.is_protected_install) {
             return Err(
                 "Установленное ядро не прошло проверку прав доступа (ACL/symlink) — выполнен откат."
@@ -1076,6 +1133,9 @@ pub fn rollback_xray_backup(backup: &PreviousXrayBackup) {
 pub fn cleanup_xray_backup(backup: &PreviousXrayBackup) {
     let _guard = XrayFsWriteGuard::acquire();
     let dir = &backup.target_dir;
+    if is_elevated() && has_reparse_point_in_ancestors(dir) {
+        return;
+    }
     let _ = remove_file_with_retry(&dir.join("xray.exe.prev"));
     let _ = remove_file_with_retry(&dir.join("wintun.dll.prev"));
     let _ = remove_file_with_retry(&dir.join(format!("{XRAY_META_FILE}.prev")));
@@ -1229,6 +1289,8 @@ mod tests {
         let staged1 = StagedXrayInstall {
             version: "v26.12.22".to_string(),
             sha256: "a".repeat(64),
+            xray_sha256: sha256_hex(b"xray-v1"),
+            wintun_sha256: sha256_hex(b"wintun-v1"),
             target_dir: core_dir.clone(),
             staging_dir: st1,
             is_protected_install: false,
@@ -1245,6 +1307,8 @@ mod tests {
         let staged2 = StagedXrayInstall {
             version: "v26.13.0".to_string(),
             sha256: "b".repeat(64),
+            xray_sha256: sha256_hex(b"xray-v2-broken"),
+            wintun_sha256: sha256_hex(b""),
             target_dir: core_dir.clone(),
             staging_dir: st2,
             is_protected_install: false,
@@ -1402,5 +1466,22 @@ mod tests {
             content.contains(&expected),
             "app/scripts/fetch-xray.ps1 must pin {expected} to match XRAY_PINNED_VERSION"
         );
+    }
+
+    #[test]
+    fn formats_transient_network_errors_with_clear_user_hint() {
+        let msg = crate::system::format_network_error("Xray-windows-64.zip", "peer disconnected");
+        assert!(msg.contains("оборвал соединение"));
+        assert!(msg.contains("peer disconnected"));
+
+        let timeout = crate::system::format_network_error("geoip.dat", "connection timed out");
+        assert!(timeout.contains("превышено время ожидания"));
+
+        assert!(!crate::system::is_retryable_ureq_error(
+            &ureq::Error::StatusCode(404)
+        ));
+        assert!(crate::system::is_retryable_ureq_error(
+            &ureq::Error::StatusCode(502)
+        ));
     }
 }

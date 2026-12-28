@@ -18,6 +18,29 @@ mod win {
     };
     use zeroize::{Zeroize, Zeroizing};
 
+    struct DpapiBlobGuard {
+        ptr: *mut u8,
+        len: usize,
+        wipe_on_drop: bool,
+    }
+
+    impl Drop for DpapiBlobGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                if self.wipe_on_drop && self.len > 0 {
+                    // SAFETY: `ptr` points to `len` writable bytes allocated by DPAPI.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
+                    }
+                }
+                // SAFETY: `ptr` was returned by CryptProtectData/CryptUnprotectData and must be freed via LocalFree.
+                unsafe {
+                    LocalFree(self.ptr.cast::<c_void>());
+                }
+            }
+        }
+    }
+
     pub fn encrypt_string(plain: &str) -> Result<String, String> {
         if plain.is_empty() {
             return Ok(String::new());
@@ -51,19 +74,21 @@ mod win {
                 std::io::Error::last_os_error()
             ));
         }
-
-        let encoded = unsafe {
-            let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-            let b64 = general_purpose::STANDARD.encode(slice);
-            LocalFree(out_blob.pbData.cast::<c_void>());
-            b64
+        let _guard = DpapiBlobGuard {
+            ptr: out_blob.pbData,
+            len: out_blob.cbData as usize,
+            wipe_on_drop: false,
         };
+
+        let slice =
+            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+        let encoded = general_purpose::STANDARD.encode(slice);
         Ok(format!("{DPAPI_PREFIX}{encoded}"))
     }
 
-    pub fn decrypt_string(value: &str) -> Result<String, String> {
+    pub fn decrypt_string(value: &str) -> Result<Zeroizing<String>, String> {
         let Some(b64) = value.strip_prefix(DPAPI_PREFIX) else {
-            return Ok(value.to_string());
+            return Ok(Zeroizing::new(value.to_string()));
         };
         let mut raw = general_purpose::STANDARD
             .decode(b64.trim())
@@ -100,32 +125,40 @@ mod win {
                     .to_string(),
             );
         }
-
-        let bytes = unsafe {
-            let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
-            let owned = slice.to_vec();
-            slice.zeroize();
-            LocalFree(out_blob.pbData.cast::<c_void>());
-            owned
+        let _guard = DpapiBlobGuard {
+            ptr: out_blob.pbData,
+            len: out_blob.cbData as usize,
+            wipe_on_drop: true,
         };
-        String::from_utf8(bytes)
-            .map_err(|_| "Расшифрованные данные DPAPI не являются корректным UTF-8.".to_string())
+
+        let owned = unsafe {
+            std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize).to_vec()
+        };
+        match String::from_utf8(owned) {
+            Ok(s) => Ok(Zeroizing::new(s)),
+            Err(e) => {
+                let mut bad = e.into_bytes();
+                bad.zeroize();
+                Err("Расшифрованные данные DPAPI не являются корректным UTF-8.".to_string())
+            }
+        }
     }
 }
 
 #[cfg(not(windows))]
 mod win {
     use super::*;
+    use zeroize::Zeroizing;
 
     pub fn encrypt_string(plain: &str) -> Result<String, String> {
         Ok(plain.to_string())
     }
 
-    pub fn decrypt_string(value: &str) -> Result<String, String> {
+    pub fn decrypt_string(value: &str) -> Result<Zeroizing<String>, String> {
         if is_encrypted(value) {
             return Err("Расшифровка DPAPI поддерживается только в Windows.".to_string());
         }
-        Ok(value.to_string())
+        Ok(Zeroizing::new(value.to_string()))
     }
 }
 
@@ -144,9 +177,12 @@ mod tests {
             assert!(is_encrypted(&enc));
             assert!(!enc.contains("top-secret-token"));
         }
-        assert_eq!(decrypt_string(&enc).unwrap(), secret);
+        assert_eq!(decrypt_string(&enc).unwrap().as_str(), secret);
         // Plaintext values pass through transparently for backward compatibility.
-        assert_eq!(decrypt_string("plain-value").unwrap(), "plain-value");
+        assert_eq!(
+            decrypt_string("plain-value").unwrap().as_str(),
+            "plain-value"
+        );
         assert!(decrypt_string("dpapi:v1:not-valid-dpapi-blob!!!").is_err());
     }
 }

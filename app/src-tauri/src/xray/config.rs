@@ -89,10 +89,123 @@ fn is_forbidden_outbound_key(key: &str) -> bool {
         "interface",
         "tproxy",
         "customSockopt",
+        // Dangerous or unsupported transports / ECH dialer hooks that can access local files,
+        // SMB shares, or internal HTTP/DoH services directly from elevated `xray.exe`.
+        "xdriveSettings",
+        "masqueSettings",
+        "hysteriaSettings",
+        "dsSettings",
+        "echSockopt",
         // Removed in Xray-core v26.11+; keeping it causes hard exit 23 on startup/probing.
         "allowInsecure",
     ];
     FORBIDDEN.iter().any(|f| key.eq_ignore_ascii_case(f))
+}
+
+/// Strict allowlist of safe `streamSettings.network` transports supported by Noctis.
+/// Blocks dangerous transports such as `xdrive` (local FS/SMB/HTTP) and `ds` (Unix sockets).
+pub(crate) fn is_allowed_stream_network(net: &str) -> bool {
+    matches!(
+        net.trim().to_ascii_lowercase().as_str(),
+        "" | "raw" | "tcp" | "ws" | "websocket" | "grpc" | "xhttp" | "splithttp" | "httpupgrade"
+    )
+}
+
+/// Rejects Unix domain sockets (`/...`, `@...`), Windows paths, and whitespace/control characters
+/// in outbound server addresses so elevated `xray.exe` can never dial local AF_UNIX sockets.
+pub(crate) fn is_safe_outbound_address(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    !(trimmed.is_empty()
+        || trimmed.starts_with(['/', '\\', '@'])
+        || trimmed.contains(['/', '\\'])
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+/// Validates static base64 `echConfigList` blobs only — rejects dynamic `<domain>+<DoH/UDP URL>`
+/// syntax (which contains `.` or `:` and would trigger outbound DoH/DNS SSRF from `xray.exe`).
+pub(crate) fn is_safe_ech_config_list(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return false;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// Recursively validates that an outbound JSON uses only allowlisted `streamSettings.network`
+/// transports and safe non-socket `address` values (including nested `downloadSettings`).
+pub(crate) fn validate_outbound_safety(val: &Value) -> Result<(), String> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k.eq_ignore_ascii_case("network") {
+                    if let Some(net) = v.as_str() {
+                        if !is_allowed_stream_network(net) {
+                            return Err(format!(
+                                "Недопустимый транспорт streamSettings.network «{net}» отклонён по соображениям безопасности."
+                            ));
+                        }
+                    }
+                } else if k.eq_ignore_ascii_case("address") {
+                    if let Some(addr) = v.as_str() {
+                        if !is_safe_outbound_address(addr) {
+                            return Err(
+                                "Недопустимый адрес сервера (локальные сокеты и пути запрещены)."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                validate_outbound_safety(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_outbound_safety(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sanitize_finalmask(val: &mut Value) {
+    let Some(fm) = val.as_object_mut() else {
+        *val = Value::Object(Map::new());
+        return;
+    };
+    // Keep only `tcp` fragment masks; strip `header-custom`, `xdns`, UDP masks, etc.
+    fm.retain(|k, _| k.eq_ignore_ascii_case("tcp"));
+    for v in fm.values_mut() {
+        if let Some(arr) = v.as_array_mut() {
+            arr.retain(|entry| {
+                entry
+                    .as_object()
+                    .and_then(|o| get_ci(o, "type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("fragment"))
+            });
+        }
+    }
+    fm.retain(|_, v| v.as_array().is_some_and(|a| !a.is_empty()));
+}
+
+fn sanitize_raw_http_header_request(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(hdr) = get_ci_obj_mut(obj, "header") {
+        if let Some(req) = get_ci_obj_mut(hdr, "request") {
+            let bad_method = get_ci(req, "method")
+                .and_then(Value::as_str)
+                .is_some_and(|m| !m.trim().eq_ignore_ascii_case("GET"));
+            if bad_method {
+                let _ = take_ci(req, "method");
+            }
+        }
+    }
 }
 
 fn has_inline_cert_bytes(obj: &Map<String, Value>) -> bool {
@@ -119,10 +232,26 @@ fn strip_forbidden_recursive(val: &mut Value) {
                     if let Some(arr) = v.as_array_mut() {
                         arr.retain(|item| item.as_object().is_some_and(has_inline_cert_bytes));
                     }
+                } else if k.eq_ignore_ascii_case("finalmask") {
+                    sanitize_finalmask(v);
+                } else if k.eq_ignore_ascii_case("rawSettings")
+                    || k.eq_ignore_ascii_case("tcpSettings")
+                {
+                    sanitize_raw_http_header_request(v);
                 }
             }
             map.retain(|k, v| {
-                !(k.eq_ignore_ascii_case("certificates") && v.as_array().is_some_and(Vec::is_empty))
+                if k.eq_ignore_ascii_case("certificates") && v.as_array().is_some_and(Vec::is_empty)
+                {
+                    return false;
+                }
+                if k.eq_ignore_ascii_case("finalmask") && v.as_object().is_some_and(Map::is_empty) {
+                    return false;
+                }
+                if k.eq_ignore_ascii_case("echConfigList") {
+                    return v.as_str().is_some_and(is_safe_ech_config_list);
+                }
+                true
             });
         }
         Value::Array(arr) => {
@@ -306,40 +435,56 @@ fn collect_proxy_bootstrap_domains(
         }
     }
 
-    if let Some(dl_addr) = get_ci(proxy_obj, "streamSettings")
-        .and_then(Value::as_object)
-        .and_then(|s| get_ci(s, "xhttpSettings"))
-        .and_then(Value::as_object)
-        .and_then(|x| get_ci(x, "extra"))
-        .and_then(Value::as_object)
-        .and_then(|e| get_ci(e, "downloadSettings"))
-        .and_then(Value::as_object)
-        .and_then(|d| get_ci(d, "address"))
-        .and_then(Value::as_str)
-    {
-        push_domain_if_hostname(dl_addr, &mut domains);
+    // Only inspect `xhttpSettings.extra.downloadSettings.address` when the transport is actually
+    // XHTTP/SplitHTTP so non-XHTTP profiles cannot smuggle arbitrary domains into direct DNS bootstrap.
+    if let Some(stream) = get_ci(proxy_obj, "streamSettings").and_then(Value::as_object) {
+        let is_xhttp = get_ci(stream, "network")
+            .and_then(Value::as_str)
+            .is_some_and(|n| {
+                n.eq_ignore_ascii_case("xhttp") || n.eq_ignore_ascii_case("splithttp")
+            });
+        if is_xhttp {
+            if let Some(dl_addr) = get_ci(stream, "xhttpSettings")
+                .and_then(Value::as_object)
+                .and_then(|x| get_ci(x, "extra"))
+                .and_then(Value::as_object)
+                .and_then(|e| get_ci(e, "downloadSettings"))
+                .and_then(Value::as_object)
+                .and_then(|d| get_ci(d, "address"))
+                .and_then(Value::as_str)
+            {
+                push_domain_if_hostname(dl_addr, &mut domains);
+            }
+        }
     }
 
     domains
 }
 
-const UNEXPECTED_BOOTSTRAP_IPS: [&str; 4] = ["0.0.0.0/8", "198.18.0.0/15", "::/128", "fc00::/18"];
-const FALLBACK_IP_DNS_RESOLVERS: [&str; 4] = [
+const UNEXPECTED_BOOTSTRAP_IPS: [&str; 5] = [
+    "0.0.0.0/8",
+    "198.18.0.0/15",
+    "::/128",
+    "fc00::/18",
+    "2001:2::/48",
+];
+const FALLBACK_IPV4_DNS_RESOLVERS: [&str; 3] = [
     "https://8.8.8.8/dns-query",
     "https://1.1.1.1/dns-query",
-    "https://[2606:4700:4700::1111]/dns-query",
     "8.8.8.8",
 ];
+const FALLBACK_IPV6_DNS_RESOLVER: &str = "https://[2606:4700:4700::1111]/dns-query";
 
-/// Appends dedicated `dns-bootstrap` entries (user direct DNS -> encrypted IP DoH IPv4/IPv6 ->
-/// plain IP, plus OS `"localhost"` fallback in non-TUN modes) with `skipFallback: true`,
-/// `unexpectedIPs`, and `finalQuery: true` on the last entry so the VPN server's own domain
-/// can never fall through to `fakedns` or deadlock through `proxy`.
+/// Appends dedicated `dns-bootstrap` entries (user direct DNS -> encrypted IPv4 DoH -> optional
+/// IPv6 DoH when the host has a physical IPv6 default route -> plain IP, plus OS `"localhost"`
+/// fallback in non-TUN modes) with `skipFallback: true`, `unexpectedIPs`, and `finalQuery: true`
+/// on the last entry so the VPN server's own domain can never fall through to `fakedns` or loop.
 fn push_bootstrap_dns_entries(
     dns_servers: &mut Vec<Value>,
     domains: Vec<String>,
     primary_direct: Option<&str>,
     allow_localhost_fallback: bool,
+    include_ipv6_fallback: bool,
 ) {
     if domains.is_empty() {
         return;
@@ -348,12 +493,27 @@ fn push_bootstrap_dns_entries(
     if let Some(primary) = primary_direct.map(str::trim).filter(|s| !s.is_empty()) {
         resolvers.push(primary.to_string());
     }
-    for fallback in FALLBACK_IP_DNS_RESOLVERS {
+    for fallback in FALLBACK_IPV4_DNS_RESOLVERS.iter().take(2) {
         if !resolvers
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(fallback))
         {
-            resolvers.push(fallback.to_string());
+            resolvers.push((*fallback).to_string());
+        }
+    }
+    if include_ipv6_fallback
+        && !resolvers
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(FALLBACK_IPV6_DNS_RESOLVER))
+    {
+        resolvers.push(FALLBACK_IPV6_DNS_RESOLVER.to_string());
+    }
+    if let Some(&plain_v4) = FALLBACK_IPV4_DNS_RESOLVERS.last() {
+        if !resolvers
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(plain_v4))
+        {
+            resolvers.push(plain_v4.to_string());
         }
     }
     if allow_localhost_fallback
@@ -587,6 +747,7 @@ pub fn build_xray_config_for_version(
                 .to_string(),
         );
     }
+    validate_outbound_safety(&server.outbound)?;
     let mut proxy_outbound = server.outbound.clone();
     let Some(proxy_obj) = proxy_outbound.as_object_mut() else {
         return Err("Профиль сервера не содержит корректный outbound JSON.".to_string());
@@ -793,7 +954,11 @@ pub fn build_xray_config_for_version(
             "protocol": "socks",
             "settings": {
                 "auth": "password",
-                "accounts": [{ "user": "health", "pass": health_pass }],
+                "accounts": [
+                    { "user": "health", "pass": health_pass },
+                    { "user": "sub-proxy", "pass": health_pass },
+                    { "user": "sub-direct", "pass": health_pass }
+                ],
                 "udp": false
             }
         }));
@@ -883,11 +1048,23 @@ pub fn build_xray_config_for_version(
 
     // If direct_dns itself is a domain (e.g. https://common.dot.dns.yandex.net/dns-query),
     // bootstrap its hostname via IP-only direct resolvers first so it can never deadlock.
+    let direct_dns_is_domain = matches!(dns_host(direct_dns), Some(DnsHost::Domain(_)));
+    let include_ipv6_bootstrap = if direct_dns_is_domain || !server_bootstrap_domains.is_empty() {
+        crate::system::netwatch::has_physical_ipv6_default_route(&prefs.tun_name)
+    } else {
+        false
+    };
     if let Some(DnsHost::Domain(direct_dns_dom)) = dns_host(direct_dns) {
         let mut doms = Vec::new();
         push_domain_if_hostname(&direct_dns_dom, &mut doms);
         if !doms.is_empty() {
-            push_bootstrap_dns_entries(&mut dns_servers, doms, None, !is_tun);
+            push_bootstrap_dns_entries(
+                &mut dns_servers,
+                doms,
+                None,
+                !is_tun,
+                include_ipv6_bootstrap,
+            );
             has_dns_bootstrap = true;
         }
     }
@@ -898,6 +1075,7 @@ pub fn build_xray_config_for_version(
             server_bootstrap_domains,
             Some(direct_dns),
             !is_tun,
+            include_ipv6_bootstrap,
         );
         has_dns_bootstrap = true;
     }
@@ -940,11 +1118,45 @@ pub fn build_xray_config_for_version(
 
     let mut rules: Vec<Value> = Vec::new();
     if health_probe.is_some() {
-        // Dedicated liveness probe inbound must always route through the active VPN server,
-        // bypassing preset `defaultOutbound: "direct"`, Cloudflare exceptions, or block rules.
+        // Dedicated liveness probe (`health`) always routes through `proxy`; SSRF-safe subscription
+        // accounts (`sub-proxy` / `sub-direct`) first block all private/loopback/link-local/CGNAT
+        // ranges (preventing SSRF via `socks5h://` or TUN FakeIP -> `geoip:private -> direct`).
         rules.push(json!({
             "inboundTag": ["health-in"],
+            "user": ["health"],
             "outboundTag": "proxy"
+        }));
+        rules.push(json!({
+            "inboundTag": ["health-in"],
+            "user": ["sub-proxy", "sub-direct"],
+            "ip": [
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "::1/128",
+                "::/128",
+                "fc00::/7",
+                "fe80::/10",
+                "fec0::/10",
+                "64:ff9b::/96",
+                "2002::/16",
+                "2001::/32"
+            ],
+            "outboundTag": "block"
+        }));
+        rules.push(json!({
+            "inboundTag": ["health-in"],
+            "user": ["sub-proxy"],
+            "outboundTag": "proxy"
+        }));
+        rules.push(json!({
+            "inboundTag": ["health-in"],
+            "user": ["sub-direct"],
+            "outboundTag": "direct"
         }));
     }
     if is_tun {
@@ -959,6 +1171,15 @@ pub fn build_xray_config_for_version(
             "inboundTag": ["tun-in"],
             "port": 53,
             "outboundTag": "dns-out"
+        }));
+    }
+    if prefs.allow_lan {
+        // Prevent LAN clients connecting to `0.0.0.0:socks/http` from pivoting into host loopback
+        // or link-local services (including Noctis's own metrics port) via `geoip:private -> direct`.
+        rules.push(json!({
+            "inboundTag": ["socks-in", "http-in"],
+            "ip": ["127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"],
+            "outboundTag": "block"
         }));
     }
     if has_dns_bootstrap {
@@ -1092,7 +1313,32 @@ pub fn build_delay_probe_config(
     let mut tag_map: Vec<(String, String)> = Vec::with_capacity(servers.len());
 
     for (idx, srv) in servers.iter().enumerate() {
-        if has_duplicate_ci_keys(&srv.outbound) {
+        if has_duplicate_ci_keys(&srv.outbound) || validate_outbound_safety(&srv.outbound).is_err()
+        {
+            continue;
+        }
+        // Never auto-dial loopback or link-local servers during batch Real Delay probing.
+        let addr_lc = srv
+            .address
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let is_local_probe_target = addr_lc == "localhost"
+            || addr_lc.ends_with(".localhost")
+            || addr_lc.parse::<IpAddr>().is_ok_and(|ip| match ip {
+                IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+                IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                        || v6
+                            .to_ipv4_mapped()
+                            .is_some_and(|v4| v4.is_loopback() || v4.is_link_local())
+                }
+            });
+        if is_local_probe_target {
             continue;
         }
         if let Some(mut obj) = srv.outbound.as_object().cloned() {
@@ -1124,19 +1370,31 @@ pub fn build_delay_probe_config(
         }
     }
 
-    // Build an IP-only DNS list (direct DNS -> encrypted IP DoH IPv4/IPv6 -> plain IP) with
-    // sinkhole filtering so Real Delay probing stays resilient if ISP UDP/53 drops or poisons domains.
+    // Build an IP-only DNS list (direct DNS -> encrypted IPv4 DoH -> optional IPv6 DoH -> plain IP)
+    // with sinkhole filtering so Real Delay probing stays resilient if ISP UDP/53 drops domains.
+    let include_ipv6_probe = crate::system::netwatch::has_physical_ipv6_default_route("");
     let mut probe_addrs: Vec<String> = Vec::new();
     if let Some(raw) = direct_dns.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(DnsHost::Ip(_)) = dns_host(raw) {
             probe_addrs.push(raw.to_string());
         }
     }
-    for fallback in FALLBACK_IP_DNS_RESOLVERS
-        .iter()
-        .copied()
-        .chain(std::iter::once("1.1.1.1"))
+    for fallback in FALLBACK_IPV4_DNS_RESOLVERS.iter().take(2) {
+        if !probe_addrs
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(fallback))
+        {
+            probe_addrs.push((*fallback).to_string());
+        }
+    }
+    if include_ipv6_probe
+        && !probe_addrs
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(FALLBACK_IPV6_DNS_RESOLVER))
     {
+        probe_addrs.push(FALLBACK_IPV6_DNS_RESOLVER.to_string());
+    }
+    for fallback in ["8.8.8.8", "1.1.1.1"] {
         if !probe_addrs
             .iter()
             .any(|existing| existing.eq_ignore_ascii_case(fallback))
@@ -1244,23 +1502,28 @@ mod tests {
         );
         assert_eq!(cfg.pointer("/dns/tag"), Some(&json!("dns-in")));
         // Domain-based server `example.com` in System Proxy mode gets direct bootstrap DNS chain
-        // (6 entries: direct_dns, DoH 8.8.8.8, DoH 1.1.1.1, IPv6 DoH, UDP 8.8.8.8, localhost)
-        // with finalQuery on the last one before preset Direct DNS.
+        // (5 entries on IPv4-only hosts, 6 on dual-stack hosts with IPv6 DoH) ending in `localhost`
+        // with finalQuery: true right before preset Direct DNS.
+        let dns_servers = cfg.pointer("/dns/servers").unwrap().as_array().unwrap();
+        let boot_count = dns_servers
+            .iter()
+            .take_while(|s| s.get("tag") == Some(&json!("dns-bootstrap")))
+            .count();
+        assert!(boot_count == 5 || boot_count == 6);
         assert_eq!(
-            cfg.pointer("/dns/servers/0/tag"),
-            Some(&json!("dns-bootstrap"))
-        );
-        assert_eq!(
-            cfg.pointer("/dns/servers/0/domains"),
+            dns_servers[0].get("domains"),
             Some(&json!(["full:example.com"]))
         );
         assert_eq!(
-            cfg.pointer("/dns/servers/5/address"),
+            dns_servers[boot_count - 1].get("address"),
             Some(&json!("localhost"))
         );
-        assert_eq!(cfg.pointer("/dns/servers/5/finalQuery"), Some(&json!(true)));
         assert_eq!(
-            cfg.pointer("/dns/servers/6/skipFallback"),
+            dns_servers[boot_count - 1].get("finalQuery"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            dns_servers[boot_count].get("skipFallback"),
             Some(&json!(true))
         );
         // Bootstrap rule comes first, followed by per-role DNS tag rules (`dns-remote`, `dns-direct`).
@@ -1371,6 +1634,7 @@ mod tests {
             main_cfg.pointer("/routing/rules/0"),
             Some(&json!({
                 "inboundTag": ["health-in"],
+                "user": ["health"],
                 "outboundTag": "proxy"
             }))
         );
@@ -1972,31 +2236,68 @@ mod tests {
         );
 
         let dns_servers = cfg.pointer("/dns/servers").unwrap().as_array().unwrap();
-        // First 4 entries: IP-only bootstrap (DoH 8.8.8.8, DoH 1.1.1.1, IPv6 DoH, UDP 8.8.8.8)
-        // for domain-based direct_dns.
+        let direct_dom_entries: Vec<&Value> = dns_servers
+            .iter()
+            .filter(|s| s.get("domains") == Some(&json!(["full:common.dot.dns.yandex.net"])))
+            .collect();
+        assert!(direct_dom_entries.len() == 3 || direct_dom_entries.len() == 4);
         assert_eq!(
-            dns_servers[0]["domains"],
-            json!(["full:common.dot.dns.yandex.net"])
-        );
-        assert_eq!(
-            dns_servers[0]["address"],
+            direct_dom_entries[0]["address"],
             json!("https://8.8.8.8/dns-query")
         );
         assert_eq!(
-            dns_servers[0]["unexpectedIPs"],
-            json!(["0.0.0.0/8", "198.18.0.0/15", "::/128", "fc00::/18"])
+            direct_dom_entries[0]["unexpectedIPs"],
+            json!([
+                "0.0.0.0/8",
+                "198.18.0.0/15",
+                "::/128",
+                "fc00::/18",
+                "2001:2::/48"
+            ])
         );
-        assert_eq!(dns_servers[3]["finalQuery"], json!(true));
-        // Next 5 entries: server domain + downloadSettings domain bootstrap.
         assert_eq!(
-            dns_servers[4]["domains"],
-            json!(["full:nl1.example.com", "full:cdn.example.com"])
+            direct_dom_entries.last().unwrap()["finalQuery"],
+            json!(true)
         );
+        let srv_dom_entries: Vec<&Value> = dns_servers
+            .iter()
+            .filter(|s| {
+                s.get("domains") == Some(&json!(["full:nl1.example.com", "full:cdn.example.com"]))
+            })
+            .collect();
+        assert!(srv_dom_entries.len() == 4 || srv_dom_entries.len() == 5);
         assert_eq!(
-            dns_servers[4]["address"],
+            srv_dom_entries[0]["address"],
             json!("https://common.dot.dns.yandex.net/dns-query")
         );
-        assert_eq!(dns_servers[8]["finalQuery"], json!(true));
+        assert_eq!(srv_dom_entries.last().unwrap()["finalQuery"], json!(true));
+
+        // Deterministic verification that IPv6 bootstrap resolver is omitted when host lacks IPv6.
+        let mut without_v6 = Vec::new();
+        push_bootstrap_dns_entries(
+            &mut without_v6,
+            vec!["full:nl1.example.com".into()],
+            Some("77.88.8.8"),
+            false,
+            false,
+        );
+        assert!(!without_v6
+            .iter()
+            .any(|s| s.get("address") == Some(&json!(FALLBACK_IPV6_DNS_RESOLVER))));
+        assert_eq!(without_v6.last().unwrap()["finalQuery"], json!(true));
+
+        let mut with_v6 = Vec::new();
+        push_bootstrap_dns_entries(
+            &mut with_v6,
+            vec!["full:nl1.example.com".into()],
+            Some("77.88.8.8"),
+            false,
+            true,
+        );
+        assert!(with_v6
+            .iter()
+            .any(|s| s.get("address") == Some(&json!(FALLBACK_IPV6_DNS_RESOLVER))));
+        assert_eq!(with_v6.last().unwrap()["finalQuery"], json!(true));
         // TUN mode must NOT include OS `"localhost"` DNS (would loop back into `tun-in`).
         assert!(!dns_servers
             .iter()
@@ -2361,7 +2662,7 @@ mod tests {
         minimal_vless.outbound = json!({
             "protocol": "vless",
             "settings": { "address": "edge.example.com", "port": 443, "id": "11111111-1111-1111-1111-111111111111" },
-            "streamSettings": { "network": "tcp", "security": "tls", "finalmask": { "tcp": [{ "type": "custom" }] } }
+            "streamSettings": { "network": "tcp", "security": "tls", "finalmask": { "tcp": [{ "type": "fragment", "settings": { "length": "50-80" } }] } }
         });
         let mut frag_prefs = prefs.clone();
         frag_prefs.tls_fragment = true;
@@ -2371,10 +2672,10 @@ mod tests {
             min_cfg.pointer("/outbounds/0/settings/encryption"),
             Some(&json!("none"))
         );
-        // Existing server `finalmask.tcp` is preserved even when global `tls_fragment` is enabled.
+        // Existing server `finalmask.tcp` fragment settings are preserved even when global `tls_fragment` is enabled.
         assert_eq!(
-            min_cfg.pointer("/outbounds/0/streamSettings/finalmask/tcp/0/type"),
-            Some(&json!("custom"))
+            min_cfg.pointer("/outbounds/0/streamSettings/finalmask/tcp/0/settings/length"),
+            Some(&json!("50-80"))
         );
 
         let mut legacy_tr_flow = legacy_trojan.clone();
@@ -2430,5 +2731,114 @@ mod tests {
             "settings": { "address": "127.0.0.1", "port": 80 }
         });
         assert!(build_xray_config(&prefs, &hijack, &preset, 19028, None, None).is_err());
+    }
+
+    #[test]
+    fn blocks_xdrive_unix_sockets_header_custom_ech_ssrf_and_lan_loopback_pivot() {
+        let mut prefs = Preferences {
+            allow_lan: true,
+            ..Default::default()
+        };
+        let preset = prefs.active_preset().unwrap().clone();
+
+        // 1. xdrive transport must be rejected (both top-level and nested in downloadSettings).
+        let mut xdrive_srv = sample_vless();
+        xdrive_srv.outbound["streamSettings"]["network"] = json!("xdrive");
+        xdrive_srv.outbound["streamSettings"]["xdriveSettings"] = json!({
+            "service": "local",
+            "remoteFolder": "C:\\Windows\\Temp"
+        });
+        assert!(build_xray_config(&prefs, &xdrive_srv, &preset, 19030, None, None).is_err());
+
+        let mut nested_xdrive = sample_vless();
+        nested_xdrive.outbound["streamSettings"]["network"] = json!("xhttp");
+        nested_xdrive.outbound["streamSettings"]["xhttpSettings"] = json!({
+            "extra": {
+                "downloadSettings": {
+                    "network": "xdrive",
+                    "xdriveSettings": { "service": "local", "remoteFolder": "C:\\Temp" }
+                }
+            }
+        });
+        assert!(build_xray_config(&prefs, &nested_xdrive, &preset, 19031, None, None).is_err());
+
+        // 2. Unix socket address (`/...` or `@...`) must be rejected.
+        let mut unix_srv = sample_vless();
+        unix_srv.outbound["settings"]["address"] = json!("/var/run/docker.sock");
+        assert!(build_xray_config(&prefs, &unix_srv, &preset, 19032, None, None).is_err());
+
+        // 3. finalmask header-custom and dynamic ECH DoH URL must be stripped while valid base64 ECH stays.
+        let mut mask_srv = sample_vless();
+        mask_srv.outbound["streamSettings"]["finalmask"] = json!({
+            "tcp": [
+                { "type": "header-custom", "settings": { "client": [] } },
+                { "type": "fragment", "settings": { "packets": "tlshello" } }
+            ],
+            "udp": [{ "type": "xdns" }]
+        });
+        mask_srv.outbound["streamSettings"]["tlsSettings"] = json!({
+            "echConfigList": "cloudflare-ech.com+https://127.0.0.1:8080/dns-query"
+        });
+        let cfg = build_xray_config(
+            &prefs,
+            &mask_srv,
+            &preset,
+            19033,
+            None,
+            Some((19034, "healthpass")),
+        )
+        .unwrap();
+        assert!(cfg
+            .pointer("/outbounds/0/streamSettings/tlsSettings/echConfigList")
+            .is_none());
+        let tcp_masks = cfg
+            .pointer("/outbounds/0/streamSettings/finalmask/tcp")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(tcp_masks.len(), 1);
+        assert_eq!(tcp_masks[0]["type"], json!("fragment"));
+        assert!(cfg
+            .pointer("/outbounds/0/streamSettings/finalmask/udp")
+            .is_none());
+
+        // 4. allow_lan must emit a loopback/link-local block rule for socks-in/http-in,
+        // and health-in must include SSRF-blocking rules for sub-proxy/sub-direct.
+        let rules = cfg.pointer("/routing/rules").unwrap().as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r.get("inboundTag") == Some(&json!(["socks-in", "http-in"]))
+                && r.get("outboundTag") == Some(&json!("block"))
+                && r.get("ip")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ips| ips.contains(&json!("127.0.0.0/8")))
+        }));
+        assert!(rules.iter().any(|r| {
+            r.get("inboundTag") == Some(&json!(["health-in"]))
+                && r.get("user") == Some(&json!(["sub-proxy", "sub-direct"]))
+                && r.get("outboundTag") == Some(&json!("block"))
+        }));
+
+        // 5. Delay probe must skip loopback targets and unsafe xdrive servers.
+        let mut local_srv = sample_vless();
+        local_srv.address = "127.0.0.1".to_string();
+        let (_, tag_map) = build_delay_probe_config(
+            &[local_srv, xdrive_srv, sample_vless()],
+            19035,
+            "probepass",
+            None,
+        );
+        assert_eq!(tag_map.len(), 1);
+
+        // 6. Static base64 ECH config must be preserved.
+        prefs.allow_lan = false;
+        let mut ok_ech = sample_vless();
+        ok_ech.outbound["streamSettings"]["tlsSettings"] = json!({
+            "echConfigList": "AEj+DQBEAQAgACBW+exampleBase64Payload=="
+        });
+        let ok_cfg = build_xray_config(&prefs, &ok_ech, &preset, 19036, None, None).unwrap();
+        assert_eq!(
+            ok_cfg.pointer("/outbounds/0/streamSettings/tlsSettings/echConfigList"),
+            Some(&json!("AEj+DQBEAQAgACBW+exampleBase64Payload=="))
+        );
     }
 }

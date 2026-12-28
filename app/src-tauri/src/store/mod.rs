@@ -2,13 +2,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    fs::{self, File},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 4;
+pub const CURRENT_SCHEMA_VERSION: u32 = 5;
 
 /// Stored server. `outbound` and `raw_uri` hold credentials and stay on the Rust side during
 /// normal UI rendering (the WebView receives [`ServerView`]); `raw_uri` / reconstructed URI is
@@ -164,7 +163,7 @@ pub struct DnsSettings {
 impl Default for DnsSettings {
     fn default() -> Self {
         Self {
-            remote_dns: "https://1.1.1.1/dns-query".to_string(),
+            remote_dns: "1.1.1.1".to_string(),
             direct_dns: "77.88.8.8".to_string(),
             fake_ip: true,
         }
@@ -332,6 +331,18 @@ impl Preferences {
                 "Для авторизации LAN заполните оба поля (логин и пароль) либо оставьте оба пустыми."
                     .to_string(),
             );
+        }
+        if self.lan_user.trim().len() > 255 || self.lan_pass.len() > 255 {
+            return Err(
+                "Логин и пароль LAN не должны превышать 255 байт (ограничение SOCKS5 RFC 1929)."
+                    .to_string(),
+            );
+        }
+        if self.presets.len() > 64 {
+            return Err("Слишком много пресетов маршрутизации (максимум 64).".to_string());
+        }
+        if self.presets.iter().any(|p| p.rules.len() > 2000) {
+            return Err("Слишком много правил в одном пресете (максимум 2000).".to_string());
         }
         if self.lan_pass.starts_with("dpapi:") {
             return Err(
@@ -555,9 +566,12 @@ impl Store {
                     let mut settings =
                         serde_json::from_value::<NoctisSettings>(value).unwrap_or_default();
                     let warning = match decrypt_settings_secrets(&mut settings, None) {
-                        Ok(()) => format!(
-                            "Файл settings.json создан более новой версией Noctis (schema v{ver}). Сохранение заблокировано, чтобы не потерять новые настройки — обновите приложение."
-                        ),
+                        Ok(()) => {
+                            sanitize_loaded_settings(&mut settings);
+                            format!(
+                                "Файл settings.json создан более новой версией Noctis (schema v{ver}). Сохранение заблокировано, чтобы не потерять новые настройки — обновите приложение."
+                            )
+                        }
                         Err(dpapi_err) => {
                             settings = NoctisSettings::default();
                             format!(
@@ -667,15 +681,12 @@ impl Store {
         }
 
         let payload = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
-        let target = self.settings_path();
-        let tmp = self.data_dir.join("settings.json.tmp");
-        {
-            let mut file = File::create(&tmp).map_err(|e| e.to_string())?;
-            file.write_all(payload.as_bytes())
-                .map_err(|e| e.to_string())?;
-            file.sync_all().map_err(|e| e.to_string())?;
-        }
-        fs::rename(&tmp, &target).map_err(|e| e.to_string())
+        crate::system::write_file_atomic_checked(
+            &self.data_dir,
+            "settings.json",
+            payload.as_bytes(),
+        )?;
+        Ok(())
     }
 }
 
@@ -762,7 +773,9 @@ fn encrypt_settings_secrets(
         if srv.outbound.as_str().is_some_and(is_encrypted) {
             continue;
         }
-        let raw = serde_json::to_string(&srv.outbound).map_err(|e| e.to_string())?;
+        let raw = zeroize::Zeroizing::new(
+            serde_json::to_string(&srv.outbound).map_err(|e| e.to_string())?,
+        );
         srv.outbound = serde_json::Value::String(encrypt_cached(&raw, cache, &mut used_keys)?);
     }
     cache
@@ -775,7 +788,7 @@ fn encrypt_settings_secrets(
 fn decrypt_and_cache(
     enc: &str,
     cache: Option<&Mutex<HashMap<[u8; 32], String>>>,
-) -> Result<String, String> {
+) -> Result<zeroize::Zeroizing<String>, String> {
     let plain = crate::system::dpapi::decrypt_string(enc)?;
     if let Some(c) = cache {
         let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
@@ -794,17 +807,17 @@ fn decrypt_settings_secrets(
     use crate::system::dpapi::is_encrypted;
 
     if is_encrypted(&settings.prefs.lan_pass) {
-        settings.prefs.lan_pass = decrypt_and_cache(&settings.prefs.lan_pass, cache)?;
+        settings.prefs.lan_pass = decrypt_and_cache(&settings.prefs.lan_pass, cache)?.to_string();
     }
     for sub in &mut settings.subscriptions {
         if is_encrypted(&sub.url) {
-            sub.url = decrypt_and_cache(&sub.url, cache)?;
+            sub.url = decrypt_and_cache(&sub.url, cache)?.to_string();
         }
     }
     for srv in &mut settings.servers {
         if let Some(ref mut uri) = srv.raw_uri {
             if is_encrypted(uri) {
-                *uri = decrypt_and_cache(uri, cache)?;
+                *uri = decrypt_and_cache(uri, cache)?.to_string();
             }
         }
         if let Some(enc) = srv.outbound.as_str().filter(|s| is_encrypted(s)) {
@@ -901,6 +914,18 @@ fn migrate(mut settings: NoctisSettings) -> NoctisSettings {
     // v1 servers were UI placeholders without an Xray outbound, so they cannot connect.
     if settings.schema_version < 2 {
         settings.servers.retain(|s| !s.outbound.is_null());
+    }
+    // v5 replaced the legacy DoH Remote DNS default (which stalled over HTTP/2 inside VLESS/TUN
+    // with `context canceled`) with plain `1.1.1.1` routed inside the encrypted proxy tunnel.
+    if settings.schema_version < 5
+        && settings
+            .prefs
+            .dns
+            .remote_dns
+            .trim()
+            .eq_ignore_ascii_case("https://1.1.1.1/dns-query")
+    {
+        settings.prefs.dns.remote_dns = "1.1.1.1".to_string();
     }
     settings.schema_version = CURRENT_SCHEMA_VERSION;
     sanitize_loaded_settings(&mut settings);
@@ -1213,7 +1238,7 @@ mod tests {
         );
         let disk_inst = fs::read_to_string(inst.settings_path()).unwrap();
         assert!(disk_inst.contains("dpapi:v1:"));
-        assert!(disk_inst.contains("\"schemaVersion\": 4"));
+        assert!(disk_inst.contains(&format!("\"schemaVersion\": {}", CURRENT_SCHEMA_VERSION)));
         assert!(!disk_inst.contains("LegacyPlainLanPass!"));
         assert!(!disk_inst.contains("legacy-plain-token"));
         assert!(!disk_inst.contains("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
@@ -1228,6 +1253,40 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_inst);
         let _ = fs::remove_dir_all(&dir_port);
+    }
+
+    #[test]
+    fn migrates_v4_default_doh_remote_dns_to_plain_ip_once() {
+        let mut v4_default = NoctisSettings {
+            schema_version: 4,
+            ..Default::default()
+        };
+        v4_default.prefs.dns.remote_dns = "https://1.1.1.1/dns-query".to_string();
+        let migrated = migrate(v4_default);
+        assert_eq!(migrated.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(migrated.prefs.dns.remote_dns, "1.1.1.1");
+
+        // Custom DoH chosen by the user on v4 must NOT be overwritten.
+        let mut v4_custom = NoctisSettings {
+            schema_version: 4,
+            ..Default::default()
+        };
+        v4_custom.prefs.dns.remote_dns = "https://dns.google/dns-query".to_string();
+        assert_eq!(
+            migrate(v4_custom).prefs.dns.remote_dns,
+            "https://dns.google/dns-query"
+        );
+
+        // Explicit Cloudflare DoH set on v5+ must stay untouched.
+        let mut v5_explicit = NoctisSettings {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            ..Default::default()
+        };
+        v5_explicit.prefs.dns.remote_dns = "https://1.1.1.1/dns-query".to_string();
+        assert_eq!(
+            migrate(v5_explicit).prefs.dns.remote_dns,
+            "https://1.1.1.1/dns-query"
+        );
     }
 
     #[cfg(windows)]

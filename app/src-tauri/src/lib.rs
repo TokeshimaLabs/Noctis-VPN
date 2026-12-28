@@ -301,6 +301,7 @@ pub fn run() {
             commands::reveal_diagnostics_archive,
             commands::export_encrypted_backup,
             commands::import_encrypted_backup,
+            commands::copy_secret_to_clipboard,
             commands::check_for_updates,
             commands::install_app_update,
             commands::open_release_page,
@@ -393,7 +394,12 @@ fn run_scheduler_tick(
                 if !g.prefs.auto_update_subscriptions {
                     return Vec::new();
                 }
-                let socks = connected.then(|| g.prefs.local_socks5_proxy_url());
+                let sub_socks_proxy = state.xray.subscription_socks_url(true);
+                let sub_socks_direct = if state.xray.is_tun_fakeip_active() {
+                    state.xray.subscription_socks_url(false)
+                } else {
+                    None
+                };
                 g.subscriptions
                     .iter()
                     .filter_map(|sub| {
@@ -416,7 +422,11 @@ fn run_scheduler_tick(
                             sub.name.clone(),
                             sub.url.clone(),
                             sub.user_agent.clone(),
-                            if sub.via_tunnel { socks.clone() } else { None },
+                            if sub.via_tunnel {
+                                sub_socks_proxy.clone()
+                            } else {
+                                sub_socks_direct.clone()
+                            },
                         ))
                     })
                     .collect()

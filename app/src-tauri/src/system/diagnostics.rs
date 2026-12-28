@@ -1,8 +1,7 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -73,6 +72,12 @@ const SENSITIVE_JSON_KEYS: &[&str] = &[
     "verifyPeerCertByName",
     "pinnedPeerCertSha256",
     "mldsa65Verify",
+    "echConfigList",
+    "ech",
+    "echServerKeys",
+    "echSockopt",
+    "customTable",
+    "customTables",
     "seed",
     "sni",
     "pbk",
@@ -131,6 +136,27 @@ fn collect_secrets_from_value(val: &Value, out: &mut Vec<String>) {
                         }
                     }
                 }
+                if k.eq_ignore_ascii_case("headers") {
+                    if let Some(hdrs) = v.as_object() {
+                        for hv in hdrs.values() {
+                            if let Some(s) = hv.as_str() {
+                                let trimmed = s.trim();
+                                if trimmed.len() >= 6 && !is_safe_literal(trimmed) {
+                                    out.push(trimmed.to_string());
+                                }
+                            } else if let Some(arr) = hv.as_array() {
+                                for item in arr {
+                                    if let Some(s) = item.as_str() {
+                                        let trimmed = s.trim();
+                                        if trimmed.len() >= 6 && !is_safe_literal(trimmed) {
+                                            out.push(trimmed.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 collect_secrets_from_value(v, out);
             }
         }
@@ -160,6 +186,32 @@ fn is_safe_literal(s: &str) -> bool {
     )
 }
 
+fn collect_url_secret_parts(raw_url: &str, out: &mut Vec<String>) {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return;
+    };
+    if parsed.username().len() >= 3 {
+        out.push(parsed.username().to_string());
+    }
+    if let Some(pw) = parsed.password().filter(|p| p.len() >= 3) {
+        out.push(pw.to_string());
+    }
+    let path = parsed.path();
+    let is_standard_path =
+        path.is_empty() || path == "/" || path.eq_ignore_ascii_case("/dns-query");
+    if !is_standard_path && path.len() >= 6 {
+        out.push(path.to_string());
+        for seg in path.split('/').filter(|s| s.len() >= 6) {
+            if !seg.eq_ignore_ascii_case("dns-query") {
+                out.push(seg.to_string());
+            }
+        }
+    }
+    if let Some(q) = parsed.query().filter(|q| q.len() >= 6) {
+        out.push(q.to_string());
+    }
+}
+
 fn collect_known_secrets(settings: &NoctisSettings) -> Vec<String> {
     let mut secrets = Vec::new();
     for srv in &settings.servers {
@@ -179,7 +231,10 @@ fn collect_known_secrets(settings: &NoctisSettings) -> Vec<String> {
                 }
             }
         }
+        collect_url_secret_parts(&sub.url, &mut secrets);
     }
+    collect_url_secret_parts(&settings.prefs.dns.remote_dns, &mut secrets);
+    collect_url_secret_parts(&settings.prefs.dns.direct_dns, &mut secrets);
     if settings.prefs.lan_user.trim().len() >= 2 {
         secrets.push(settings.prefs.lan_user.trim().to_string());
     }
@@ -389,8 +444,17 @@ pub(crate) fn redact_kv_markers_with(input: &str, markers: &[&str], replacement:
 pub(crate) fn redact_kv_markers(input: &str) -> String {
     const MARKERS: &[&str] = &[
         "password=",
+        "pass=",
         "pbk=",
         "sid=",
+        "spx=",
+        "pqv=",
+        "pcs=",
+        "vcn=",
+        "ech=",
+        "echconfiglist=",
+        "encryption=",
+        "privatekey=",
         "uuid=",
         "publickey=",
         "sni=",
@@ -398,19 +462,19 @@ pub(crate) fn redact_kv_markers(input: &str) -> String {
         "token=",
         "secret=",
         "auth=",
+        "key=",
     ];
     redact_kv_markers_with(input, MARKERS, "[REDACTED]")
 }
 
-/// Masks personal DoH profile IDs and embedded userinfo in DNS URLs (e.g. NextDNS
-/// `https://dns.nextdns.io/<id>`, AdGuard personal `https://d.adguard-dns.com/dns-query/<id>`)
-/// while keeping standard `/dns-query`.
+/// Masks personal DoH/DNS profile IDs and embedded userinfo in DNS URLs across all supported
+/// schemes (`https`, `h2c`, `tcp`, `udp`) while keeping standard `/dns-query`.
 fn redact_personal_doh_url(raw: &str) -> String {
     let trimmed = raw.trim();
     let Ok(mut parsed) = url::Url::parse(trimmed) else {
         return raw.to_string();
     };
-    if !matches!(parsed.scheme(), "https" | "h2c") {
+    if !matches!(parsed.scheme(), "https" | "h2c" | "tcp" | "udp") {
         return raw.to_string();
     }
     let mut modified = false;
@@ -896,52 +960,54 @@ pub fn export_diagnostics_zip(
     target_path: Option<&Path>,
 ) -> Result<DiagnosticsExportResult, String> {
     let parts = build_archive_parts(ctx);
+    let zip_bytes = build_zip_stored(&parts);
     let out_path = target_path
         .map(PathBuf::from)
         .unwrap_or_else(|| suggested_archive_path(ctx.data_dir));
-    if let Some(parent) = out_path.parent() {
-        if crate::system::is_elevated()
-            && (crate::system::autostart::has_reparse_point_in_ancestors(parent)
-                || (parent.starts_with(ctx.data_dir)
-                    && crate::system::autostart::has_reparse_point_in_data_dir(ctx.data_dir)))
-        {
-            return Err(
-                "Экспорт диагностики заблокирован: целевая папка содержит символьную ссылку/junction при запуске от администратора."
-                    .to_string(),
-            );
-        }
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Не удалось создать папку для архива: {e}"))?;
-    }
-
-    let zip_bytes = build_zip_stored(&parts);
-    let tmp_path = out_path.with_extension("zip.tmp");
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| "Некорректный путь сохранения архива диагностики.".to_string())?;
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "Некорректное имя файла архива диагностики.".to_string())?;
+    if crate::system::is_elevated()
+        && parent.starts_with(ctx.data_dir)
+        && crate::system::autostart::has_reparse_point_in_data_dir(ctx.data_dir)
     {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| format!("Не удалось создать архив диагностики: {e}"))?;
-        f.write_all(&zip_bytes)
-            .map_err(|e| format!("Не удалось записать архив диагностики: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("Не удалось сохранить архив диагностики на диск: {e}"))?;
+        return Err(
+            "Экспорт диагностики заблокирован: целевая папка содержит символьную ссылку/junction при запуске от администратора."
+                .to_string(),
+        );
     }
-    fs::rename(&tmp_path, &out_path)
-        .map_err(|e| format!("Не удалось завершить сохранение архива: {e}"))?;
+    let final_path = crate::system::write_file_atomic_checked(parent, file_name, &zip_bytes)?;
 
     Ok(DiagnosticsExportResult {
-        path: out_path.to_string_lossy().to_string(),
+        path: final_path.to_string_lossy().to_string(),
         size_bytes: zip_bytes.len() as u64,
         file_count: parts.len(),
     })
 }
 
 /// Reveals an exported diagnostics `.zip` or encrypted `.noctis` backup in Windows Explorer,
-/// restricted strictly to allowed export directories.
+/// restricted strictly to direct children of allowed export directories with numeric timestamps.
 pub fn reveal_diagnostics_file(path: &Path, data_dir: &Path) -> Result<(), String> {
     let canon =
         fs::canonicalize(path).map_err(|_| "Экспортированный файл не найден.".to_string())?;
+    if !canon.is_file() {
+        return Err("Указанный путь не является файлом.".to_string());
+    }
     let allowed_name = canon.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-        (n.starts_with("noctis-diagnostics-") && n.ends_with(".zip"))
-            || (n.starts_with("noctis-backup-") && n.ends_with(".noctis"))
+        let ts_part = n
+            .strip_prefix("noctis-diagnostics-")
+            .and_then(|s| s.strip_suffix(".zip"))
+            .or_else(|| {
+                n.strip_prefix("noctis-backup-")
+                    .and_then(|s| s.strip_suffix(".noctis"))
+            });
+        ts_part.is_some_and(|ts| {
+            !ts.is_empty() && ts.len() <= 20 && ts.bytes().all(|b| b.is_ascii_digit())
+        })
     });
     if !allowed_name {
         return Err(
@@ -957,7 +1023,7 @@ pub fn reveal_diagnostics_file(path: &Path, data_dir: &Path) -> Result<(), Strin
     let in_allowed = allowed
         .iter()
         .filter_map(|d| fs::canonicalize(d).ok())
-        .any(|dir| canon.starts_with(&dir));
+        .any(|dir| canon.parent() == Some(dir.as_path()));
     if !in_allowed {
         return Err("Путь архива находится вне разрешённой папки экспорта.".to_string());
     }
@@ -966,6 +1032,9 @@ pub fn reveal_diagnostics_file(path: &Path, data_dir: &Path) -> Result<(), Strin
     {
         let explorer = crate::system::windows_dir().join("explorer.exe");
         let display = format_explorer_select_path(&canon);
+        if display.contains(',') {
+            return Err("Не удалось открыть Проводник: путь содержит запятую.".to_string());
+        }
         std::process::Command::new(explorer)
             .arg(format!("/select,{display}"))
             .spawn()
@@ -1296,5 +1365,21 @@ mod tests {
         redact_json_value(&mut doh, &[], &[], false);
         assert_eq!(doh["dns"]["directDns"], "https://1.1.1.1/dns-query");
         assert_eq!(doh["dns"]["remoteDns"], "https://dns.nextdns.io/[REDACTED]");
+
+        let mut extra = json!({
+            "dns": {
+                "directDns": "tcp://alice:topsecret@1.1.1.1:53/myprofile",
+                "remoteDns": "udp://bob:pass123@8.8.8.8:5353"
+            },
+            "tlsSettings": {
+                "echConfigList": "AEj+SecretEchBlob==",
+                "echSockopt": "secret"
+            }
+        });
+        redact_json_value(&mut extra, &[], &[], false);
+        assert!(!extra.to_string().contains("topsecret"));
+        assert!(!extra.to_string().contains("pass123"));
+        assert!(!extra.to_string().contains("myprofile"));
+        assert_eq!(extra["tlsSettings"]["echConfigList"], "[REDACTED]");
     }
 }

@@ -1,15 +1,11 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose, Engine as _};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, File},
-    io::Write,
-    path::Path,
-};
+use std::{collections::HashSet, path::Path};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -19,12 +15,26 @@ use crate::{
 };
 
 const BACKUP_FORMAT: &str = "noctis-backup";
-const BACKUP_VERSION: u32 = 1;
+const BACKUP_VERSION_V1: u32 = 1;
+const BACKUP_VERSION: u32 = 2;
 const MIN_PASSWORD_LEN: usize = 8;
 const MAX_BACKUP_BYTES: usize = 10 * 1024 * 1024;
+const MAX_BACKUP_SERVERS: usize = 2000;
+const MAX_BACKUP_SUBSCRIPTIONS: usize = 100;
+const MAX_BACKUP_PRESETS: usize = 64;
+const MAX_BACKUP_RULES_PER_PRESET: usize = 2000;
+const MAX_RAW_URI_BYTES: usize = 16 * 1024;
 const ARGON2_M_KIB: u32 = 65_536; // 64 MiB
 const ARGON2_T_COST: u32 = 3;
 const ARGON2_P_COST: u32 = 1;
+
+fn build_envelope_aad(format: &str, version: u32, kdf: &KdfParams, cipher: &str) -> Vec<u8> {
+    format!(
+        "{format}|v{version}|{}|{}|{}|{}|{}|{cipher}",
+        kdf.alg, kdf.m_kib, kdf.t_cost, kdf.p_cost, kdf.salt
+    )
+    .into_bytes()
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +60,15 @@ struct BackupEnvelope {
     cipher: String,
     nonce: String,
     ciphertext: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupPayloadRef<'a> {
+    prefs: &'a Preferences,
+    active_server_id: &'a Option<String>,
+    servers: &'a [ServerProfile],
+    subscriptions: &'a [Subscription],
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -96,11 +115,11 @@ pub fn export_encrypted_backup(
         ));
     }
 
-    let payload = BackupPayload {
-        prefs: settings.prefs.clone(),
-        active_server_id: settings.active_server_id.clone(),
-        servers: settings.servers.clone(),
-        subscriptions: settings.subscriptions.clone(),
+    let payload = BackupPayloadRef {
+        prefs: &settings.prefs,
+        active_server_id: &settings.active_server_id,
+        servers: &settings.servers,
+        subscriptions: &settings.subscriptions,
     };
     let plaintext = Zeroizing::new(serde_json::to_vec(&payload).map_err(|e| e.to_string())?);
 
@@ -109,23 +128,32 @@ pub fn export_encrypted_backup(
     getrandom::fill(&mut salt).map_err(|e| format!("Ошибка OS CSPRNG (salt): {e}"))?;
     getrandom::fill(&mut nonce_bytes).map_err(|e| format!("Ошибка OS CSPRNG (nonce): {e}"))?;
 
+    let kdf = KdfParams {
+        alg: "argon2id".to_string(),
+        m_kib: ARGON2_M_KIB,
+        t_cost: ARGON2_T_COST,
+        p_cost: ARGON2_P_COST,
+        salt: general_purpose::STANDARD.encode(salt),
+    };
+    let aad = build_envelope_aad(BACKUP_FORMAT, BACKUP_VERSION, &kdf, "chacha20poly1305");
+
     let key = derive_key(password, &salt, ARGON2_M_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
     let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref())
         .map_err(|_| "Не удалось инициализировать ChaCha20-Poly1305.".to_string())?;
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_slice())
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: plaintext.as_slice(),
+                aad: aad.as_slice(),
+            },
+        )
         .map_err(|_| "Ошибка шифрования резервной копии.".to_string())?;
 
     let envelope = BackupEnvelope {
         format: BACKUP_FORMAT.to_string(),
         version: BACKUP_VERSION,
-        kdf: KdfParams {
-            alg: "argon2id".to_string(),
-            m_kib: ARGON2_M_KIB,
-            t_cost: ARGON2_T_COST,
-            p_cost: ARGON2_P_COST,
-            salt: general_purpose::STANDARD.encode(salt),
-        },
+        kdf,
         cipher: "chacha20poly1305".to_string(),
         nonce: general_purpose::STANDARD.encode(nonce_bytes),
         ciphertext: general_purpose::STANDARD.encode(ciphertext),
@@ -151,31 +179,17 @@ pub fn export_encrypted_backup_to_file(
         }
     };
     if crate::system::is_elevated()
-        && (crate::system::autostart::has_reparse_point_in_ancestors(&export_dir)
-            || (export_dir.starts_with(data_dir)
-                && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)))
+        && export_dir.starts_with(data_dir)
+        && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)
     {
         return Err(
             "Экспорт резервной копии заблокирован: целевая папка содержит символьную ссылку/junction при запуске от администратора."
                 .to_string(),
         );
     }
-    fs::create_dir_all(&export_dir)
-        .map_err(|e| format!("Не удалось создать папку для резервной копии: {e}"))?;
-
-    let out_path = export_dir.join(format!("noctis-backup-{ts}.noctis"));
-    let tmp_path = out_path.with_extension("noctis.tmp");
+    let filename = format!("noctis-backup-{ts}.noctis");
     let bytes = encoded.as_bytes();
-    {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| format!("Не удалось создать файл резервной копии: {e}"))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("Не удалось записать файл резервной копии: {e}"))?;
-        f.sync_all()
-            .map_err(|e| format!("Не удалось сохранить файл резервной копии на диск: {e}"))?;
-    }
-    fs::rename(&tmp_path, &out_path)
-        .map_err(|e| format!("Не удалось завершить сохранение резервной копии: {e}"))?;
+    let out_path = crate::system::write_file_atomic_checked(&export_dir, &filename, bytes)?;
 
     Ok(BackupExportResult {
         path: out_path.to_string_lossy().to_string(),
@@ -209,7 +223,9 @@ pub fn import_encrypted_backup(
 
     let env: BackupEnvelope = serde_json::from_str(raw_envelope)
         .map_err(|_| "Некорректный формат файла резервной копии Noctis.".to_string())?;
-    if env.format != BACKUP_FORMAT || env.version != BACKUP_VERSION {
+    if env.format != BACKUP_FORMAT
+        || (env.version != BACKUP_VERSION && env.version != BACKUP_VERSION_V1)
+    {
         return Err("Неподдерживаемая версия формата резервной копии Noctis.".to_string());
     }
     if env.kdf.alg != "argon2id" || env.cipher != "chacha20poly1305" {
@@ -238,22 +254,56 @@ pub fn import_encrypted_backup(
     )?;
     let cipher = ChaCha20Poly1305::new_from_slice(key.as_ref())
         .map_err(|_| "Не удалось инициализировать ChaCha20-Poly1305.".to_string())?;
+    let aad = if env.version >= BACKUP_VERSION {
+        build_envelope_aad(&env.format, env.version, &env.kdf, &env.cipher)
+    } else {
+        Vec::new()
+    };
     let plaintext = Zeroizing::new(
         cipher
-            .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_slice())
+            .decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: ciphertext.as_slice(),
+                    aad: aad.as_slice(),
+                },
+            )
             .map_err(|_| "Неверный пароль или повреждённый файл резервной копии.".to_string())?,
     );
 
     let mut payload: BackupPayload = serde_json::from_slice(plaintext.as_slice())
         .map_err(|e| format!("Повреждённый JSON внутри резервной копии: {e}"))?;
 
+    if payload.servers.len() > MAX_BACKUP_SERVERS {
+        return Err(format!(
+            "Резервная копия содержит слишком много серверов (максимум {MAX_BACKUP_SERVERS})."
+        ));
+    }
+    if payload.subscriptions.len() > MAX_BACKUP_SUBSCRIPTIONS {
+        return Err(format!(
+            "Резервная копия содержит слишком много подписок (максимум {MAX_BACKUP_SUBSCRIPTIONS})."
+        ));
+    }
+    if payload.prefs.presets.len() > MAX_BACKUP_PRESETS
+        || payload
+            .prefs
+            .presets
+            .iter()
+            .any(|p| p.rules.len() > MAX_BACKUP_RULES_PER_PRESET)
+    {
+        return Err(
+            "Резервная копия превышает лимит пресетов или правил маршрутизации.".to_string(),
+        );
+    }
+
     // Validate and sanitize every imported server and subscription so a forged backup
-    // cannot plant raw `dpapi:` blobs (locking settings read-only) or non-proxy protocols like `freedom`.
+    // cannot plant raw `dpapi:` blobs (locking settings read-only), smuggled URIs, or non-proxy protocols.
     if payload.prefs.lan_pass.starts_with("dpapi:") {
         return Err(
             "Резервная копия содержит недопустимое зашифрованное значение lanPass.".to_string(),
         );
     }
+    let mut seen_sub_ids: HashSet<String> = HashSet::new();
     for sub in &mut payload.subscriptions {
         if sub.url.starts_with("dpapi:") {
             return Err(
@@ -268,16 +318,30 @@ pub fn import_encrypted_backup(
                     .to_string(),
             );
         }
+        if sub.id.trim().is_empty() || !seen_sub_ids.insert(sub.id.clone()) {
+            sub.id = crate::xray::parser::next_id("sub");
+        }
+        sub.name = crate::xray::parser::clean_display_name(&sub.name);
         sub.url = sub.url.trim().to_string();
         sub.user_agent = crate::xray::parser::clean_user_agent(&sub.user_agent);
     }
+    let mut seen_srv_ids: HashSet<String> = HashSet::new();
     for srv in &mut payload.servers {
-        if srv
-            .raw_uri
-            .as_deref()
-            .is_some_and(|u| u.starts_with("dpapi:"))
-        {
-            return Err("Резервная копия содержит нерасшифрованный rawUri (dpapi:).".to_string());
+        if let Some(raw_uri) = srv.raw_uri.as_deref() {
+            let trimmed = raw_uri.trim();
+            if trimmed.starts_with("dpapi:") {
+                return Err(
+                    "Резервная копия содержит нерасшифрованный rawUri (dpapi:).".to_string()
+                );
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let valid_scheme = lower.starts_with("vless://")
+                || lower.starts_with("vmess://")
+                || lower.starts_with("trojan://")
+                || lower.starts_with("ss://");
+            if !valid_scheme || trimmed.len() > MAX_RAW_URI_BYTES {
+                srv.raw_uri = None;
+            }
         }
         if crate::xray::config::has_duplicate_ci_keys(&srv.outbound) {
             return Err(
@@ -285,6 +349,7 @@ pub fn import_encrypted_backup(
                     .to_string(),
             );
         }
+        crate::xray::config::validate_outbound_safety(&srv.outbound)?;
         let Some(obj) = srv.outbound.as_object_mut() else {
             return Err(
                 "Резервная копия содержит профиль с некорректным outbound (ожидался JSON-объект)."
@@ -302,6 +367,10 @@ pub fn import_encrypted_backup(
         }
         sanitize_outbound_json(obj);
         crate::xray::config::flatten_outbound_settings(obj);
+        if srv.id.trim().is_empty() || !seen_srv_ids.insert(srv.id.clone()) {
+            srv.id = crate::xray::parser::next_id("srv");
+        }
+        srv.name = crate::xray::parser::clean_display_name(&srv.name);
     }
 
     let mut settings = NoctisSettings {
@@ -312,6 +381,7 @@ pub fn import_encrypted_backup(
         subscriptions: payload.subscriptions,
     };
     crate::store::sanitize_loaded_settings(&mut settings);
+    settings.prefs.validate()?;
     Ok(settings)
 }
 
@@ -410,5 +480,28 @@ mod tests {
         });
         let dpapi_blob = export_encrypted_backup(&forged_dpapi, "StrongPass!2026").unwrap();
         assert!(import_encrypted_backup(&dpapi_blob, "StrongPass!2026").is_err());
+
+        // Tampering with envelope metadata breaks v2 AEAD AAD authentication.
+        let mut tampered_env: serde_json::Value = serde_json::from_str(&blob).unwrap();
+        assert_eq!(tampered_env["version"], serde_json::json!(2));
+        tampered_env["version"] = serde_json::json!(1);
+        assert!(import_encrypted_backup(&tampered_env.to_string(), "StrongPass!2026").is_err());
+
+        // Non-proxy rawUri (e.g. phishing https:// link) is stripped on import rather than preserved.
+        let mut smuggled_uri = NoctisSettings::default();
+        smuggled_uri.servers.push(ServerProfile {
+            id: "s-ok".to_string(),
+            name: "NL\r\nFAKE".to_string(),
+            raw_uri: Some("https://phishing.example/evil".to_string()),
+            outbound: serde_json::json!({
+                "protocol": "vless",
+                "settings": { "address": "nl.example.com", "port": 443, "id": "uuid" }
+            }),
+            ..Default::default()
+        });
+        let smuggled_blob = export_encrypted_backup(&smuggled_uri, "StrongPass!2026").unwrap();
+        let cleaned = import_encrypted_backup(&smuggled_blob, "StrongPass!2026").unwrap();
+        assert!(cleaned.servers[0].raw_uri.is_none());
+        assert!(!cleaned.servers[0].name.contains('\n'));
     }
 }

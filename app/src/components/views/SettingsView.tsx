@@ -293,6 +293,11 @@ export function SettingsView({
                     id="lan-pass"
                     type="password"
                     autoComplete="new-password"
+                    placeholder={
+                      appInfo?.lanPassConfigured && prefs.lanUser
+                        ? '•••••••• (сохранён)'
+                        : undefined
+                    }
                     aria-invalid={Boolean(fieldErrors.lanAuth)}
                     aria-describedby={fieldErrors.lanAuth ? 'lan-auth-error' : undefined}
                     value={lanPassDraft}

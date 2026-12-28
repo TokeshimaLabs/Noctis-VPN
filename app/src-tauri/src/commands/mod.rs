@@ -32,6 +32,7 @@ pub struct AppInfo {
     pub uac_safety_warning: Option<String>,
     pub read_only: bool,
     pub session_proxy_mode_override: bool,
+    pub lan_pass_configured: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,6 +201,11 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
         .unwrap_or_else(|e| e.into_inner())
         .is_some();
 
+    let mut ui_prefs = state.effective_prefs(&guard.prefs);
+    let lan_pass_configured = !ui_prefs.lan_pass.is_empty();
+    // Never send plaintext LAN proxy passwords across the Rust -> WebView IPC boundary.
+    ui_prefs.lan_pass.clear();
+
     Ok(BootstrapState {
         info: AppInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -213,8 +219,9 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
             uac_safety_warning: state.uac_safety_warning.clone(),
             read_only: state.read_only,
             session_proxy_mode_override,
+            lan_pass_configured,
         },
-        prefs: state.effective_prefs(&guard.prefs),
+        prefs: ui_prefs,
         servers: guard.servers.iter().map(ServerView::from).collect(),
         subscriptions: guard
             .subscriptions
@@ -236,7 +243,6 @@ pub async fn save_preferences(
     commit_proxy_mode: Option<bool>,
 ) -> Result<ConnectionStatus, String> {
     ensure_writable(state.read_only)?;
-    prefs.validate()?;
 
     let store = Arc::clone(&state.store);
     let settings_arc = Arc::clone(&state.settings);
@@ -268,15 +274,24 @@ pub async fn save_preferences(
             if commit_mode {
                 *session_guard = None;
             }
+            let mut effective_incoming = prefs.clone();
+            if effective_incoming.lan_user.trim().is_empty() {
+                effective_incoming.lan_pass.clear();
+            } else if effective_incoming.lan_pass.is_empty() && !guard.prefs.lan_pass.is_empty() {
+                // Keep the Rust-side LAN password when the WebView submits an unchanged empty field.
+                effective_incoming.lan_pass = guard.prefs.lan_pass.clone();
+            }
+            effective_incoming.validate()?;
+
             let persisted_proxy_mode = merge_session_proxy_mode(
                 &guard.prefs.proxy_mode,
-                &prefs.proxy_mode,
+                &effective_incoming.proxy_mode,
                 &mut session_guard,
             );
-            let mut persisted_prefs = prefs.clone();
+            let mut persisted_prefs = effective_incoming.clone();
             persisted_prefs.proxy_mode = persisted_proxy_mode;
 
-            let changed = core_prefs_changed(&old_effective, &prefs);
+            let changed = core_prefs_changed(&old_effective, &effective_incoming);
             let auto_changed = guard.prefs.autostart != persisted_prefs.autostart
                 || guard.prefs.proxy_mode != persisted_prefs.proxy_mode
                 || guard.prefs.tun_auto_elevate != persisted_prefs.tun_auto_elevate;

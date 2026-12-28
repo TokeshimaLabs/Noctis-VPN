@@ -212,18 +212,17 @@ pub async fn add_subscription(
 ) -> Result<SubscriptionMutationResponse, String> {
     ensure_writable(state.read_only)?;
 
+    let allow_fakeip = state.xray.is_tun_fakeip_active();
     let socks_proxy_url = if via_tunnel {
-        if !state.xray.status().connected {
+        let Some(sub_socks) = state.xray.subscription_socks_url(true) else {
             return Err(
                 "Чтобы загрузить подписку через туннель, сначала подключитесь к серверу."
                     .to_string(),
             );
-        }
-        let guard = state
-            .settings
-            .lock()
-            .map_err(|_| "settings lock poisoned".to_string())?;
-        Some(guard.prefs.local_socks5_proxy_url())
+        };
+        Some(sub_socks)
+    } else if allow_fakeip {
+        state.xray.subscription_socks_url(false)
     } else {
         None
     };
@@ -231,7 +230,6 @@ pub async fn add_subscription(
     let clean_ua = crate::xray::parser::clean_user_agent(user_agent.as_deref().unwrap_or(""));
     let url_trimmed = url.trim().to_string();
     let ua_for_fetch = clean_ua.clone();
-    let allow_fakeip = state.xray.is_tun_fakeip_active();
     let fetched = tauri::async_runtime::spawn_blocking(move || {
         fetch_subscription(
             &url_trimmed,
@@ -244,11 +242,14 @@ pub async fn add_subscription(
     .map_err(|e| format!("Ошибка фоновой задачи подписки: {e}"))??;
 
     let url_clean = url.trim().to_string();
-    let custom_name = name.trim().to_string();
+    let custom_name = crate::xray::parser::clean_display_name(&name);
     let resolved_name_fallback = if !custom_name.is_empty() {
         custom_name.clone()
     } else {
-        subscription_name_from_url(&url_clean, fetched.name_hint.clone())
+        crate::xray::parser::clean_display_name(&subscription_name_from_url(
+            &url_clean,
+            fetched.name_hint.clone(),
+        ))
     };
     let warning = fetched.warning.clone();
     let errors = fetched.errors.clone();
@@ -386,7 +387,7 @@ pub async fn refresh_subscription(
 ) -> Result<SubscriptionMutationResponse, String> {
     ensure_writable(state.read_only)?;
 
-    let (sub_url, via_tunnel, sub_ua, socks_proxy_url, sub_name) = {
+    let (sub_url, via_tunnel, sub_ua, sub_name) = {
         let guard = state
             .settings
             .lock()
@@ -400,24 +401,24 @@ pub async fn refresh_subscription(
             sub.url.clone(),
             sub.via_tunnel,
             sub.user_agent.clone(),
-            guard.prefs.local_socks5_proxy_url(),
             sub.name.clone(),
         )
     };
 
+    let allow_fakeip = state.xray.is_tun_fakeip_active();
     let proxy_url = if via_tunnel {
-        if !state.xray.status().connected {
+        let Some(sub_socks) = state.xray.subscription_socks_url(true) else {
             return Err(
                 "Для этой подписки включено обновление через туннель — сначала подключитесь."
                     .to_string(),
             );
-        }
-        Some(socks_proxy_url)
+        };
+        Some(sub_socks)
+    } else if allow_fakeip {
+        state.xray.subscription_socks_url(false)
     } else {
         None
     };
-
-    let allow_fakeip = state.xray.is_tun_fakeip_active();
     let fetched = tauri::async_runtime::spawn_blocking(move || {
         fetch_subscription(
             &sub_url,

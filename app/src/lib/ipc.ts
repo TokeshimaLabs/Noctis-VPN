@@ -49,7 +49,7 @@ export const DEFAULT_PREFS: Preferences = {
   geoSource: 'v2fly',
   activePresetId: 'bypass-ru',
   dns: {
-    remoteDns: 'https://1.1.1.1/dns-query',
+    remoteDns: '1.1.1.1',
     directDns: '77.88.8.8',
     fakeIp: true,
   },
@@ -168,6 +168,7 @@ export async function getBootstrapState(): Promise<BootstrapState> {
         uacSafetyWarning: null,
         readOnly: false,
         sessionProxyModeOverride: false,
+        lanPassConfigured: false,
       },
       prefs: DEFAULT_PREFS,
       servers: [],
@@ -406,6 +407,14 @@ export async function importEncryptedBackup(raw: string, password: string): Prom
     throw new Error('Восстановление резервной копии доступно только в десктопном приложении Noctis.')
   }
   return call<BootstrapState>('import_encrypted_backup', { raw, password })
+}
+
+export async function copySecretToClipboard(text: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    await navigator.clipboard.writeText(text)
+    return
+  }
+  await call<void>('copy_secret_to_clipboard', { text })
 }
 
 export async function checkForUpdates(): Promise<UpdateCheckResult> {

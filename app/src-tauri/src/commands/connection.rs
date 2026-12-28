@@ -353,7 +353,12 @@ pub async fn import_configs(
                 .map(String::as_str)
                 .filter(|s| !s.is_empty());
             let allow_fakeip = xray.is_tun_fakeip_active();
-            match fetch_subscription(&sub_url, None, ua_opt, allow_fakeip) {
+            let sub_socks = if allow_fakeip {
+                xray.subscription_socks_url(false)
+            } else {
+                None
+            };
+            match fetch_subscription(&sub_url, sub_socks.as_deref(), ua_opt, allow_fakeip) {
                 Ok(fetched) => {
                     if let Some(w) = fetched.warning.clone() {
                         warnings.push(w);

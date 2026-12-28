@@ -60,7 +60,7 @@ impl DiskLogger {
             return Ok(());
         }
         let active = self.dir.join(LOG_FILE_NAME);
-        let file = OpenOptions::new().create(true).append(true).open(&active)?;
+        let file = open_log_file_checked(&self.dir, &active, true)?;
         self.written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         self.writer = Some(BufWriter::new(file));
         self.last_flush = Instant::now();
@@ -83,6 +83,9 @@ impl DiskLogger {
         let active = self.dir.join(LOG_FILE_NAME);
         let backup = self.dir.join(LOG_BACKUP_NAME);
         if active.exists() {
+            if !self.check_elevated_safety() {
+                return Ok(());
+            }
             if fs::rename(&active, &backup).is_err() {
                 // Back off on AV/sharing lock instead of retrying rename on every single log line.
                 self.last_rotate_fail = Some(Instant::now());
@@ -90,7 +93,7 @@ impl DiskLogger {
                 self.last_rotate_fail = None;
             }
         }
-        let file = OpenOptions::new().create(true).append(true).open(&active)?;
+        let file = open_log_file_checked(&self.dir, &active, true)?;
         self.written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         self.writer = Some(BufWriter::new(file));
         self.last_flush = Instant::now();
@@ -107,7 +110,16 @@ impl DiskLogger {
         if self.disabled {
             return Ok(());
         }
-        let formatted = format!("[{ts}] [{level}] {message}\n");
+        // Sanitize control characters (CRLF, ESC/ANSI sequences) to prevent log forging.
+        let clean_level: String = level
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let clean_msg: String = message
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let formatted = format!("[{ts}] [{clean_level}] {clean_msg}\n");
         let line_len = formatted.len() as u64;
         if self.written_bytes.saturating_add(line_len) > self.max_bytes {
             self.rotate()?;
@@ -172,17 +184,55 @@ pub fn flush_disk_logger() {
     }
 }
 
+/// Opens a log file without following reparse points and verifies the opened handle stays under
+/// `dir` when running elevated, closing symlink/junction TOCTOU on log write and diagnostics read.
+fn open_log_file_checked(dir: &Path, path: &Path, append: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    if append {
+        opts.create(true).append(true);
+    } else {
+        opts.read(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        if crate::system::is_elevated() {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+    }
+    let file = opts.open(path)?;
+    if crate::system::is_elevated() {
+        crate::system::verify_elevated_file_handle(&file, dir).map_err(std::io::Error::other)?;
+    }
+    Ok(file)
+}
+
 /// Writes a panic report synchronously to `<data_dir>/noctis.log` so crashes in background
-/// threads leave a clear trace across restarts.
+/// threads leave a clear trace across restarts. Uses `try_lock` to avoid deadlocking if the panic
+/// happened while `DISK_LOGGER` was already locked on the same thread.
 pub fn log_panic(message: &str) {
-    append_log_line(crate::system::now_unix_secs(), "PANIC", message);
+    let Some(lock) = DISK_LOGGER.get() else {
+        return;
+    };
+    let mut guard = match lock.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let _ = guard.write_line(crate::system::now_unix_secs(), "PANIC", message);
 }
 
 fn read_logs_unlocked(data_dir: &Path) -> String {
+    if crate::system::is_elevated()
+        && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)
+    {
+        return String::new();
+    }
     let mut out = String::new();
     for name in [LOG_BACKUP_NAME, LOG_FILE_NAME] {
         let p = data_dir.join(name);
-        if let Ok(f) = File::open(&p) {
+        if let Ok(f) = open_log_file_checked(data_dir, &p, false) {
             let mut buf = Vec::new();
             if f.take(MAX_LOG_FILE_BYTES + 4096)
                 .read_to_end(&mut buf)
@@ -199,10 +249,19 @@ fn read_logs_unlocked(data_dir: &Path) -> String {
 }
 
 /// Reads persisted rotating logs (`noctis.log.1` followed by `noctis.log`) for diagnostics export.
-/// Holds `DISK_LOGGER` across flush+read so concurrent rotation cannot collide on Windows locks.
+/// Holds `DISK_LOGGER` across flush+read so concurrent rotation cannot collide on Windows locks,
+/// and refuses to read if elevated reparse-point safety tripped.
 pub fn read_persisted_logs(data_dir: &Path) -> String {
+    if crate::system::is_elevated()
+        && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)
+    {
+        return String::new();
+    }
     if let Some(lock) = DISK_LOGGER.get() {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.disabled || !guard.check_elevated_safety() {
+            return String::new();
+        }
         guard.flush();
         return read_logs_unlocked(data_dir);
     }

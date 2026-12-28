@@ -14,28 +14,34 @@ mod win {
     use windows_sys::{
         core::GUID,
         Win32::{
-            Foundation::HANDLE,
+            Foundation::{LocalFree, HANDLE},
             NetworkManagement::{
                 IpHelper::ConvertInterfaceAliasToLuid,
                 Ndis::NET_LUID_LH,
                 WindowsFilteringPlatform::{
                     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0,
                     FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmSubLayerAdd0,
-                    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_FLAGS,
+                    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+                    FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_FLAGS,
                     FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_REMOTE_ADDRESS,
                     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
                     FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK,
                     FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
                     FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET,
-                    FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
-                    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+                    FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8,
+                    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
                 },
             },
+            Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
         },
     };
 
     const RPC_C_AUTHN_WINNT: u32 = 10;
+    const SDDL_REVISION_1: u32 = 1;
+    // Allow only elevated Administrators (BA) and SYSTEM (SY) tokens on the Xray WFP permit so an
+    // unprivileged process cannot spawn `C:\Program Files\Noctis\xray.exe` to bypass Kill Switch.
+    const ELEVATED_XRAY_SDDL: &str = "D:(A;;CC;;;BA)(A;;CC;;;SY)";
 
     // Dedicated Noctis WFP Provider & SubLayer GUIDs.
     const NOCTIS_WFP_PROVIDER: GUID = GUID::from_u128(0x7e4e83a1_54f2_4d1a_9b6c_2f018c7d9101);
@@ -84,7 +90,39 @@ mod win {
             Ok(ks)
         }
 
+        fn with_transaction<T>(
+            &mut self,
+            f: impl FnOnce(&mut Self) -> Result<T, String>,
+        ) -> Result<T, String> {
+            let st = unsafe { FwpmTransactionBegin0(self.engine, 0) };
+            if st != 0 {
+                return Err(format!("FwpmTransactionBegin0 failed: 0x{st:08X}"));
+            }
+            match f(self) {
+                Ok(val) => {
+                    let cst = unsafe { FwpmTransactionCommit0(self.engine) };
+                    if cst != 0 {
+                        unsafe {
+                            let _ = FwpmTransactionAbort0(self.engine);
+                        }
+                        return Err(format!("FwpmTransactionCommit0 failed: 0x{cst:08X}"));
+                    }
+                    Ok(val)
+                }
+                Err(err) => {
+                    unsafe {
+                        let _ = FwpmTransactionAbort0(self.engine);
+                    }
+                    Err(err)
+                }
+            }
+        }
+
         fn setup_base_filters(&mut self, xray_bin: &Path) -> Result<(), String> {
+            self.with_transaction(|this| this.setup_base_filters_inner(xray_bin))
+        }
+
+        fn setup_base_filters_inner(&mut self, xray_bin: &Path) -> Result<(), String> {
             let mut prov_name = to_wide("Noctis VPN");
             let mut provider: FWPM_PROVIDER0 = unsafe { std::mem::zeroed() };
             provider.providerKey = NOCTIS_WFP_PROVIDER;
@@ -128,14 +166,14 @@ mod win {
                 )?;
             }
 
-            // 3. Block outbound DNS (53) and DoT (853) outside Xray/Wintun/loopback.
+            // 3. Block outbound DNS (53), DoT (853), mDNS (5353), and LLMNR (5355) outside Xray/Wintun/loopback.
             // Weight 13 sits below xray.exe (15) and Wintun/loopback (14), and above LAN permits (12),
-            // preventing DNS leaks to the LAN router (e.g. 192.168.1.1:53) when xray.exe crashes.
+            // preventing DNS/mDNS/LLMNR leaks on the physical LAN when xray.exe crashes.
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
             ] {
-                for port in [53u16, 853u16] {
+                for port in [53u16, 853u16, 5353u16, 5355u16] {
                     let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
                     cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
                     cond.matchType = FWP_MATCH_EQUAL;
@@ -229,30 +267,63 @@ mod win {
                 ));
             }
 
+            let sddl_w = to_wide(ELEVATED_XRAY_SDDL);
+            let mut sd_ptr: *mut c_void = null_mut();
+            let mut sd_len: u32 = 0;
+            let sd_ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd_ptr,
+                    &mut sd_len,
+                )
+            };
+            if sd_ok == 0 || sd_ptr.is_null() || sd_len == 0 {
+                unsafe { FwpmFreeMemory0((&raw mut app_blob).cast::<*mut c_void>()) };
+                return Err(format!(
+                    "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let mut sd_blob = FWP_BYTE_BLOB {
+                size: sd_len,
+                data: sd_ptr.cast::<u8>(),
+            };
+
             let mut added = Vec::with_capacity(2);
             let res = (|| {
                 for layer in [
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
                 ] {
-                    let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
-                    cond.fieldKey = FWPM_CONDITION_ALE_APP_ID;
-                    cond.matchType = FWP_MATCH_EQUAL;
-                    cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
-                    cond.conditionValue.Anonymous.byteBlob = app_blob;
+                    let mut app_cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                    app_cond.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+                    app_cond.matchType = FWP_MATCH_EQUAL;
+                    app_cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+                    app_cond.conditionValue.Anonymous.byteBlob = app_blob;
+
+                    let mut user_cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                    user_cond.fieldKey = FWPM_CONDITION_ALE_USER_ID;
+                    user_cond.matchType = FWP_MATCH_EQUAL;
+                    user_cond.conditionValue.r#type = FWP_SECURITY_DESCRIPTOR_TYPE;
+                    user_cond.conditionValue.Anonymous.sd = &mut sd_blob;
+
                     let id = self.add_filter(
                         layer,
                         "Noctis Permit Xray Core",
                         FWP_ACTION_PERMIT,
                         15,
-                        &[cond],
+                        &[app_cond, user_cond],
                     )?;
                     added.push(id);
                 }
                 Ok(())
             })();
 
-            unsafe { FwpmFreeMemory0((&raw mut app_blob).cast::<*mut c_void>()) };
+            unsafe {
+                LocalFree(sd_ptr);
+                FwpmFreeMemory0((&raw mut app_blob).cast::<*mut c_void>());
+            }
             match res {
                 Ok(()) => Ok(added),
                 Err(err) => {
@@ -267,32 +338,25 @@ mod win {
         }
 
         /// Refreshes both `ALE_APP_ID` (when Xray core binary path changed after update/reset)
-        /// and the live Wintun interface LUID filter.
+        /// and the live Wintun interface LUID filter atomically inside a WFP transaction.
         pub fn refresh_for(&mut self, xray_bin: &Path, tun_name: &str) -> Result<(), String> {
-            if self.xray_bin != xray_bin {
-                // Add new permits BEFORE deleting old ones so a failure never leaves WFP without
-                // permits for the previous `self.xray_bin` (e.g. during automatic core rollback).
-                let new_ids = self.add_xray_app_permit(xray_bin)?;
-                for id in self.xray_filter_ids.drain(..) {
-                    unsafe {
-                        let _ = FwpmFilterDeleteById0(self.engine, id);
+            let luid_value = Self::resolve_verified_wintun_luid(tun_name)?;
+            self.with_transaction(|this| {
+                if this.xray_bin != xray_bin {
+                    let new_ids = this.add_xray_app_permit(xray_bin)?;
+                    for id in this.xray_filter_ids.drain(..) {
+                        unsafe {
+                            let _ = FwpmFilterDeleteById0(this.engine, id);
+                        }
                     }
+                    this.xray_filter_ids = new_ids;
+                    this.xray_bin = xray_bin.to_path_buf();
                 }
-                self.xray_filter_ids = new_ids;
-                self.xray_bin = xray_bin.to_path_buf();
-            }
-            self.refresh_tun_interface(tun_name)
+                this.replace_tun_interface_filters(luid_value)
+            })
         }
 
-        /// Permits traffic routed through the live Wintun interface (`tun_name`).
-        /// Retries briefly if Wintun alias registration is still settling right after Xray startup.
-        pub fn refresh_tun_interface(&mut self, tun_name: &str) -> Result<(), String> {
-            for id in self.tun_filter_ids.drain(..) {
-                unsafe {
-                    let _ = FwpmFilterDeleteById0(self.engine, id);
-                }
-            }
-
+        fn resolve_verified_wintun_luid(tun_name: &str) -> Result<u64, String> {
             let alias_w = to_wide(tun_name);
             let mut luid: NET_LUID_LH = unsafe { std::mem::zeroed() };
             let deadline = Instant::now() + Duration::from_millis(2000);
@@ -310,8 +374,21 @@ mod win {
                     "Не найден сетевой интерфейс Wintun «{tun_name}» для Kill Switch."
                 ));
             }
+            let luid_value: u64 = unsafe { luid.Value };
+            if !crate::system::netwatch::is_wintun_interface_luid(luid_value) {
+                return Err(format!(
+                    "Интерфейс «{tun_name}» не является виртуальным адаптером Wintun — Kill Switch заблокировал разрешение."
+                ));
+            }
+            Ok(luid_value)
+        }
 
-            let mut luid_value: u64 = unsafe { luid.Value };
+        fn replace_tun_interface_filters(&mut self, mut luid_value: u64) -> Result<(), String> {
+            for id in self.tun_filter_ids.drain(..) {
+                unsafe {
+                    let _ = FwpmFilterDeleteById0(self.engine, id);
+                }
+            }
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -331,6 +408,13 @@ mod win {
                 self.tun_filter_ids.push(id);
             }
             Ok(())
+        }
+
+        /// Permits traffic routed through the live Wintun interface (`tun_name`).
+        /// Retries briefly if Wintun alias registration is still settling right after Xray startup.
+        pub fn refresh_tun_interface(&mut self, tun_name: &str) -> Result<(), String> {
+            let luid_value = Self::resolve_verified_wintun_luid(tun_name)?;
+            self.with_transaction(|this| this.replace_tun_interface_filters(luid_value))
         }
 
         fn add_filter(

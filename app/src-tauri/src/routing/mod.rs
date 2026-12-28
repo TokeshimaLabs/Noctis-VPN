@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -59,6 +59,28 @@ pub fn ensure_geo_files(
     ensure_geo_files_with_version(data_dir, resource_dir, XRAY_PINNED_VERSION)
 }
 
+const ALLOWED_GEO_HOSTS: &[&str] = &[
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+/// Resolves the writable geo directory: on DACL-protected Program Files installs, store custom
+/// geo databases in `<install_dir>\geo-override` (Admin-protected) so an unprivileged process can
+/// never tamper with elevated `xray.exe` routing rules or plant junctions in `%APPDATA%\Noctis\geo`.
+fn resolved_geo_dir(data_dir: &Path) -> (PathBuf, bool) {
+    if let Ok(exe) = std::env::current_exe() {
+        if crate::system::autostart::is_exe_base_dacl_protected(&exe) {
+            if let Some(install_dir) = exe.parent() {
+                return (install_dir.join("geo-override"), true);
+            }
+        }
+    }
+    (data_dir.join("geo"), false)
+}
+
 fn ensure_geo_files_with_version(
     data_dir: &Path,
     resource_dir: Option<&Path>,
@@ -80,15 +102,33 @@ fn ensure_geo_files_with_version(
         search_dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
     }
 
+    let (geo_dir, is_protected_install) = resolved_geo_dir(data_dir);
+    let bundled_fallback = search_dirs
+        .iter()
+        .find(|d| d.join("geoip.dat").exists() && d.join("geosite.dat").exists());
+
+    // On DACL-protected installs: use `geo-override` if trustworthy and populated; otherwise read
+    // the bundled `resources/` directory directly without needing Admin writes to Program Files
+    // or writing as Admin into user-writable `%APPDATA%`.
+    if is_protected_install {
+        let override_ready = geo_dir.join("geoip.dat").exists()
+            && geo_dir.join("geosite.dat").exists()
+            && !crate::system::autostart::has_reparse_point_in_ancestors(&geo_dir)
+            && crate::system::autostart::is_path_dacl_protected(&geo_dir);
+        if override_ready {
+            return Ok((geo_dir, false));
+        }
+        if let Some(bundled) = bundled_fallback {
+            return Ok((bundled.clone(), false));
+        }
+    }
+
     // Never write into a user-planted NTFS junction/symlink under `data_dir` when running as Admin:
     // read bundled `geoip.dat`/`geosite.dat` directly from the install resource directory instead.
     if crate::system::is_elevated()
         && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)
     {
-        if let Some(bundled) = search_dirs
-            .iter()
-            .find(|d| d.join("geoip.dat").exists() && d.join("geosite.dat").exists())
-        {
+        if let Some(bundled) = bundled_fallback {
             return Ok((bundled.clone(), false));
         }
         return Err(
@@ -97,7 +137,6 @@ fn ensure_geo_files_with_version(
         );
     }
 
-    let geo_dir = data_dir.join("geo");
     fs::create_dir_all(&geo_dir).map_err(|e| format!("Не удалось создать папку geo: {e}"))?;
 
     let meta_path = geo_dir.join(GEO_META_FILE);
@@ -137,14 +176,9 @@ fn ensure_geo_files_with_version(
             continue;
         };
 
-        let tmp = geo_dir.join(format!("{filename}.tmp"));
-        fs::copy(&src, &tmp)
-            .map_err(|e| format!("Не удалось скопировать {filename} в {}: {e}", tmp.display()))?;
-        if let Ok(f) = File::open(&tmp) {
-            let _ = f.sync_all();
-        }
-        fs::rename(&tmp, &dst)
-            .map_err(|e| format!("Не удалось обновить {filename} в {}: {e}", dst.display()))?;
+        let bytes = fs::read(&src)
+            .map_err(|e| format!("Не удалось прочитать {filename} из {}: {e}", src.display()))?;
+        crate::system::write_file_atomic_checked(&geo_dir, filename, &bytes)?;
         updated = true;
     }
 
@@ -173,22 +207,14 @@ fn ensure_geo_files_with_version(
 fn write_geo_meta_atomic(geo_dir: &Path, meta: &GeoMeta) -> Result<(), String> {
     let payload = serde_json::to_string_pretty(meta)
         .map_err(|e| format!("Не удалось сериализовать метаданные geo: {e}"))?;
-    let tmp = geo_dir.join(format!("{GEO_META_FILE}.tmp"));
-    let target = geo_dir.join(GEO_META_FILE);
-    let mut f =
-        File::create(&tmp).map_err(|e| format!("Не удалось создать {}: {e}", tmp.display()))?;
-    f.write_all(payload.as_bytes())
-        .map_err(|e| format!("Не удалось записать {}: {e}", tmp.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("Не удалось синхронизировать {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &target)
-        .map_err(|e| format!("Не удалось сохранить {}: {e}", target.display()))?;
+    crate::system::write_file_atomic_checked(geo_dir, GEO_META_FILE, payload.as_bytes())?;
     Ok(())
 }
 
 /// Returns the unix timestamp of the last geo-database install/update from `.geo-meta.json`.
 pub fn geo_last_updated_at(data_dir: &Path) -> Option<u64> {
-    let meta_path = data_dir.join("geo").join(GEO_META_FILE);
+    let (geo_dir, _) = resolved_geo_dir(data_dir);
+    let meta_path = geo_dir.join(GEO_META_FILE);
     fs::read_to_string(&meta_path)
         .ok()
         .and_then(|s| serde_json::from_str::<GeoMeta>(&s).ok())
@@ -220,6 +246,10 @@ pub fn update_geo_databases(
     };
 
     let mut cfg = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .max_idle_connections(0)
         .timeout_connect(Some(Duration::from_secs(GEO_CONNECT_TIMEOUT_SECS)))
         .timeout_recv_response(Some(Duration::from_secs(GEO_RESPONSE_TIMEOUT_SECS)))
         .timeout_recv_body(Some(Duration::from_secs(GEO_BODY_TIMEOUT_SECS)));
@@ -232,14 +262,33 @@ pub fn update_geo_databases(
     }
     let agent: ureq::Agent = cfg.build().into();
 
+    let (geo_dir, is_protected_install) = resolved_geo_dir(data_dir);
+    if is_protected_install && !crate::system::is_elevated() {
+        return Err(
+            "Приложение установлено в защищённую папку — для обновления geo-баз сначала нажмите «Запустить от админа»."
+                .to_string(),
+        );
+    }
+
     let geoip_bytes = download_verified_dat(&agent, "geoip.dat", geoip_url, geoip_sum_url)?;
     let geosite_bytes = download_verified_dat(&agent, "geosite.dat", geosite_url, geosite_sum_url)?;
 
     let mut cache_guard = geo_cache.lock().unwrap_or_else(|e| e.into_inner());
     let _fs_guard = geo_fs_lock().lock().unwrap_or_else(|e| e.into_inner());
 
-    // Re-check NTFS reparse points under the geo lock to close post-startup elevated TOCTOU.
-    if crate::system::is_elevated()
+    // Re-check NTFS reparse points / ACLs under the geo lock to close elevated TOCTOU.
+    if is_protected_install
+        && geo_dir.exists()
+        && (crate::system::autostart::has_reparse_point_in_ancestors(&geo_dir)
+            || !crate::system::autostart::is_path_dacl_protected(&geo_dir))
+    {
+        return Err(
+            "Обновление geo-баз заблокировано: папка geo-override имеет небезопасные права доступа или символьную ссылку."
+                .to_string(),
+        );
+    }
+    if !is_protected_install
+        && crate::system::is_elevated()
         && crate::system::autostart::has_reparse_point_in_data_dir(data_dir)
     {
         return Err(
@@ -248,7 +297,6 @@ pub fn update_geo_databases(
         );
     }
 
-    let geo_dir = data_dir.join("geo");
     fs::create_dir_all(&geo_dir).map_err(|e| format!("Не удалось создать папку geo: {e}"))?;
 
     // Write and fsync BOTH temporary files before renaming either target so disk-full/AV errors
@@ -339,24 +387,30 @@ pub fn update_geo_databases(
     Ok(idx)
 }
 
+fn download_geo_bytes_with_retry(
+    agent: &ureq::Agent,
+    url: &str,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    crate::system::fetch_https_with_allowed_redirects(
+        agent,
+        url,
+        ALLOWED_GEO_HOSTS,
+        max_bytes,
+        label,
+        None,
+    )
+}
+
 fn download_verified_dat(
     agent: &ureq::Agent,
     label: &str,
     dat_url: &str,
     sum_url: &str,
 ) -> Result<Vec<u8>, String> {
-    let mut sum_resp = agent
-        .get(sum_url)
-        .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| format!("Не удалось скачать контрольную сумму {label}: {e}"))?;
-    let mut sum_buf = Vec::new();
-    sum_resp
-        .body_mut()
-        .as_reader()
-        .take(4096)
-        .read_to_end(&mut sum_buf)
-        .map_err(|e| format!("Ошибка чтения SHA-256 для {label}: {e}"))?;
+    let sum_buf =
+        download_geo_bytes_with_retry(agent, sum_url, 4096, &format!("SHA-256 для {label}"))?;
     let sum_text = String::from_utf8_lossy(&sum_buf);
     let expected_hex = sum_text
         .split_whitespace()
@@ -365,20 +419,7 @@ fn download_verified_dat(
         .ok_or_else(|| format!("Некорректный формат .sha256sum для {label}."))?
         .to_ascii_lowercase();
 
-    let mut resp = agent
-        .get(dat_url)
-        .header("User-Agent", concat!("Noctis/", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|e| format!("Не удалось скачать {label}: {e}"))?;
-    let mut bytes = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take((MAX_GEO_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Ошибка чтения {label}: {e}"))?;
-    if bytes.len() > MAX_GEO_FILE_BYTES {
-        return Err(format!("Размер {label} превышает лимит 150 МБ."));
-    }
+    let bytes = download_geo_bytes_with_retry(agent, dat_url, MAX_GEO_FILE_BYTES, label)?;
 
     let digest = Sha256::digest(&bytes);
     let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();

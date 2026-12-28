@@ -891,9 +891,16 @@ fn build_stream_settings(
                 .or_else(|| q.get("echconfiglist"))
                 .filter(|s| !s.trim().is_empty())
             {
+                let ech_trimmed = ech.trim();
+                if !crate::xray::config::is_safe_ech_config_list(ech_trimmed) {
+                    return Err(
+                        "Параметр ech (echConfigList) должен содержать только статический base64 без URL/DoH."
+                            .to_string(),
+                    );
+                }
                 tls.insert(
                     "echConfigList".to_string(),
-                    Value::String(ech.trim().to_string()),
+                    Value::String(ech_trimmed.to_string()),
                 );
             }
             stream.insert("tlsSettings".to_string(), Value::Object(tls));
@@ -1000,6 +1007,13 @@ fn build_stream_settings(
                 if !extra_val.is_object() {
                     return Err("Параметр XHTTP extra= должен быть JSON-объектом.".to_string());
                 }
+                if crate::xray::config::has_duplicate_ci_keys(&extra_val) {
+                    return Err(
+                        "Параметр XHTTP extra= содержит дублирующиеся ключи в разном регистре."
+                            .to_string(),
+                    );
+                }
+                crate::xray::config::validate_outbound_safety(&extra_val)?;
                 xhttp.insert("extra".to_string(), extra_val);
             }
             stream.insert("xhttpSettings".to_string(), Value::Object(xhttp));
@@ -1573,6 +1587,7 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
             "JSON outbound содержит дублирующиеся ключи в разном регистре и отклонён.".to_string(),
         );
     }
+    crate::xray::config::validate_outbound_safety(item)?;
     let settings = ci_field(item, "settings")
         .filter(|v| v.is_object())
         .ok_or_else(|| format!("В JSON outbound {proto_lower} отсутствует объект settings."))?;
@@ -1691,11 +1706,12 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         })
         .unwrap_or("TCP");
 
-    let name = ci_field(item, "tag")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("proxy"))
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{address}:{port}"));
+    let name = clean_display_name(
+        ci_field(item, "tag")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("proxy"))
+            .unwrap_or(&format!("{address}:{port}")),
+    );
 
     let allow_insecure = stream
         .and_then(|s| ci_field(s, "tlsSettings"))
@@ -1771,14 +1787,16 @@ fn is_local_or_private_ipv4(v4: Ipv4Addr) -> bool {
 
 fn is_fakeip_v6(v6: Ipv6Addr) -> bool {
     let segs = v6.segments();
-    // Xray fakedns IPv6 pool: fc00::/18 (strictly disjoint from fd00::/8 ULA LANs).
-    segs[0] == 0xfc00 && (segs[1] & 0xc000) == 0
+    // Xray fakedns IPv6 pools: fc00::/18 (v26.11 and earlier) and 2001:2::/48 (v26.12.22+).
+    let is_legacy_fc00 = segs[0] == 0xfc00 && (segs[1] & 0xc000) == 0;
+    let is_v26_12_pool = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000;
+    is_legacy_fc00 || is_v26_12_pool
 }
 
 /// Checks whether a DNS-resolved IP must be rejected by SSRF protection.
 /// When Noctis itself is running TUN with FakeIP, system DNS legitimately returns `198.18.0.0/15`
-/// (A) and `fc00::/18` (AAAA) for non-Direct domains (which Xray restores via sniffing and routes
-/// via `process: self/`), while all real loopback/LAN/CGNAT/link-local/fd00:: ULA ranges remain blocked.
+/// (A) and `fc00::/18` or `2001:2::/48` (AAAA) for non-Direct domains (which Xray restores via
+/// sniffing), while all real loopback/LAN/CGNAT/link-local/fd00:: ULA ranges remain blocked.
 fn is_disallowed_resolved_ip(ip: IpAddr, allow_fakeip: bool) -> bool {
     if allow_fakeip {
         match ip {
@@ -1797,10 +1815,29 @@ fn is_local_or_private_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                 return is_local_or_private_ipv4(mapped);
             }
-            let seg0 = v6.segments()[0];
+            let segs = v6.segments();
+            let seg0 = segs[0];
             let is_ula = (seg0 & 0xfe00) == 0xfc00; // fc00::/7
             let is_link_local = (seg0 & 0xffc0) == 0xfe80; // fe80::/10
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+            let is_site_local = (seg0 & 0xffc0) == 0xfec0; // fec0::/10
+            let is_nat64 = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0; // 64:ff9b::/96
+            let is_6to4 = seg0 == 0x2002; // 2002::/16
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000; // 2001::/32
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_site_local
+                || is_nat64
+                || is_6to4
+                || is_teredo
+                || is_fakeip_v6(v6)
         }
     }
 }
@@ -1872,6 +1909,17 @@ fn validate_redirect_target(from: &Url, raw_location: &str) -> Result<Url, Strin
         );
     }
     Ok(next)
+}
+
+/// Strips control characters (CRLF, ANSI ESC, etc.) and truncates a display name to 128 chars
+/// so remote subscription titles and server `#fragment` labels cannot forge log entries.
+pub(crate) fn clean_display_name(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Strips control characters and truncates a custom subscription User-Agent to 128 chars.
@@ -1950,7 +1998,12 @@ pub fn fetch_subscription(
         .max_redirects(0)
         .http_status_as_error(false);
 
-    if let Some(proxy_url) = socks_proxy_url {
+    // If the user explicitly configured a local/LAN subscription URL directly, bypass the
+    // SSRF-blocked `sub-direct` hop so intentional LAN subscription panels keep working in TUN+FakeIP.
+    let effective_proxy =
+        socks_proxy_url.filter(|u| !(initial_is_local && u.starts_with("socks5h://sub-direct:")));
+
+    if let Some(proxy_url) = effective_proxy {
         let proxy = ureq::Proxy::new(proxy_url)
             .map_err(|e| format!("Не удалось настроить SOCKS5 для подписки: {e}"))?;
         cfg = cfg.proxy(Some(proxy));
@@ -1958,7 +2011,7 @@ pub fn fetch_subscription(
         cfg = cfg.proxy(None);
     }
 
-    let allowed_proxy_host = socks_proxy_url
+    let allowed_proxy_host = effective_proxy
         .and_then(|u| Url::parse(u).ok())
         .and_then(|u| u.host_str().map(str::to_string));
 

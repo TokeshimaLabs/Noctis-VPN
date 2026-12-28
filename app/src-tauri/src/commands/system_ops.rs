@@ -377,11 +377,18 @@ pub async fn reset_network_state(
 }
 
 #[tauri::command]
+pub fn copy_secret_to_clipboard(text: String) -> Result<(), String> {
+    let secret = zeroize::Zeroizing::new(text);
+    crate::system::copy_secret_to_clipboard(&secret)
+}
+
+#[tauri::command]
 pub async fn export_encrypted_backup(
     app: AppHandle,
     state: State<'_, AppState>,
     password: String,
 ) -> Result<BackupExportResult, String> {
+    let password = zeroize::Zeroizing::new(password);
     let settings = state
         .settings
         .lock()
@@ -412,6 +419,7 @@ pub async fn import_encrypted_backup(
     raw: String,
     password: String,
 ) -> Result<BootstrapState, String> {
+    let password = zeroize::Zeroizing::new(password);
     ensure_writable(state.read_only)?;
     let store = Arc::clone(&state.store);
     let settings_arc = Arc::clone(&state.settings);
@@ -508,12 +516,22 @@ pub async fn update_xray_core(
         let _busy_guard = crate::xray::updater::acquire_xray_update_guard()?;
         let st_ref = app_clone.state::<AppState>();
         let user_ctx_refs = user_ctx.as_ref().map(|(prefs, s, p)| (prefs, s, p));
-        let staged_opt = crate::xray::updater::stage_xray_core_update(
+        let staged_opt = match crate::xray::updater::stage_xray_core_update(
             &data_dir,
             res_dir.as_deref(),
             socks_proxy_url.as_deref(),
             user_ctx_refs,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                st_ref.xray.push_log(
+                    Some(&app_clone),
+                    "WARN",
+                    format!("Обновление ядра Xray-core не выполнено: {err}"),
+                );
+                return Err(err);
+            }
+        };
         let Some(staged) = staged_opt else {
             let cur = crate::xray::updater::resolve_active_xray(&data_dir)?;
             let msg = format!("Установлена актуальная версия Xray-core ({}).", cur.version);

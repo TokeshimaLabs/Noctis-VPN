@@ -105,9 +105,9 @@ jobs:
         working-directory: app/src-tauri
         run: cargo test
 
-      - name: Audit runtime npm dependencies
+      - name: Audit all npm dependencies
         working-directory: app
-        run: npm audit --omit=dev --audit-level=high
+        run: npm audit --audit-level=high
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2

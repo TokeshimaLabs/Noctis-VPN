@@ -100,6 +100,7 @@ export interface AppInfo {
   uacSafetyWarning: string | null
   readOnly: boolean
   sessionProxyModeOverride?: boolean
+  lanPassConfigured?: boolean
 }
 
 export interface ConnectionStatus {

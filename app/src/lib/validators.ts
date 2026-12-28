@@ -111,14 +111,27 @@ export function validateDnsValue(
 export function validateLanAuth(
   userRaw: string,
   passRaw: string,
+  hasExistingPass = false,
 ): { ok: true; user: string; pass: string } | { ok: false; error: string } {
   const user = userRaw.trim()
   const hasUser = user.length > 0
   const hasPass = passRaw.length > 0
-  if (hasUser !== hasPass) {
+  if (hasUser && !hasPass && !hasExistingPass) {
     return {
       ok: false,
       error: 'Заполните и логин, и пароль LAN, либо оставьте оба поля пустыми.',
+    }
+  }
+  if (!hasUser && hasPass) {
+    return {
+      ok: false,
+      error: 'Заполните и логин, и пароль LAN, либо оставьте оба поля пустыми.',
+    }
+  }
+  if (new TextEncoder().encode(user).length > 255 || new TextEncoder().encode(passRaw).length > 255) {
+    return {
+      ok: false,
+      error: 'Логин и пароль LAN не должны превышать 255 байт.',
     }
   }
   if (passRaw.startsWith('dpapi:')) {
@@ -127,7 +140,7 @@ export function validateLanAuth(
       error: 'Пароль LAN не может начинаться со служебного префикса «dpapi:».',
     }
   }
-  return { ok: true, user, pass: passRaw }
+  return { ok: true, user, pass: hasUser ? passRaw : '' }
 }
 
 export function pickFastestServer(servers: ServerView[]): ServerView | null {
