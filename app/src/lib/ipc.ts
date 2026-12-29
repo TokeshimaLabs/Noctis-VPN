@@ -162,6 +162,8 @@ export async function getBootstrapState(): Promise<BootstrapState> {
         xrayPinnedVersion: 'v26.11.9',
         xrayIsCustom: false,
         isPortable: false,
+        isProtectedInstall: false,
+        roamingConfigExists: false,
         isElevated: false,
         dataDir: '%APPDATA%\\Noctis',
         startupWarning: null,
@@ -437,6 +439,15 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
 export async function installAppUpdate(): Promise<void> {
   if (!isTauriRuntime()) return
   await call<void>('install_app_update')
+}
+
+export async function installAllUsers(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    throw new Error(
+      'Установка для всех пользователей доступна только в десктопном приложении Noctis.',
+    )
+  }
+  return call<boolean>('install_all_users')
 }
 
 export async function openReleasePage(url: string): Promise<void> {

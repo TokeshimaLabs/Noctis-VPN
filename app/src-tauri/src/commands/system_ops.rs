@@ -1,5 +1,33 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tauri::{AppHandle, Manager, State};
+
+static ALL_USERS_INSTALL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+struct AllUsersInstallGuard;
+
+impl AllUsersInstallGuard {
+    fn acquire() -> Result<Self, String> {
+        if ALL_USERS_INSTALL_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("Установка для всех пользователей уже выполняется.".to_string());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for AllUsersInstallGuard {
+    fn drop(&mut self) {
+        ALL_USERS_INSTALL_IN_PROGRESS.store(false, Ordering::Release);
+    }
+}
 
 use crate::{
     commands::{
@@ -20,7 +48,8 @@ use crate::{
         processes::{scan_processes_and_services, ProcessCandidate},
         request_uac_relaunch,
         updater::{
-            check_updates, install_signed_update, open_verified_release_url, UpdateCheckResult,
+            check_updates, download_verified_installer, install_signed_update,
+            open_verified_release_url, UpdateCheckResult,
         },
     },
     xray::runner::ConnectionStatus,
@@ -352,6 +381,124 @@ pub async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> R
     })
     .await?;
     app.restart();
+}
+
+/// Downloads the Ed25519-verified NSIS installer, migrates Portable settings into
+/// `%APPDATA%\Noctis\settings.json` (DPAPI-encrypted, with backup and full rollback on UAC cancel),
+/// launches the installer elevated with `/AllUsers /P /R`, and exits cleanly so the new
+/// `Program Files\Noctis` instance launches immediately.
+#[tauri::command]
+pub async fn install_all_users(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let _guard = AllUsersInstallGuard::acquire()?;
+    let is_protected = std::env::current_exe()
+        .map(|exe| crate::system::autostart::is_exe_in_protected_install_dir(&exe))
+        .unwrap_or(false);
+    if is_protected {
+        return Err("Noctis уже установлен для всех пользователей в Program Files.".to_string());
+    }
+    let is_portable = state.store.is_portable();
+    if is_portable {
+        ensure_writable(state.read_only)?;
+    }
+
+    let (http_proxy_url, settings_snapshot) = {
+        let guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        let proxy = state
+            .xray
+            .status()
+            .connected
+            .then(|| guard.prefs.local_http_proxy_url());
+        (proxy, guard.clone())
+    };
+    let portable_data_dir = state.store.data_dir().to_path_buf();
+
+    state.xray.push_log(
+        Some(&app),
+        "INFO",
+        "Загрузка и проверка Ed25519-подписи установщика Noctis для всех пользователей..."
+            .to_string(),
+    );
+
+    let downloaded = download_verified_installer(&app, http_proxy_url).await?;
+    let installer_path = downloaded.path.clone();
+    let installer_version = downloaded.version.clone();
+    let xray = Arc::clone(&state.xray);
+    let app_clone = app.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let migration_guard = if is_portable {
+            let roaming_dir = crate::store::default_roaming_data_dir()?;
+            match crate::store::migrate_portable_data_to_roaming(
+                &settings_snapshot,
+                &portable_data_dir,
+                &roaming_dir,
+            ) {
+                Ok(g) => Some(g),
+                Err(err) => {
+                    let _ = std::fs::remove_file(&installer_path);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
+        match crate::system::launch_installer_elevated(&installer_path, "/AllUsers /P /R") {
+            Ok(true) => {
+                xray.push_log(
+                    Some(&app_clone),
+                    "INFO",
+                    if let Some(ref g) = migration_guard {
+                        if let Some(bak) = g.backup_file() {
+                            format!(
+                                "Настройки Portable перенесены в %APPDATA%\\Noctis (бэкап: {}); запущена установка Noctis v{installer_version} для всех пользователей.",
+                                bak.file_name().unwrap_or_default().to_string_lossy()
+                            )
+                        } else {
+                            format!(
+                                "Настройки Portable перенесены в %APPDATA%\\Noctis с шифрованием DPAPI; запущена установка Noctis v{installer_version} для всех пользователей."
+                            )
+                        }
+                    } else {
+                        format!(
+                            "Запущена установка Noctis v{installer_version} для всех пользователей (Program Files)."
+                        )
+                    },
+                );
+                let _ = xray.stop(None);
+                let handle = app_clone.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(60));
+                    handle.exit(0);
+                });
+                Ok(true)
+            }
+            Ok(false) => {
+                if let Some(g) = migration_guard {
+                    g.rollback();
+                }
+                let _ = std::fs::remove_file(&installer_path);
+                xray.push_log(
+                    Some(&app_clone),
+                    "INFO",
+                    "Установка для всех пользователей отменена (UAC отклонён).".to_string(),
+                );
+                Ok(false)
+            }
+            Err(err) => {
+                if let Some(g) = migration_guard {
+                    g.rollback();
+                }
+                let _ = std::fs::remove_file(&installer_path);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка запуска установщика: {e}"))?
 }
 
 #[tauri::command]

@@ -94,6 +94,8 @@ export interface AppInfo {
   xrayPinnedVersion: string
   xrayIsCustom: boolean
   isPortable: boolean
+  isProtectedInstall: boolean
+  roamingConfigExists: boolean
   isElevated: boolean
   dataDir: string
   startupWarning: string | null

@@ -13,6 +13,12 @@ pub const UPDATER_LATEST_JSON_URL: &str =
     "https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest/download/latest.json";
 const ALLOWED_RELEASE_URL_PREFIX: &str = "https://github.com/TokeshimaLabs/Noctis-VPN/";
 const MAX_API_BODY_BYTES: u64 = 1024 * 1024;
+const MAX_INSTALLER_BYTES: usize = 150 * 1024 * 1024;
+
+pub struct DownloadedInstaller {
+    pub path: std::path::PathBuf,
+    pub version: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -338,6 +344,103 @@ where
         .await
         .map_err(|e| format!("Не удалось загрузить или проверить подпись обновления: {e}"))?;
     Ok(())
+}
+
+/// Downloads the latest official Windows NSIS installer from `latest.json`, verifies its
+/// Ed25519 minisign signature against the compile-time `NOCTIS_UPDATER_PUBKEY`, validates PE
+/// magic bytes and size cap, and writes it to a CSPRNG-named temp file (`create_new`).
+pub async fn download_verified_installer(
+    app: &AppHandle,
+    http_proxy_url: Option<String>,
+) -> Result<DownloadedInstaller, String> {
+    use std::io::Write as _;
+
+    let pk = updater_pubkey().ok_or_else(|| {
+        "Эта сборка не содержит публичный ключ Ed25519 — скачайте установщик вручную со страницы GitHub Releases."
+            .to_string()
+    })?;
+    let endpoint = Url::parse(UPDATER_LATEST_JSON_URL).map_err(|e| e.to_string())?;
+    let mut builder = app
+        .updater_builder()
+        .pubkey(pk.to_string())
+        .endpoints(vec![endpoint])
+        .map_err(|e| format!("Некорректный endpoint апдейтера: {e}"))?
+        .version_comparator(|_, _| true)
+        .timeout(Duration::from_secs(300));
+    if let Some(ref raw_proxy) = http_proxy_url {
+        if let Ok(proxy_url) = Url::parse(raw_proxy) {
+            builder = builder.proxy(proxy_url);
+        }
+    }
+    let updater = builder
+        .build()
+        .map_err(|e| format!("Не удалось инициализировать модуль загрузки установщика: {e}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("Не удалось получить метаданные релиза Noctis: {e}"))?
+    else {
+        return Err("Установщик для Windows не найден в последнем релизе GitHub.".to_string());
+    };
+    if !is_allowed_release_url(update.download_url.as_str()) {
+        return Err(
+            "Загрузка заблокирована: ссылка на установщик не принадлежит официальному репозиторию Noctis."
+                .to_string(),
+        );
+    }
+
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    let app_progress = app.clone();
+    // `update.download` streams the installer AND runs full Ed25519 signature verification.
+    let bytes = update
+        .download(
+            move |chunk_len, total| {
+                downloaded = downloaded.saturating_add(chunk_len as u64);
+                let finished = total.is_some_and(|t| downloaded >= t);
+                if finished || last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = Instant::now();
+                    let _ =
+                        app_progress.emit("update-progress", UpdateProgress { downloaded, total });
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("Не удалось загрузить или проверить подпись установщика: {e}"))?;
+
+    if bytes.len() < 2 || bytes.len() > MAX_INSTALLER_BYTES || !bytes.starts_with(b"MZ") {
+        return Err(
+            "Загруженный файл установщика повреждён или не является исполняемым файлом Windows."
+                .to_string(),
+        );
+    }
+
+    let temp_dir = std::env::temp_dir();
+    if crate::system::autostart::has_reparse_point_in_ancestors(&temp_dir) {
+        return Err(
+            "Запись установщика заблокирована: временная папка содержит символьную ссылку."
+                .to_string(),
+        );
+    }
+    let file_name = format!("Noctis-setup-{}.exe", crate::system::random_hex_128());
+    let path = temp_dir.join(file_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|e| format!("Не удалось создать временный файл установщика: {e}"))?;
+    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("Не удалось записать установщик на диск: {e}"));
+    }
+    drop(file);
+
+    Ok(DownloadedInstaller {
+        path,
+        version: update.version,
+    })
 }
 
 /// Opens a verified Noctis GitHub Releases URL in the user's default browser.

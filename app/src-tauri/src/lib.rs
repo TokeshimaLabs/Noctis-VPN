@@ -304,6 +304,7 @@ pub fn run() {
             commands::copy_secret_to_clipboard,
             commands::check_for_updates,
             commands::install_app_update,
+            commands::install_all_users,
             commands::open_release_page,
         ])
         .build(tauri::generate_context!())

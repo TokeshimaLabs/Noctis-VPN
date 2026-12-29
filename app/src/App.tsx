@@ -43,6 +43,7 @@ import {
   getBootstrapState,
   importConfigs,
   importEncryptedBackup,
+  installAllUsers,
   installAppUpdate,
   listProcesses,
   openReleasePage,
@@ -144,6 +145,8 @@ export default function App() {
     xrayPinnedVersion: 'v26.11.9',
     xrayIsCustom: false,
     isPortable: false,
+    isProtectedInstall: false,
+    roamingConfigExists: false,
     isElevated: false,
     dataDir: '%APPDATA%\\Noctis',
     startupWarning: null,
@@ -256,6 +259,8 @@ export default function App() {
 
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [installingUpdate, setInstallingUpdate] = useState(false)
+  const [installAllUsersOpen, setInstallAllUsersOpen] = useState(false)
+  const [installingAllUsers, setInstallingAllUsers] = useState(false)
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null)
   const [updateOpen, setUpdateOpen] = useState(false)
   const autoCheckedUpdatesRef = useRef(false)
@@ -558,6 +563,7 @@ export default function App() {
         taskDeleteOpen ||
         diagOpen ||
         updateOpen ||
+        installAllUsersOpen ||
         qrModalOpen ||
         backupOpen ||
         confirmDialog !== null
@@ -596,6 +602,7 @@ export default function App() {
     taskDeleteOpen,
     diagOpen,
     updateOpen,
+    installAllUsersOpen,
     qrModalOpen,
     backupOpen,
     confirmDialog,
@@ -1010,7 +1017,7 @@ export default function App() {
   }
 
   async function handleInstallUpdate() {
-    if (installingUpdate) return
+    if (installingUpdate || installingAllUsers) return
     setInstallingUpdate(true)
     setUpdateProgressStore(null)
     setBannerError(null)
@@ -1022,6 +1029,27 @@ export default function App() {
       setBannerError(extractErr(err))
     } finally {
       setInstallingUpdate(false)
+      setUpdateProgressStore(null)
+    }
+  }
+
+  async function handleInstallAllUsers() {
+    if (installingAllUsers || installingUpdate) return
+    setInstallingAllUsers(true)
+    setUpdateProgressStore(null)
+    setBannerError(null)
+    try {
+      await flushDirtyPrefs()
+      const started = await installAllUsers()
+      if (!started) {
+        setInstallAllUsersOpen(false)
+        setStatusMessage('Установка для всех пользователей отменена (запрос UAC отклонён).')
+      }
+    } catch (err) {
+      setInstallAllUsersOpen(false)
+      setBannerError(extractErr(err))
+    } finally {
+      setInstallingAllUsers(false)
       setUpdateProgressStore(null)
     }
   }
@@ -2285,6 +2313,7 @@ export default function App() {
             xrayUpdateNotice={xrayUpdateNotice}
             checkingUpdate={checkingUpdate}
             installingUpdate={installingUpdate}
+            installingAllUsers={installingAllUsers}
             resettingNetwork={resettingNetwork}
             updateResult={updateResult}
             onUpdatePrefs={updatePrefs}
@@ -2325,6 +2354,7 @@ export default function App() {
               setUacOpen(true)
             }}
             onCheckUpdates={() => void handleCheckUpdates()}
+            onOpenInstallAllUsers={() => setInstallAllUsersOpen(true)}
             onOpenBackup={handleOpenBackupDialog}
           />
         ) : null}
@@ -2377,6 +2407,10 @@ export default function App() {
         onUpdateOpenChange={setUpdateOpen}
         onOpenReleasePage={(url) => void handleOpenReleasePage(url)}
         onInstallUpdate={() => void handleInstallUpdate()}
+        installAllUsersOpen={installAllUsersOpen}
+        installingAllUsers={installingAllUsers}
+        onInstallAllUsersOpenChange={setInstallAllUsersOpen}
+        onConfirmInstallAllUsers={() => void handleInstallAllUsers()}
         importOpen={importOpen}
         importText={importText}
         importFeedback={importFeedback}

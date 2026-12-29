@@ -455,6 +455,15 @@ pub struct Store {
     dpapi_cache: Arc<Mutex<HashMap<[u8; 32], String>>>,
 }
 
+/// Resolves the standard per-user roaming data directory (`%APPDATA%\Noctis`).
+pub fn default_roaming_data_dir() -> Result<PathBuf, String> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .ok_or_else(|| "cannot resolve user config directory".to_string())?;
+    Ok(base.join("Noctis"))
+}
+
 impl Store {
     /// Detects Portable mode via a sibling `portable` marker next to the executable;
     /// otherwise resolves to `%APPDATA%\Noctis`.
@@ -477,12 +486,8 @@ impl Store {
             }
         }
 
-        let base = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .ok_or_else(|| "cannot resolve user config directory".to_string())?;
         Ok(Self {
-            data_dir: base.join("Noctis"),
+            data_dir: default_roaming_data_dir()?,
             portable: false,
             dpapi_cache: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -492,7 +497,6 @@ impl Store {
         fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())
     }
 
-    #[cfg(test)]
     pub fn new_at(data_dir: PathBuf, portable: bool) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
         Ok(Self {
@@ -688,6 +692,108 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+/// Tracks a Portable -> Installer (`%APPDATA%\Noctis`) migration so cancelling UAC can cleanly
+/// restore any pre-existing roaming settings and remove newly written files.
+pub struct PortableMigrationGuard {
+    roaming_dir: PathBuf,
+    backup_path: Option<PathBuf>,
+    copied_geo_files: Vec<PathBuf>,
+}
+
+impl PortableMigrationGuard {
+    pub fn backup_file(&self) -> Option<&Path> {
+        self.backup_path.as_deref()
+    }
+
+    /// Reverts the migration when UAC is cancelled or the installer fails to launch.
+    pub fn rollback(self) {
+        if crate::system::autostart::has_reparse_point_in_data_dir(&self.roaming_dir) {
+            return;
+        }
+        let settings_dst = self.roaming_dir.join("settings.json");
+        if let Some(bak) = self.backup_path {
+            let _ = fs::rename(&bak, &settings_dst);
+        } else {
+            let _ = fs::remove_file(&settings_dst);
+        }
+        for p in self.copied_geo_files {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Copies current Portable settings into `roaming_dir` (`%APPDATA%\Noctis`) with Windows DPAPI
+/// encryption, backing up any pre-existing `settings.json` first, and migrates custom geo files
+/// if the destination doesn't already have them.
+pub fn migrate_portable_data_to_roaming(
+    settings: &NoctisSettings,
+    portable_data_dir: &Path,
+    roaming_dir: &Path,
+) -> Result<PortableMigrationGuard, String> {
+    if crate::system::autostart::has_reparse_point_in_data_dir(roaming_dir) {
+        return Err(
+            "Перенос настроек заблокирован: в папке %APPDATA%\\Noctis обнаружена символьная ссылка или NTFS junction."
+                .to_string(),
+        );
+    }
+    fs::create_dir_all(roaming_dir)
+        .map_err(|e| format!("Не удалось создать папку %APPDATA%\\Noctis: {e}"))?;
+
+    let existing_settings = roaming_dir.join("settings.json");
+    let backup_path = if existing_settings.exists() {
+        let raw = fs::read(&existing_settings)
+            .map_err(|e| format!("Не удалось прочитать существующий settings.json: {e}"))?;
+        let ts = crate::system::now_unix_secs();
+        let bak_name = format!("settings.json.pre-migrate-{ts}.bak");
+        let bak_path = crate::system::write_file_atomic_checked(roaming_dir, &bak_name, &raw)?;
+        Some(bak_path)
+    } else {
+        None
+    };
+
+    let target_store = Store::new_at(roaming_dir.to_path_buf(), false)?;
+    if let Err(err) = target_store.save(settings) {
+        if let Some(ref bak) = backup_path {
+            let _ = fs::remove_file(bak);
+        }
+        return Err(format!(
+            "Не удалось сохранить настройки в %APPDATA%\\Noctis: {err}"
+        ));
+    }
+
+    let mut copied_geo_files = Vec::new();
+    let src_geo = portable_data_dir.join("geo");
+    let dst_geo = roaming_dir.join("geo");
+    if src_geo.exists()
+        && !crate::system::autostart::has_reparse_point_in_ancestors(&src_geo)
+        && !crate::system::autostart::has_reparse_point_in_ancestors(&dst_geo)
+        && fs::create_dir_all(&dst_geo).is_ok()
+    {
+        for name in ["geoip.dat", "geosite.dat", ".geo-meta.json"] {
+            let src = src_geo.join(name);
+            let dst = dst_geo.join(name);
+            if src.exists()
+                && !dst.exists()
+                && !crate::system::autostart::has_reparse_point_in_ancestors(&src)
+            {
+                if let Ok(bytes) = fs::read(&src) {
+                    if let Ok(written) =
+                        crate::system::write_file_atomic_checked(&dst_geo, name, &bytes)
+                    {
+                        copied_geo_files.push(written);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PortableMigrationGuard {
+        roaming_dir: roaming_dir.to_path_buf(),
+        backup_path,
+        copied_geo_files,
+    })
 }
 
 fn has_unencrypted_secrets(settings: &NoctisSettings) -> bool {
@@ -1363,5 +1469,65 @@ mod tests {
         assert!(prefs.lan_user.is_empty());
         assert!(prefs.lan_pass.is_empty());
         assert!(prefs.validate().is_ok());
+    }
+
+    #[test]
+    fn migrates_portable_settings_to_roaming_with_dpapi_backup_and_rollback() {
+        let base = std::env::temp_dir().join(format!(
+            "noctis_migrate_test_{}_{}",
+            std::process::id(),
+            crate::system::random_hex_128()
+        ));
+        let portable_dir = base.join("portable_data");
+        let roaming_dir = base.join("roaming");
+        fs::create_dir_all(portable_dir.join("geo")).unwrap();
+        fs::create_dir_all(&roaming_dir).unwrap();
+        fs::write(portable_dir.join("geo").join("geoip.dat"), b"geo-bytes").unwrap();
+        fs::write(roaming_dir.join("settings.json"), r#"{"old":"config"}"#).unwrap();
+
+        let mut s = NoctisSettings::default();
+        s.prefs.lan_user = "migrated".to_string();
+        s.prefs.lan_pass = "SuperSecret123!".to_string();
+        s.subscriptions.push(Subscription {
+            id: "sub-1".to_string(),
+            name: "Sub".to_string(),
+            url: "https://panel.example.com/sub/secret-token".to_string(),
+            ..Default::default()
+        });
+
+        let guard = migrate_portable_data_to_roaming(&s, &portable_dir, &roaming_dir).unwrap();
+        assert!(guard.backup_file().is_some());
+        let raw_on_disk = fs::read_to_string(roaming_dir.join("settings.json")).unwrap();
+        assert!(
+            !raw_on_disk.contains("SuperSecret123!"),
+            "migrated roaming settings must be DPAPI-encrypted"
+        );
+        assert!(
+            !raw_on_disk.contains("secret-token"),
+            "migrated subscription URL must be DPAPI-encrypted"
+        );
+        assert_eq!(
+            fs::read(roaming_dir.join("geo").join("geoip.dat")).unwrap(),
+            b"geo-bytes"
+        );
+
+        let loaded = Store::new_at(roaming_dir.clone(), false)
+            .unwrap()
+            .load_with_recovery();
+        assert_eq!(loaded.settings.prefs.lan_pass, "SuperSecret123!");
+        assert_eq!(
+            loaded.settings.subscriptions[0].url,
+            "https://panel.example.com/sub/secret-token"
+        );
+
+        // Simulate UAC cancel -> rollback restores original roaming settings and removes copied geo.
+        guard.rollback();
+        assert_eq!(
+            fs::read_to_string(roaming_dir.join("settings.json")).unwrap(),
+            r#"{"old":"config"}"#
+        );
+        assert!(!roaming_dir.join("geo").join("geoip.dat").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -766,9 +766,10 @@ mod win {
         delete_scheduled_task(is_elevated, true)
     }
 
-    /// In Portable mode, verifies stored `HKCU\Run` path on startup and updates it if the folder moved.
-    pub fn sync_portable_autostart_on_startup(is_portable: bool, autostart_enabled: bool) {
-        if !is_portable || !autostart_enabled {
+    /// Verifies an existing `HKCU\Run` entry on startup and updates its path if the Portable
+    /// folder moved or the user migrated from Portable / Per-User to Program Files.
+    pub fn sync_portable_autostart_on_startup(_is_portable: bool, autostart_enabled: bool) {
+        if !autostart_enabled {
             return;
         }
         let Ok(quoted) = current_exe_quoted() else {

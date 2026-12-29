@@ -26,6 +26,8 @@ pub struct AppInfo {
     pub xray_pinned_version: String,
     pub xray_is_custom: bool,
     pub is_portable: bool,
+    pub is_protected_install: bool,
+    pub roaming_config_exists: bool,
     pub is_elevated: bool,
     pub data_dir: String,
     pub startup_warning: Option<String>,
@@ -206,6 +208,14 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
     // Never send plaintext LAN proxy passwords across the Rust -> WebView IPC boundary.
     ui_prefs.lan_pass.clear();
 
+    let is_protected_install = std::env::current_exe()
+        .map(|exe| crate::system::autostart::is_exe_in_protected_install_dir(&exe))
+        .unwrap_or(false);
+    let roaming_config_exists = state.store.is_portable()
+        && crate::store::default_roaming_data_dir()
+            .map(|dir| dir.join("settings.json").exists())
+            .unwrap_or(false);
+
     Ok(BootstrapState {
         info: AppInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -213,6 +223,8 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
             xray_pinned_version: XRAY_PINNED_VERSION.to_string(),
             xray_is_custom,
             is_portable: state.store.is_portable(),
+            is_protected_install,
+            roaming_config_exists,
             is_elevated: elevated,
             data_dir: state.store.data_dir().to_string_lossy().into_owned(),
             startup_warning: state.startup_warning.clone(),

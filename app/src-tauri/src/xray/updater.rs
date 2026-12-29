@@ -244,15 +244,6 @@ fn file_sha256_hex(path: &Path) -> Option<String> {
 }
 
 fn is_override_trustworthy(dir: &Path, data_dir: &Path, is_protected_install: bool) -> bool {
-    is_override_trustworthy_with_elevation(dir, data_dir, is_protected_install, is_elevated())
-}
-
-fn is_override_trustworthy_with_elevation(
-    dir: &Path,
-    data_dir: &Path,
-    is_protected_install: bool,
-    elevated: bool,
-) -> bool {
     let xray = dir.join("xray.exe");
     let wintun = dir.join("wintun.dll");
     if !xray.exists() || !wintun.exists() {
@@ -268,11 +259,9 @@ fn is_override_trustworthy_with_elevation(
         {
             return false;
         }
-    } else if elevated {
-        // Never load an unverified binary override from user-writable `%APPDATA%\Noctis\core`
-        // when running elevated (TUN mode) — require a DACL-protected Program Files install.
-        return false;
     } else if has_reparse_point_in_data_dir(data_dir) {
+        // Per-user / Portable installs already run noctis.exe from a user-writable folder;
+        // still block NTFS junctions/symlinks in data_dir even when running elevated (TUN).
         return false;
     }
     true
@@ -305,9 +294,12 @@ fn preflight_modify_xray_core_with_elevation(
             "Операция {action_genitive} ядра заблокирована: папка core-override имеет небезопасные права доступа или символьную ссылку."
         ));
     }
-    if !is_protected_install && elevated {
+    if !is_protected_install
+        && (has_reparse_point_in_data_dir(data_dir)
+            || (target_dir.exists() && has_reparse_point_in_ancestors(&target_dir)))
+    {
         return Err(format!(
-            "Операция {action_genitive} ядра от администратора заблокирована для пользовательской/портативной папки. Установите Noctis «для всех пользователей» (Program Files) либо выполните операцию без прав администратора."
+            "Операция {action_genitive} ядра заблокирована: в папке данных обнаружена символьная ссылка или NTFS junction."
         ));
     }
     Ok((target_dir, is_protected_install))
@@ -1061,14 +1053,6 @@ pub fn activate_staged_xray(
     data_dir: &Path,
     staged: &StagedXrayInstall,
 ) -> Result<PreviousXrayBackup, String> {
-    activate_staged_xray_with_elevation(data_dir, staged, is_elevated())
-}
-
-fn activate_staged_xray_with_elevation(
-    data_dir: &Path,
-    staged: &StagedXrayInstall,
-    elevated: bool,
-) -> Result<PreviousXrayBackup, String> {
     let _guard = XrayFsWriteGuard::acquire();
     if staged.is_protected_install
         && staged.target_dir.exists()
@@ -1080,9 +1064,12 @@ fn activate_staged_xray_with_elevation(
                 .to_string(),
         );
     }
-    if !staged.is_protected_install && elevated {
+    if !staged.is_protected_install
+        && (has_reparse_point_in_data_dir(data_dir)
+            || (staged.target_dir.exists() && has_reparse_point_in_ancestors(&staged.target_dir)))
+    {
         return Err(
-            "Активация ядра от администратора заблокирована для пользовательской/портативной папки."
+            "Активация ядра заблокирована: в папке данных обнаружена символьная ссылка или NTFS junction."
                 .to_string(),
         );
     }
@@ -1126,12 +1113,7 @@ fn activate_staged_xray_with_elevation(
         };
         let payload = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
         crate::system::write_file_atomic_checked(dir, XRAY_META_FILE, payload.as_bytes())?;
-        if !is_override_trustworthy_with_elevation(
-            dir,
-            data_dir,
-            staged.is_protected_install,
-            elevated,
-        ) {
+        if !is_override_trustworthy(dir, data_dir, staged.is_protected_install) {
             return Err(
                 "Установленное ядро не прошло проверку прав доступа (ACL/symlink) — выполнен откат."
                     .to_string(),
@@ -1173,12 +1155,8 @@ pub fn cleanup_xray_backup(backup: &PreviousXrayBackup) {
 
 /// Removes any custom Xray-core override so Noctis immediately returns to bundled `XRAY_PINNED_VERSION`.
 pub fn remove_xray_core_override(data_dir: &Path) -> Result<(), String> {
-    remove_xray_core_override_with_elevation(data_dir, is_elevated())
-}
-
-fn remove_xray_core_override_with_elevation(data_dir: &Path, elevated: bool) -> Result<(), String> {
     let _guard = XrayFsWriteGuard::acquire();
-    let (dir, _) = preflight_modify_xray_core_with_elevation(data_dir, "сброса", elevated)?;
+    let (dir, _) = preflight_modify_xray_core(data_dir, "сброса")?;
     for name in [
         "xray.exe",
         "wintun.dll",
@@ -1329,20 +1307,41 @@ mod tests {
             staging_dir: st1,
             is_protected_install: false,
         };
-        // Non-protected override under elevated (Admin) mode must be rejected cleanly.
-        assert!(activate_staged_xray_with_elevation(&root, &staged1, true).is_err());
-
-        // Non-elevated swap succeeds cleanly, writes per-file hashes, and cleans up backup.
-        let b1 = activate_staged_xray_with_elevation(&root, &staged1, false).unwrap();
+        // Per-user / Portable override activates cleanly (both normal and elevated TUN mode),
+        // writes per-file hashes, and persists across app updates when newer than pinned version.
+        assert!(preflight_modify_xray_core_with_elevation(&root, "обновления", true).is_ok());
+        let b1 = activate_staged_xray(&root, &staged1).unwrap();
         cleanup_xray_backup(&b1);
         assert_eq!(fs::read(core_dir.join("xray.exe")).unwrap(), b"xray-v1");
         assert_eq!(fs::read(core_dir.join("wintun.dll")).unwrap(), b"wintun-v1");
-        assert!(!is_override_trustworthy_with_elevation(
-            &core_dir, &root, false, true
-        ));
-        assert!(is_override_trustworthy_with_elevation(
-            &core_dir, &root, false, false
-        ));
+        assert!(is_override_trustworthy(&core_dir, &root, false));
+        let resolved = resolve_active_xray(&root).unwrap();
+        assert!(resolved.is_custom);
+        assert_eq!(resolved.version, "v26.12.22");
+
+        // Legacy v0.4.7 meta (without per-file xraySha256/wintunSha256) remains valid on upgrade,
+        // while an override older than or equal to bundled XRAY_PINNED_VERSION yields to bundled.
+        let legacy_meta = serde_json::json!({
+            "version": "v26.12.22",
+            "sha256": "a".repeat(64),
+            "updatedAt": 1_798_329_619u64
+        });
+        fs::write(core_dir.join(XRAY_META_FILE), legacy_meta.to_string()).unwrap();
+        let resolved_legacy = resolve_active_xray(&root).unwrap();
+        assert!(resolved_legacy.is_custom);
+        assert_eq!(resolved_legacy.version, "v26.12.22");
+
+        let older_meta = serde_json::json!({
+            "version": XRAY_PINNED_VERSION,
+            "sha256": "a".repeat(64),
+            "updatedAt": 1_798_329_619u64
+        });
+        fs::write(core_dir.join(XRAY_META_FILE), older_meta.to_string()).unwrap();
+        if resolve_bundled_xray_binary().is_ok() {
+            let resolved_bundled = resolve_active_xray(&root).unwrap();
+            assert!(!resolved_bundled.is_custom);
+            assert_eq!(resolved_bundled.version, XRAY_PINNED_VERSION);
+        }
 
         // Forced swap failure (missing staged wintun.dll) must roll back to v1 WITHOUT deadlocking.
         let st2 = core_dir.join(".staging-2");
@@ -1357,13 +1356,11 @@ mod tests {
             staging_dir: st2,
             is_protected_install: false,
         };
-        assert!(activate_staged_xray_with_elevation(&root, &staged2, false).is_err());
+        assert!(activate_staged_xray(&root, &staged2).is_err());
         assert_eq!(fs::read(core_dir.join("xray.exe")).unwrap(), b"xray-v1");
         assert_eq!(fs::read(core_dir.join("wintun.dll")).unwrap(), b"wintun-v1");
 
-        // Elevated removal of a non-protected override is blocked; non-elevated removal cleans everything.
-        assert!(remove_xray_core_override_with_elevation(&root, true).is_err());
-        remove_xray_core_override_with_elevation(&root, false).unwrap();
+        remove_xray_core_override(&root).unwrap();
         assert!(!core_dir.join("xray.exe").exists());
         assert!(!core_dir.join("wintun.dll").exists());
         assert!(!core_dir.join(XRAY_META_FILE).exists());

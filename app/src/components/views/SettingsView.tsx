@@ -1,4 +1,4 @@
-import { KeyRound, RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react'
+import { Download, KeyRound, RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react'
 import { SettingRow } from '@/components/SettingRow'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -32,6 +32,7 @@ interface SettingsViewProps {
   xrayUpdateNotice: string | null
   checkingUpdate: boolean
   installingUpdate: boolean
+  installingAllUsers: boolean
   resettingNetwork: boolean
   updateResult: UpdateCheckResult | null
   onUpdatePrefs: (updater: (prev: Preferences) => Preferences) => void
@@ -55,6 +56,7 @@ interface SettingsViewProps {
   onRevertMtu: () => void
   onRequestAdmin: () => void
   onCheckUpdates: () => void
+  onOpenInstallAllUsers: () => void
   onOpenBackup: () => void
 }
 
@@ -76,6 +78,7 @@ export function SettingsView({
   xrayUpdateNotice,
   checkingUpdate,
   installingUpdate,
+  installingAllUsers,
   resettingNetwork,
   updateResult,
   onUpdatePrefs,
@@ -99,6 +102,7 @@ export function SettingsView({
   onRevertMtu,
   onRequestAdmin,
   onCheckUpdates,
+  onOpenInstallAllUsers,
   onOpenBackup,
 }: SettingsViewProps) {
   return (
@@ -515,7 +519,7 @@ export function SettingsView({
               variant="outline"
               size="sm"
               className="w-full"
-              disabled={checkingUpdate || installingUpdate}
+              disabled={checkingUpdate || installingUpdate || installingAllUsers}
               onClick={onCheckUpdates}
             >
               <RefreshCw className={cn((checkingUpdate || installingUpdate) && 'animate-spin')} />
@@ -525,6 +529,36 @@ export function SettingsView({
                   ? 'Проверка…'
                   : 'Проверить обновления'}
             </Button>
+            {!appInfo.isProtectedInstall ? (
+              <div className="flex flex-col gap-2 rounded-lg border border-border bg-elevated p-3">
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <span className="text-xs font-medium text-foreground">
+                    {appInfo.isPortable
+                      ? 'Установить для всех пользователей'
+                      : 'Перенести в Program Files'}
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {appInfo.isPortable
+                      ? 'Установит Noctis в Program Files и перенесёт серверы, подписки и настройки с шифрованием DPAPI.'
+                      : 'Установит Noctis для всех пользователей (Program Files) для полной защиты в режиме TUN.'}
+                  </span>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="w-full"
+                  disabled={
+                    installingAllUsers ||
+                    installingUpdate ||
+                    (appInfo.isPortable && appInfo.readOnly)
+                  }
+                  onClick={onOpenInstallAllUsers}
+                >
+                  <Download />
+                  {installingAllUsers ? 'Установка…' : 'Установить для всех'}
+                </Button>
+              </div>
+            ) : null}
             {updateResult?.updateAvailable && updateResult.latestVersion ? (
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="text-muted-foreground">Статус обновлений</span>

@@ -800,6 +800,49 @@ mod win {
         Ok(true)
     }
 
+    /// Launches a verified NSIS installer with Administrator elevation via UAC (`ShellExecuteExW` `"runas"`).
+    /// Returns `Ok(true)` if UAC was approved and the installer started, `Ok(false)` if UAC was cancelled.
+    pub fn launch_installer_elevated(installer_path: &Path, args: &str) -> Result<bool, String> {
+        if autostart::has_reparse_point_in_ancestors(installer_path) {
+            return Err(
+                "Запуск установщика заблокирован: во временном пути обнаружена символьная ссылка."
+                    .to_string(),
+            );
+        }
+        let file_w = to_wide(&installer_path.to_string_lossy());
+        let verb_w = to_wide("runas");
+        let params_w = to_wide(args);
+        let dir_w = installer_path
+            .parent()
+            .map(|p| to_wide(&p.to_string_lossy()))
+            .unwrap_or_else(|| to_wide("."));
+
+        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb_w.as_ptr();
+        sei.lpFile = file_w.as_ptr();
+        sei.lpParameters = params_w.as_ptr();
+        sei.lpDirectory = dir_w.as_ptr();
+        sei.nShow = SW_SHOWNORMAL;
+
+        // SAFETY: pointers in `sei` outlive the synchronous `ShellExecuteExW` call.
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok == 0 {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_CANCELLED {
+                return Ok(false);
+            }
+            return Err(format!(
+                "Не удалось запустить установщик с правами администратора (код {code})."
+            ));
+        }
+        if !sei.hProcess.is_null() {
+            unsafe { CloseHandle(sei.hProcess) };
+        }
+        Ok(true)
+    }
+
     /// Waits up to `timeout_ms` for the non-elevated instance (`old_pid`) to release `single-instance` and exit.
     pub fn wait_for_handoff_pid(old_pid: u32, timeout_ms: u32) -> bool {
         // SAFETY: requesting only SYNCHRONIZE right to wait on process termination.
@@ -1016,6 +1059,10 @@ mod win {
         Ok(false)
     }
 
+    pub fn launch_installer_elevated(_installer_path: &Path, _args: &str) -> Result<bool, String> {
+        Err("Установка для всех пользователей поддерживается только в Windows.".to_string())
+    }
+
     pub fn wait_for_handoff_pid(_old_pid: u32, _timeout_ms: u32) -> bool {
         true
     }
@@ -1050,8 +1097,9 @@ mod win {
 
 pub use win::{
     copy_secret_to_clipboard, delete_file_checked, enable_system_proxy, flush_dns_cache,
-    force_reset_system_proxy, is_elevated, request_uac_relaunch, restore_system_proxy,
-    show_handoff_timeout_error, verify_elevated_file_handle, wait_for_handoff_pid, JobGuard,
+    force_reset_system_proxy, is_elevated, launch_installer_elevated, request_uac_relaunch,
+    restore_system_proxy, show_handoff_timeout_error, verify_elevated_file_handle,
+    wait_for_handoff_pid, JobGuard,
 };
 
 /// On startup, checks whether a `proxy-backup.json` was left behind by a previous crash

@@ -2,6 +2,17 @@
 
 All notable changes to Noctis are documented in this file.
 
+## [0.4.9] - 2026-12-29
+
+### Added
+- **One-click All-Users (`Program Files`) install & Portable config migration (`store/mod.rs`, `system/mod.rs`, `system/updater.rs`, `system/autostart.rs`, `commands/*`, `SettingsView.tsx`, `AppDialogs.tsx`, `App.tsx`):**
+  - Added an **«Установить для всех»** action in Settings for Portable and Per-User (`%LOCALAPPDATA%`) installations (hidden automatically once installed in DACL-protected `Program Files`).
+  - Downloads the official Windows NSIS installer via `latest.json` (using the active VPN proxy if connected) with full Ed25519 minisign signature verification, PE header and size validation, and CSPRNG temp file creation (`create_new`), then launches it elevated with `/AllUsers /P /R`.
+  - In Portable mode, automatically migrates servers, subscriptions, presets, and preferences into `%APPDATA%\Noctis\settings.json` encrypted with Windows DPAPI (plus custom geo files if absent), backs up any pre-existing roaming `settings.json` to `settings.json.pre-migrate-*.bak`, rolls back cleanly if UAC is cancelled without interrupting VPN, and updates stale `HKCU\Run\Noctis` autostart paths on first launch from `Program Files`.
+
+### Fixed
+- **Preserved updated Xray-core override across Noctis updates in elevated TUN mode (`xray/updater.rs`):** removed the overly strict blanket ban on `%APPDATA%\Noctis\core` / `.\data\core` overrides when running elevated on Per-User and Portable installs (while keeping NTFS junction/symlink checks, per-file SHA-256 verification, legacy `v0.4.7` metadata compatibility, and strict Admin-DACL `core-override` isolation on `Program Files` installs). User-updated Xray-core versions (e.g. `v26.12.22`) now stay active across Noctis updates and automatically switch to a newer bundled core if a future Noctis release ships one.
+
 ## [0.4.8] - 2026-12-28
 
 ### Fixed

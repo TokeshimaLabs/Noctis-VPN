@@ -92,6 +92,11 @@ export interface AppDialogsProps {
   onOpenReleasePage: (url: string) => void
   onInstallUpdate: () => void
 
+  installAllUsersOpen: boolean
+  installingAllUsers: boolean
+  onInstallAllUsersOpenChange: (open: boolean) => void
+  onConfirmInstallAllUsers: () => void
+
   importOpen: boolean
   importText: string
   importFeedback: string | null
@@ -495,6 +500,63 @@ export function AppDialogs(props: AppDialogsProps) {
                 {props.installingUpdate ? 'Установка…' : 'Установить обновление'}
               </Button>
             ) : null}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Install All Users (Program Files) Dialog */}
+      <Dialog
+        open={props.installAllUsersOpen}
+        onOpenChange={(open) => {
+          if (!open && props.installingAllUsers) return
+          props.onInstallAllUsersOpenChange(open)
+        }}
+      >
+        <DialogContent disableClose={props.installingAllUsers}>
+          <DialogHeader>
+            <DialogTitle>
+              {appInfo.isPortable
+                ? 'Установить Noctis для всех пользователей?'
+                : 'Перенести Noctis в Program Files?'}
+            </DialogTitle>
+            <DialogDescription>
+              {appInfo.isPortable
+                ? 'Noctis загрузит официальный установщик с проверкой подписи Ed25519, перенесёт ваши серверы, подписки и настройки в %APPDATA%\\Noctis с шифрованием Windows DPAPI и установится в Program Files.'
+                : 'Noctis загрузит официальный установщик с проверкой подписи Ed25519 и установится в Program Files для всех пользователей. Все ваши серверы, подписки и настройки в %APPDATA%\\Noctis сохранятся.'}
+            </DialogDescription>
+          </DialogHeader>
+
+          {appInfo.isPortable && appInfo.roamingConfigExists ? (
+            <div className="flex items-start gap-2 rounded-lg border border-[var(--warn-border)] bg-elevated p-2.5 text-xs text-muted-foreground">
+              <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warn" />
+              <span>
+                В %APPDATA%\Noctis уже найден settings.json — перед переносом будет создана его
+                резервная копия (settings.json.pre-migrate-*.bak). При отмене UAC исходный файл
+                вернётся обратно.
+              </span>
+            </div>
+          ) : null}
+
+          <p className="text-xs text-muted-foreground">
+            {appInfo.isPortable
+              ? 'Потребуется подтвердить запрос UAC. После установки откроется новая версия из Program Files, а исходную папку Portable можно будет удалить вручную.'
+              : 'Потребуется подтвердить запрос UAC. После установки приложение автоматически запустится из Program Files.'}
+          </p>
+
+          {props.installingAllUsers ? <UpdateProgressSection /> : null}
+
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="outline"
+              disabled={props.installingAllUsers}
+              onClick={() => props.onInstallAllUsersOpenChange(false)}
+            >
+              Отмена
+            </Button>
+            <Button disabled={props.installingAllUsers} onClick={props.onConfirmInstallAllUsers}>
+              <Download />
+              {props.installingAllUsers ? 'Установка…' : 'Установить'}
+            </Button>
           </div>
         </DialogContent>
       </Dialog>
