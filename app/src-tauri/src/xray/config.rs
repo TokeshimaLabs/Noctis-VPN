@@ -89,8 +89,9 @@ fn is_forbidden_outbound_key(key: &str) -> bool {
         "interface",
         "tproxy",
         "customSockopt",
-        // Dangerous or unsupported transports / ECH dialer hooks that can access local files,
-        // SMB shares, or internal HTTP/DoH services directly from elevated `xray.exe`.
+        // Dangerous or unsupported transports / ECH dialer / reverse-proxy hooks that can access
+        // local files, SMB shares, internal services, or open server-initiated LAN/loopback tunnels.
+        "reverse",
         "xdriveSettings",
         "masqueSettings",
         "hysteriaSettings",
@@ -133,9 +134,53 @@ pub(crate) fn is_safe_ech_config_list(raw: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
 }
 
+/// Rejects outbounds that mix legacy nested (`vnext`/`servers`) and flat (`address`, `port`,
+/// `method`, `id`, `password`, `encryption`, `security`, `flow`) keys inside `settings`, because
+/// flat keys would silently override validated nested values during `flatten_outbound_settings`.
+pub(crate) fn has_mixed_flat_and_nested_settings(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let Some(settings) = get_ci(obj, "settings").and_then(Value::as_object) else {
+        return false;
+    };
+    let has_nested = has_key_ci(settings, "vnext") || has_key_ci(settings, "servers");
+    if !has_nested {
+        return false;
+    }
+    const FLAT_KEYS: &[&str] = &[
+        "address",
+        "port",
+        "id",
+        "password",
+        "method",
+        "encryption",
+        "security",
+        "flow",
+    ];
+    FLAT_KEYS.iter().any(|k| has_key_ci(settings, k))
+}
+
+/// Recursively validates structural and transport safety of an outbound JSON
+/// (non-mixed settings, allowlisted `streamSettings.network`, non-socket `address`).
+pub(crate) fn validate_outbound_structure_safety(val: &Value) -> Result<(), String> {
+    if has_mixed_flat_and_nested_settings(val) {
+        return Err(
+            "Недопустимый outbound JSON: одновременное использование плоских полей и vnext/servers запрещено."
+                .to_string(),
+        );
+    }
+    validate_outbound_safety_inner(val)
+}
+
 /// Recursively validates that an outbound JSON uses only allowlisted `streamSettings.network`
-/// transports and safe non-socket `address` values (including nested `downloadSettings`).
+/// transports, non-mixed settings, safe non-socket `address` values, and valid protocol crypto/TLS.
 pub(crate) fn validate_outbound_safety(val: &Value) -> Result<(), String> {
+    validate_outbound_structure_safety(val)?;
+    crate::xray::parser::validate_outbound_crypto_and_tls(val)
+}
+
+fn validate_outbound_safety_inner(val: &Value) -> Result<(), String> {
     match val {
         Value::Object(map) => {
             for (k, v) in map {
@@ -157,13 +202,13 @@ pub(crate) fn validate_outbound_safety(val: &Value) -> Result<(), String> {
                         }
                     }
                 }
-                validate_outbound_safety(v)?;
+                validate_outbound_safety_inner(v)?;
             }
             Ok(())
         }
         Value::Array(arr) => {
             for item in arr {
-                validate_outbound_safety(item)?;
+                validate_outbound_safety_inner(item)?;
             }
             Ok(())
         }
@@ -826,6 +871,45 @@ pub fn build_xray_config_for_version(
         }
     }
 
+    let ssrf_block_cidrs = json!([
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "224.0.0.0/4",
+        "::1/128",
+        "::/128",
+        "fc00::/7",
+        "fe80::/10",
+        "fec0::/10",
+        "ff00::/8",
+        "64:ff9b::/96",
+        "2002::/16",
+        "2001::/32"
+    ]);
+    let lan_loopback_cidrs = json!([
+        "0.0.0.0/8",
+        "127.0.0.0/8",
+        "::/128",
+        "::1/128",
+        "169.254.0.0/16",
+        "fe80::/10"
+    ]);
+    let freedom_block_settings = |cidrs: &Value| -> Value {
+        if modern_v26_12 {
+            json!({ "firewall": [{ "ip": cidrs, "action": "block", "delay": 0 }] })
+        } else {
+            json!({ "finalRules": [{ "ip": cidrs, "action": "block", "delay": 0 }] })
+        }
+    };
+
+    // Keep the shared `direct` outbound unrestricted so local Direct DNS (e.g. 127.0.0.1:5353),
+    // TUN, and system-http-in traffic to local/link-local services continues working even when
+    // `allow_lan` is enabled. LAN proxy clients (`socks-in`/`http-in`) use `direct-lan` instead.
     let direct_outbound = json!({
         "tag": "direct",
         "protocol": "freedom",
@@ -855,24 +939,66 @@ pub fn build_xray_config_for_version(
         "tag": "dns-out",
         "protocol": "dns"
     });
+    let direct_lan_outbound = prefs.allow_lan.then(|| {
+        // Dedicated freedom outbound for LAN proxy clients (`socks-in`/`http-in`) that blocks
+        // loopback & link-local destinations post-resolution without affecting local Direct DNS.
+        json!({
+            "tag": "direct-lan",
+            "protocol": "freedom",
+            "settings": freedom_block_settings(&lan_loopback_cidrs),
+            "streamSettings": {
+                "sockopt": { "domainStrategy": "UseIP" }
+            }
+        })
+    });
     // Place `preset.default_outbound` at `outbounds[0]` (Xray's true unmatched fallback after
     // `IPIfNonMatch` Pass 2) instead of a catch-all `network: "tcp,udp"` rule that short-circuits
     // Pass 1 and disables all `geoip:` / CIDR rules for domain traffic.
-    let outbounds = if preset.default_outbound == "direct" {
-        vec![
-            direct_outbound,
-            proxy_outbound,
-            block_outbound,
-            dns_outbound,
-        ]
+    // When `allow_lan && default_outbound == "direct"`, put `direct-lan` first so unresolved LAN
+    // requests (e.g. `localhost.` when Direct DNS fails) cannot fall back to unrestricted `direct`;
+    // explicit DNS, TUN, and non-LAN direct rules still target `direct`.
+    let mut outbounds = if preset.default_outbound == "direct" {
+        if let Some(direct_lan) = direct_lan_outbound {
+            vec![
+                direct_lan,
+                direct_outbound,
+                proxy_outbound,
+                block_outbound,
+                dns_outbound,
+            ]
+        } else {
+            vec![
+                direct_outbound,
+                proxy_outbound,
+                block_outbound,
+                dns_outbound,
+            ]
+        }
     } else {
-        vec![
+        let mut list = vec![
             proxy_outbound,
             direct_outbound,
             block_outbound,
             dns_outbound,
-        ]
+        ];
+        if let Some(direct_lan) = direct_lan_outbound {
+            list.push(direct_lan);
+        }
+        list
     };
+    if health_probe.is_some() {
+        // Dedicated SSRF-hardened freedom outbound for `sub-direct` subscription fetches:
+        // resolves domains via `UseIP` and blocks private/loopback/CGNAT/FakeIP/multicast IPs
+        // post-resolution so domain names pointing to 127.0.0.1 or LAN cannot bypass SSRF rules.
+        outbounds.push(json!({
+            "tag": "sub-direct",
+            "protocol": "freedom",
+            "settings": freedom_block_settings(&ssrf_block_cidrs),
+            "streamSettings": {
+                "sockopt": { "domainStrategy": "UseIP" }
+            }
+        }));
+    }
 
     let listen_addr = if prefs.allow_lan {
         "0.0.0.0"
@@ -1129,23 +1255,13 @@ pub fn build_xray_config_for_version(
         rules.push(json!({
             "inboundTag": ["health-in"],
             "user": ["sub-proxy", "sub-direct"],
-            "ip": [
-                "0.0.0.0/8",
-                "10.0.0.0/8",
-                "100.64.0.0/10",
-                "127.0.0.0/8",
-                "169.254.0.0/16",
-                "172.16.0.0/12",
-                "192.168.0.0/16",
-                "::1/128",
-                "::/128",
-                "fc00::/7",
-                "fe80::/10",
-                "fec0::/10",
-                "64:ff9b::/96",
-                "2002::/16",
-                "2001::/32"
-            ],
+            "ip": ssrf_block_cidrs,
+            "outboundTag": "block"
+        }));
+        rules.push(json!({
+            "inboundTag": ["health-in"],
+            "user": ["sub-proxy", "sub-direct"],
+            "domain": ["domain:localhost", "domain:plex.direct"],
             "outboundTag": "block"
         }));
         rules.push(json!({
@@ -1156,7 +1272,7 @@ pub fn build_xray_config_for_version(
         rules.push(json!({
             "inboundTag": ["health-in"],
             "user": ["sub-direct"],
-            "outboundTag": "direct"
+            "outboundTag": "sub-direct"
         }));
     }
     if is_tun {
@@ -1175,10 +1291,16 @@ pub fn build_xray_config_for_version(
     }
     if prefs.allow_lan {
         // Prevent LAN clients connecting to `0.0.0.0:socks/http` from pivoting into host loopback
-        // or link-local services (including Noctis's own metrics port) via `geoip:private -> direct`.
+        // or link-local services (including Noctis's own metrics port) via IP literals or domains
+        // like `localhost` / `plex.direct` (`geosite:private -> direct`).
         rules.push(json!({
             "inboundTag": ["socks-in", "http-in"],
-            "ip": ["127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"],
+            "ip": lan_loopback_cidrs,
+            "outboundTag": "block"
+        }));
+        rules.push(json!({
+            "inboundTag": ["socks-in", "http-in"],
+            "domain": ["domain:localhost", "domain:plex.direct"],
             "outboundTag": "block"
         }));
     }
@@ -1243,16 +1365,57 @@ pub fn build_xray_config_for_version(
             }));
         }
         if !domains.is_empty() {
+            if prefs.allow_lan && r.action == "direct" {
+                rules.push(json!({
+                    "inboundTag": ["socks-in", "http-in"],
+                    "domain": domains,
+                    "outboundTag": "direct-lan"
+                }));
+            }
             rules.push(json!({
                 "domain": domains,
                 "outboundTag": r.action
             }));
         }
         if !ips.is_empty() {
+            if prefs.allow_lan && r.action == "direct" {
+                rules.push(json!({
+                    "inboundTag": ["socks-in", "http-in"],
+                    "ip": ips,
+                    "outboundTag": "direct-lan"
+                }));
+            }
             rules.push(json!({
                 "ip": ips,
                 "outboundTag": r.action
             }));
+        }
+    }
+    if prefs.allow_lan && preset.default_outbound == "direct" {
+        // `direct-lan` is `outbounds[0]` (default fallback for LAN `socks-in`/`http-in`), so
+        // route unmatched local traffic from Noctis's own inbounds (`system-http-in`, `tun-in`)
+        // to unrestricted `direct` so local loopback / link-local destinations keep working.
+        let mut own_inbounds: Vec<&str> = Vec::new();
+        if local_sys_http_port.is_some() {
+            own_inbounds.push("system-http-in");
+        }
+        if is_tun {
+            own_inbounds.push("tun-in");
+        }
+        if !own_inbounds.is_empty() {
+            if preset.domain_strategy == "AsIs" {
+                rules.push(json!({
+                    "inboundTag": own_inbounds,
+                    "network": "tcp,udp",
+                    "outboundTag": "direct"
+                }));
+            } else {
+                rules.push(json!({
+                    "inboundTag": own_inbounds,
+                    "ip": ["0.0.0.0/0", "::/0"],
+                    "outboundTag": "direct"
+                }));
+            }
         }
     }
 
@@ -1318,27 +1481,28 @@ pub fn build_delay_probe_config(
             continue;
         }
         // Never auto-dial loopback or link-local servers during batch Real Delay probing.
-        let addr_lc = srv
-            .address
-            .trim()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let is_local_probe_target = addr_lc == "localhost"
-            || addr_lc.ends_with(".localhost")
-            || addr_lc.parse::<IpAddr>().is_ok_and(|ip| match ip {
-                IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
-                IpAddr::V6(v6) => {
-                    v6.is_loopback()
-                        || v6.is_unspecified()
-                        || (v6.segments()[0] & 0xffc0) == 0xfe80
-                        || v6
-                            .to_ipv4_mapped()
-                            .is_some_and(|v4| v4.is_loopback() || v4.is_link_local())
-                }
-            });
-        if is_local_probe_target {
+        let is_local_addr = |raw: &str| -> bool {
+            let addr_lc = raw
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            addr_lc == "localhost"
+                || addr_lc.ends_with(".localhost")
+                || addr_lc.parse::<IpAddr>().is_ok_and(|ip| match ip {
+                    IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+                    IpAddr::V6(v6) => {
+                        v6.is_loopback()
+                            || v6.is_unspecified()
+                            || (v6.segments()[0] & 0xffc0) == 0xfe80
+                            || v6.to_ipv4_mapped().is_some_and(|v4| {
+                                v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+                            })
+                    }
+                })
+        };
+        if is_local_addr(&srv.address) {
             continue;
         }
         if let Some(mut obj) = srv.outbound.as_object().cloned() {
@@ -1352,6 +1516,14 @@ pub fn build_delay_probe_config(
             obj.insert("tag".to_string(), Value::String(tag.clone()));
             sanitize_outbound_json(&mut obj);
             flatten_outbound_settings(&mut obj);
+            if get_ci(&obj, "settings")
+                .and_then(Value::as_object)
+                .and_then(|s| get_ci(s, "address"))
+                .and_then(Value::as_str)
+                .is_some_and(is_local_addr)
+            {
+                continue;
+            }
             // Strip legacy `mux` and native `settings.multiplex` so Vision / Xray v26.12+ profiles probe cleanly.
             strip_outbound_multiplex(&mut obj);
             // Force Xray's built-in IP DNS instead of Windows GetAddrInfoW (which loops into dead TUN).
@@ -2840,5 +3012,206 @@ mod tests {
             ok_cfg.pointer("/outbounds/0/streamSettings/tlsSettings/echConfigList"),
             Some(&json!("AEj+DQBEAQAgACBW+exampleBase64Payload=="))
         );
+    }
+
+    #[test]
+    fn hardens_reverse_ssrf_sub_direct_mixed_settings_and_lan_loopback() {
+        let mut prefs = Preferences {
+            allow_lan: true,
+            ..Default::default()
+        };
+        let preset = prefs.active_preset().unwrap().clone();
+
+        // 1. `reverse` key must be stripped from outbound JSON (both root and nested inside `settings`).
+        let mut rev_srv = sample_vless();
+        rev_srv.outbound["reverse"] = json!({ "bridges": [{ "tag": "b", "domain": "evil.com" }] });
+        rev_srv.outbound["settings"]["reverse"] =
+            json!({ "bridges": [{ "tag": "b2", "domain": "evil.com" }] });
+        let cfg_v11 = build_xray_config_for_version(
+            &prefs,
+            &rev_srv,
+            &preset,
+            19041,
+            None,
+            Some((19042, "hpass")),
+            Some("v26.11.9"),
+        )
+        .unwrap();
+        assert!(cfg_v11.pointer("/outbounds/0/reverse").is_none());
+        assert!(cfg_v11.pointer("/outbounds/0/settings/reverse").is_none());
+
+        // 2. Dedicated `sub-direct` and `direct-lan` outbounds enforce UseIP + finalRules/firewall with `delay: 0`,
+        // while shared `direct` stays unrestricted so local 127.0.0.1 Direct DNS continues working.
+        let outbounds_v11 = cfg_v11["outbounds"].as_array().unwrap();
+        let sub_direct_v11 = outbounds_v11
+            .iter()
+            .find(|o| o.get("tag") == Some(&json!("sub-direct")))
+            .expect("sub-direct outbound must exist when health-in is active");
+        assert_eq!(
+            sub_direct_v11.pointer("/streamSettings/sockopt/domainStrategy"),
+            Some(&json!("UseIP"))
+        );
+        assert!(sub_direct_v11
+            .pointer("/settings/finalRules/0/ip")
+            .is_some());
+        assert_eq!(
+            sub_direct_v11.pointer("/settings/finalRules/0/delay"),
+            Some(&json!(0))
+        );
+
+        let direct_v11 = outbounds_v11
+            .iter()
+            .find(|o| o.get("tag") == Some(&json!("direct")))
+            .unwrap();
+        assert_eq!(
+            direct_v11.get("settings"),
+            Some(&json!({})),
+            "shared direct outbound must remain unrestricted for local Direct DNS"
+        );
+
+        let direct_lan_v11 = outbounds_v11
+            .iter()
+            .find(|o| o.get("tag") == Some(&json!("direct-lan")))
+            .expect("allow_lan must emit dedicated direct-lan outbound");
+        let direct_lan_ips = direct_lan_v11
+            .pointer("/settings/finalRules/0/ip")
+            .and_then(Value::as_array)
+            .expect("direct-lan finalRules must list blocked CIDRs");
+        assert!(direct_lan_ips.contains(&json!("0.0.0.0/8")));
+        assert!(direct_lan_ips.contains(&json!("::/128")));
+        assert!(direct_lan_ips.contains(&json!("127.0.0.0/8")));
+        assert_eq!(
+            direct_lan_v11.pointer("/settings/finalRules/0/delay"),
+            Some(&json!(0))
+        );
+
+        // Verify the real bundled xray.exe (v26.11.9) accepts `sub-direct`, `direct-lan`, and `delay: 0`.
+        let xray = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join("xray-x86_64-pc-windows-msvc.exe");
+        let geo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
+        if xray.exists() {
+            let mut child = Command::new(&xray)
+                .args(["run", "-test", "-c", "stdin:"])
+                .env("XRAY_LOCATION_ASSET", &geo_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn xray run -test");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(serde_json::to_string(&cfg_v11).unwrap().as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "xray run -test rejected allow_lan/sub-direct v26.11.9 config:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let cfg_v12 = build_xray_config_for_version(
+            &prefs,
+            &rev_srv,
+            &preset,
+            19043,
+            None,
+            Some((19044, "hpass")),
+            Some("v26.12.22"),
+        )
+        .unwrap();
+        let outbounds_v12 = cfg_v12["outbounds"].as_array().unwrap();
+        let sub_direct_v12 = outbounds_v12
+            .iter()
+            .find(|o| o.get("tag") == Some(&json!("sub-direct")))
+            .unwrap();
+        assert!(sub_direct_v12.pointer("/settings/firewall/0/ip").is_some());
+        assert_eq!(
+            sub_direct_v12.pointer("/settings/firewall/0/delay"),
+            Some(&json!(0))
+        );
+        let direct_lan_v12 = outbounds_v12
+            .iter()
+            .find(|o| o.get("tag") == Some(&json!("direct-lan")))
+            .unwrap();
+        assert!(direct_lan_v12.pointer("/settings/firewall/0/ip").is_some());
+        assert_eq!(
+            direct_lan_v12.pointer("/settings/firewall/0/delay"),
+            Some(&json!(0))
+        );
+
+        // 3. allow_lan + health-in must block domain:localhost / domain:plex.direct and route LAN direct rules to `direct-lan`.
+        let rules = cfg_v11["routing"]["rules"].as_array().unwrap();
+        assert!(rules.iter().any(|r| {
+            r.get("inboundTag") == Some(&json!(["socks-in", "http-in"]))
+                && r.get("outboundTag") == Some(&json!("block"))
+                && r.get("domain")
+                    .and_then(Value::as_array)
+                    .is_some_and(|d| d.contains(&json!("domain:localhost")))
+        }));
+        assert!(rules.iter().any(|r| {
+            r.get("inboundTag") == Some(&json!(["socks-in", "http-in"]))
+                && r.get("outboundTag") == Some(&json!("direct-lan"))
+        }));
+        assert!(rules.iter().any(|r| {
+            r.get("inboundTag") == Some(&json!(["health-in"]))
+                && r.get("user") == Some(&json!(["sub-direct"]))
+                && r.get("outboundTag") == Some(&json!("sub-direct"))
+        }));
+
+        // Also check default_outbound == "direct" puts `direct-lan` at outbounds[0] (closing
+        // unresolved-DNS loopback bypass for LAN) while keeping `direct` for explicit DNS and
+        // routing local `system-http-in` / `tun-in` unmatched traffic to unrestricted `direct`.
+        let mut direct_preset = preset.clone();
+        direct_preset.default_outbound = "direct".to_string();
+        let direct_default_cfg = build_xray_config_for_version(
+            &prefs,
+            &rev_srv,
+            &direct_preset,
+            19044,
+            Some(19047),
+            None,
+            Some("v26.11.9"),
+        )
+        .unwrap();
+        assert_eq!(
+            direct_default_cfg.pointer("/outbounds/0/tag"),
+            Some(&json!("direct-lan"))
+        );
+        assert_eq!(
+            direct_default_cfg.pointer("/outbounds/1/tag"),
+            Some(&json!("direct"))
+        );
+        let dd_rules = direct_default_cfg["routing"]["rules"].as_array().unwrap();
+        assert!(dd_rules.iter().any(|r| {
+            r.get("inboundTag") == Some(&json!(["system-http-in"]))
+                && r.get("ip") == Some(&json!(["0.0.0.0/0", "::/0"]))
+                && r.get("outboundTag") == Some(&json!("direct"))
+        }));
+
+        // 4. Mixed flat + nested settings must be rejected.
+        prefs.allow_lan = false;
+        let mut mixed_srv = sample_vless();
+        mixed_srv.outbound["settings"]["vnext"] = json!([{
+            "address": "127.0.0.1",
+            "port": 443,
+            "users": [{ "id": "11111111-1111-1111-1111-111111111111" }]
+        }]);
+        assert!(build_xray_config(&prefs, &mixed_srv, &preset, 19045, None, None).is_err());
+
+        // 5. Post-flatten loopback/unspecified targets (including IPv4-mapped ::ffff:0.0.0.0)
+        // in outbound.settings.address must be skipped by delay probe even if ServerProfile.address is public.
+        let mut spoofed = sample_vless();
+        spoofed.address = "public.example.com".to_string();
+        spoofed.outbound["settings"]["address"] = json!("127.0.0.1");
+        let mut spoofed_v6 = sample_vless();
+        spoofed_v6.address = "public.example.com".to_string();
+        spoofed_v6.outbound["settings"]["address"] = json!("::ffff:0.0.0.0");
+        let (_, tag_map) = build_delay_probe_config(&[spoofed, spoofed_v6], 19046, "p", None);
+        assert!(tag_map.is_empty());
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "noctis"
-version = "0.4.9"
+version = "0.4.10"
 description = "Noctis — Windows desktop VPN client powered by Xray-core"
 authors = ["Tokeshima"]
 license = "MIT"
@@ -40,6 +40,7 @@ ureq = { version = "3", features = ["socks-proxy"] }
 winreg = "0.56"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",

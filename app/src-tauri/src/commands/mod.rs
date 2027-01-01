@@ -25,6 +25,7 @@ pub struct AppInfo {
     pub xray_version: String,
     pub xray_pinned_version: String,
     pub xray_is_custom: bool,
+    pub xray_needs_elevation: bool,
     pub is_portable: bool,
     pub is_protected_install: bool,
     pub roaming_config_exists: bool,
@@ -48,6 +49,12 @@ pub struct BootstrapState {
     pub connection: ConnectionStatus,
     pub traffic: TrafficStats,
     pub logs: Vec<LogEntry>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub skipped_servers: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Serialize)]
@@ -222,12 +229,19 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
             xray_version,
             xray_pinned_version: XRAY_PINNED_VERSION.to_string(),
             xray_is_custom,
+            xray_needs_elevation: crate::xray::updater::xray_core_needs_elevation(
+                state.store.data_dir(),
+            ),
             is_portable: state.store.is_portable(),
             is_protected_install,
             roaming_config_exists,
             is_elevated: elevated,
             data_dir: state.store.data_dir().to_string_lossy().into_owned(),
-            startup_warning: state.startup_warning.clone(),
+            startup_warning: state
+                .startup_warning
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             uac_safety_warning: state.uac_safety_warning.clone(),
             read_only: state.read_only,
             session_proxy_mode_override,
@@ -244,6 +258,7 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
         connection: state.xray.status(),
         traffic: state.xray.traffic(),
         logs: state.xray.logs(),
+        skipped_servers: 0,
     })
 }
 
@@ -267,9 +282,9 @@ pub async fn save_preferences(
     tauri::async_runtime::spawn_blocking(move || {
         let mut _connecting_guard = None;
         let (
+            effective_incoming,
             should_restart,
             sync_auto,
-            needs_task_for_sync,
             flush_fakeip,
             active_server,
             active_preset,
@@ -283,9 +298,11 @@ pub async fn save_preferences(
             if let Some(ref ov) = *session_guard {
                 old_effective.proxy_mode = ov.clone();
             }
-            if commit_mode {
-                *session_guard = None;
-            }
+            let mut next_session_override = if commit_mode {
+                None
+            } else {
+                session_guard.clone()
+            };
             let mut effective_incoming = prefs.clone();
             if effective_incoming.lan_user.trim().is_empty() {
                 effective_incoming.lan_pass.clear();
@@ -298,7 +315,7 @@ pub async fn save_preferences(
             let persisted_proxy_mode = merge_session_proxy_mode(
                 &guard.prefs.proxy_mode,
                 &effective_incoming.proxy_mode,
-                &mut session_guard,
+                &mut next_session_override,
             );
             let mut persisted_prefs = effective_incoming.clone();
             persisted_prefs.proxy_mode = persisted_proxy_mode;
@@ -307,19 +324,18 @@ pub async fn save_preferences(
             let auto_changed = guard.prefs.autostart != persisted_prefs.autostart
                 || guard.prefs.proxy_mode != persisted_prefs.proxy_mode
                 || guard.prefs.tun_auto_elevate != persisted_prefs.tun_auto_elevate;
-            let needs_task =
-                persisted_prefs.proxy_mode == "tun" || persisted_prefs.tun_auto_elevate;
-            let fakeip_disabled = guard.prefs.dns.fake_ip && !prefs.dns.fake_ip;
+            let fakeip_disabled = guard.prefs.dns.fake_ip && !effective_incoming.dns.fake_ip;
 
             let mut updated = guard.clone();
             updated.prefs = persisted_prefs;
             store.save(&updated)?;
             *guard = updated;
+            *session_guard = next_session_override;
             drop(session_guard);
 
             let active_or_connecting = xray.status().connected || xray.is_connecting();
             if active_or_connecting && changed {
-                // Keep `is_connecting() == true` across `sync_autostart` and geo validation so a
+                // Keep `is_connecting() == true` across geo validation and Xray restart so a
                 // concurrent `select_server` cannot miss our pending restart.
                 _connecting_guard = Some(xray.begin_connecting());
                 let gen_val = xray.bump_generation();
@@ -331,9 +347,9 @@ pub async fn save_preferences(
                     .cloned();
                 let preset = guard.prefs.active_preset().cloned();
                 (
+                    effective_incoming,
                     true,
                     auto_changed,
-                    needs_task,
                     fakeip_disabled,
                     srv,
                     preset,
@@ -341,9 +357,9 @@ pub async fn save_preferences(
                 )
             } else {
                 (
+                    effective_incoming,
                     false,
                     auto_changed,
-                    needs_task,
                     fakeip_disabled,
                     None,
                     None,
@@ -356,11 +372,83 @@ pub async fn save_preferences(
             flush_dns_cache();
         }
 
+        let mut status = if should_restart {
+            if let (Some(srv), Some(preset)) = (active_server, active_preset) {
+                match connection::validate_and_start_xray(
+                    &app,
+                    &xray,
+                    &geo_cache,
+                    store.data_dir(),
+                    res_dir.as_deref(),
+                    &effective_incoming,
+                    &srv,
+                    &preset,
+                    Some(my_gen),
+                    true,
+                ) {
+                    Ok(st) => {
+                        if !st.connected {
+                            drop(_connecting_guard);
+                            _connecting_guard = None;
+                            let cur = xray.status();
+                            crate::system::tray::refresh_tray_status(
+                                &app,
+                                cur.connected,
+                                cur.server_name.as_deref(),
+                                cur.degraded,
+                            );
+                        }
+                        st
+                    }
+                    Err(err) => {
+                        drop(_connecting_guard);
+                        _connecting_guard = None;
+                        xray.clear_desired_connected_if_gen(my_gen);
+                        let mut st = xray.status();
+                        crate::system::tray::refresh_tray_status(
+                            &app,
+                            st.connected,
+                            st.server_name.as_deref(),
+                            st.degraded,
+                        );
+                        xray.push_log(
+                            Some(&app),
+                            "WARN",
+                            format!(
+                                "Настройки сохранены, но перезапуск Xray-core не удался: {err}"
+                            ),
+                        );
+                        st.error = Some(err);
+                        st
+                    }
+                }
+            } else {
+                xray.status()
+            }
+        } else {
+            xray.status()
+        };
+        // Release `_connecting_guard` BEFORE calling `sync_autostart` so slow `schtasks` or a
+        // concurrent UAC dialog never holds `is_connecting() == true` or delays Xray restart.
+        drop(_connecting_guard);
+
         let mut notice: Option<String> = None;
         let mut needs_elevated_task_removal = false;
         if sync_auto {
-            // Never pop a surprise UAC dialog on background settings save; ask the UI to confirm first.
-            match sync_autostart(prefs.autostart, needs_task_for_sync, is_elevated(), false) {
+            // Re-read latest autostart settings under `AUTOSTART_SYNC_LOCK` so overlapping saves
+            // or backup imports never apply stale values out of order.
+            let settings_for_sync = Arc::clone(&settings_arc);
+            match sync_autostart(
+                || {
+                    let g = settings_for_sync.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        g.prefs.autostart,
+                        g.prefs.proxy_mode == "tun" || g.prefs.tun_auto_elevate,
+                    )
+                },
+                is_elevated(),
+                false,
+            ) {
                 Ok(outcome) => {
                     needs_elevated_task_removal = outcome.needs_elevated_task_removal;
                     if let Some(note) = outcome.notice {
@@ -375,31 +463,13 @@ pub async fn save_preferences(
             }
         }
 
-        let mut status = if should_restart {
-            if let (Some(srv), Some(preset)) = (active_server, active_preset) {
-                connection::validate_and_start_xray(
-                    &app,
-                    &xray,
-                    &geo_cache,
-                    store.data_dir(),
-                    res_dir.as_deref(),
-                    &prefs,
-                    &srv,
-                    &preset,
-                    Some(my_gen),
-                    true,
-                )?
-            } else {
-                xray.status()
-            }
-        } else {
-            xray.status()
-        };
-
         status.needs_elevated_task_removal = needs_elevated_task_removal;
-        if status.error.is_none() {
-            status.error = notice;
-        }
+        status.error = match (status.error.take(), notice) {
+            (Some(err), Some(note)) => Some(format!("{err} {note}")),
+            (Some(err), None) => Some(err),
+            (None, Some(note)) => Some(note),
+            (None, None) => None,
+        };
         Ok(status)
     })
     .await

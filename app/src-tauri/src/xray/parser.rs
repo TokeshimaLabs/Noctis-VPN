@@ -224,6 +224,7 @@ pub fn parse_import_text(raw: &str) -> ParseBatchResult {
                     out.servers.push(server);
                 } else {
                     truncated_servers = true;
+                    break;
                 }
             }
             Err(err) => {
@@ -1077,6 +1078,200 @@ fn build_stream_settings(
     ))
 }
 
+fn first_host_fallback<'a>(q: &'a HashMap<String, String>, address: &'a str) -> &'a str {
+    q.get("host")
+        .and_then(|raw| raw.split(',').map(str::trim).find(|h| !h.is_empty()))
+        .unwrap_or(address)
+}
+
+pub(crate) fn is_private_or_local_target_host(host: &str) -> bool {
+    let bare = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if bare.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                !v4.is_unspecified() && (v4.is_private() || v4.is_loopback() || v4.is_link_local())
+            }
+            IpAddr::V6(v6) => {
+                !v6.is_unspecified()
+                    && (v6.is_loopback()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                        || v6.to_ipv4_mapped().is_some_and(|v4| {
+                            !v4.is_unspecified()
+                                && (v4.is_private() || v4.is_loopback() || v4.is_link_local())
+                        }))
+            }
+        };
+    }
+    let lower = bare.to_ascii_lowercase();
+    !lower.contains('.')
+        || lower == "localhost"
+        || lower == "home.arpa"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".localdomain")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".test")
+        || lower.ends_with(".example")
+        || lower.ends_with(".invalid")
+}
+
+/// Validates VLESS `encryption` format, matching Xray-core's strict parser:
+/// exact `"none"` or `mlkem768x25519plus.<mode>.<0rtt|1rtt>[.<padding>...].<key>...` (no outer whitespace).
+/// Padding blocks follow Xray's `ParsePadding`: >= 3 non-negative u64 fields separated by `-`;
+/// first block requires `v0 >= 100 && v1 >= 35 && v2 >= 35`, subsequent blocks allow any u64,
+/// and the sum of `max(v1, v2)` across even-indexed blocks must be `<= 65553`.
+pub(crate) fn is_valid_vless_encryption(raw: &str) -> bool {
+    if raw.is_empty() || raw == "none" {
+        return true;
+    }
+    if raw != raw.trim() {
+        return false;
+    }
+    let parts: Vec<&str> = raw.split('.').collect();
+    if parts.len() < 4 || parts[0] != "mlkem768x25519plus" {
+        return false;
+    }
+    if !matches!(parts[1], "native" | "xorpub" | "random") {
+        return false;
+    }
+    if !matches!(parts[2], "0rtt" | "1rtt") {
+        return false;
+    }
+    let mut key_start = 3usize;
+    let mut pad_idx = 0usize;
+    let mut even_max_sum: u64 = 0;
+    while key_start < parts.len() {
+        let seg = parts[key_start];
+        let nums: Vec<&str> = seg.split('-').collect();
+        if nums.len() >= 3
+            && nums
+                .iter()
+                .all(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let Ok(v0) = nums[0].parse::<u64>() else {
+                return false;
+            };
+            let Ok(v1) = nums[1].parse::<u64>() else {
+                return false;
+            };
+            let Ok(v2) = nums[2].parse::<u64>() else {
+                return false;
+            };
+            if pad_idx == 0 && (v0 < 100 || v1 < 35 || v2 < 35) {
+                return false;
+            }
+            if pad_idx.is_multiple_of(2) {
+                even_max_sum = even_max_sum.saturating_add(v1.max(v2));
+                if even_max_sum > 65553 {
+                    return false;
+                }
+            }
+            pad_idx += 1;
+            key_start += 1;
+        } else {
+            break;
+        }
+    }
+    let keys = &parts[key_start..];
+    // Xray accepts raw base64url X25519 (32B -> 43 chars) and ML-KEM-768 encapsulation keys (1184B -> 1579 chars).
+    !keys.is_empty()
+        && keys.iter().all(|seg| {
+            matches!(seg.len(), 43 | 1579)
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+/// Unified protocol crypto & TLS validator invoked from URI import, JSON import, backup restore,
+/// and config generation (`validate_outbound_safety`).
+pub(crate) fn validate_outbound_crypto_and_tls(outbound: &Value) -> Result<(), String> {
+    let Some(obj) = outbound.as_object() else {
+        return Ok(());
+    };
+    let Some(proto) = crate::xray::config::get_ci(obj, "protocol").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let proto_lower = proto.trim().to_ascii_lowercase();
+    let mut normalized = outbound.clone();
+    if let Some(norm_obj) = normalized.as_object_mut() {
+        crate::xray::config::flatten_outbound_settings(norm_obj);
+    }
+    let Some(settings) = ci_field(&normalized, "settings") else {
+        return Ok(());
+    };
+    let stream_sec = ci_field(&normalized, "streamSettings")
+        .and_then(|s| ci_field(s, "security"))
+        .and_then(Value::as_str)
+        .map(str::trim);
+    let normalized_sec = match stream_sec {
+        Some("") | None => "none",
+        Some(s) => s,
+    };
+
+    match proto_lower.as_str() {
+        "vless" => {
+            let enc = ci_field(settings, "encryption")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("none");
+            if !is_valid_vless_encryption(enc) {
+                return Err(format!(
+                    "Некорректное значение VLESS encryption «{enc}» (отклонено для защиты ядра)."
+                ));
+            }
+            if let Some(addr) = ci_field(settings, "address").and_then(Value::as_str) {
+                if normalized_sec.eq_ignore_ascii_case("none")
+                    && enc == "none"
+                    && !is_private_or_local_target_host(addr)
+                {
+                    return Err(
+                        "VLESS без TLS/REALITY и шифрования (security=none, encryption=none) запрещён Xray-core для публичных адресов."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        "trojan" => {
+            if let Some(addr) = ci_field(settings, "address").and_then(Value::as_str) {
+                if normalized_sec.eq_ignore_ascii_case("none")
+                    && !is_private_or_local_target_host(addr)
+                {
+                    return Err(
+                        "Trojan без TLS (security=none) не поддерживается Xray-core для публичных адресов."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        "shadowsocks" => {
+            if let Some(method) = ci_field(settings, "method")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !is_supported_ss_cipher(method) {
+                    return Err(format!(
+                        "Метод шифрования Shadowsocks «{method}» не поддерживается ядром Xray-core."
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
     let url = Url::parse(uri).map_err(|e| format!("Некорректная VLESS-ссылка: {e}"))?;
     let uuid = decode_percent(url.username());
@@ -1088,15 +1283,33 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
     let q = query_map(&url);
 
     let net = q.get("type").map(String::as_str).unwrap_or("tcp");
-    let sec = q.get("security").map(String::as_str).unwrap_or("none");
-    let (stream_settings, sec_label, transport_label, allow_insecure) =
-        build_stream_settings(net, sec, &address, &q)?;
-
+    let sec = match q.get("security").map(|s| s.trim()) {
+        Some("") | None => "none",
+        Some(s) => s,
+    };
     let encryption = q
         .get("encryption")
         .filter(|s| !s.trim().is_empty())
-        .cloned()
+        .map(|s| s.trim().to_string())
         .unwrap_or_else(|| "none".to_string());
+    if !is_valid_vless_encryption(&encryption) {
+        return Err(format!(
+            "Некорректное значение VLESS encryption «{encryption}» (отклонено для защиты ядра)."
+        ));
+    }
+    if sec.eq_ignore_ascii_case("none")
+        && encryption.eq_ignore_ascii_case("none")
+        && !is_private_or_local_target_host(&address)
+    {
+        return Err(
+            "VLESS без TLS/REALITY и шифрования (security=none, encryption=none) запрещён Xray-core для публичных адресов."
+                .to_string(),
+        );
+    }
+    let sni_fallback = first_host_fallback(&q, &address);
+    let (stream_settings, sec_label, transport_label, allow_insecure) =
+        build_stream_settings(net, sec, sni_fallback, &q)?;
+
     let mut settings = json!({
         "address": address,
         "port": port,
@@ -1113,11 +1326,12 @@ fn parse_vless(uri: &str) -> Result<ServerProfile, String> {
         "streamSettings": stream_settings
     });
 
-    let name = url
-        .fragment()
-        .map(decode_percent)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{address}:{port}"));
+    let name = clean_display_name(
+        &url.fragment()
+            .map(decode_percent)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{address}:{port}")),
+    );
 
     Ok(ServerProfile {
         id: next_id("srv"),
@@ -1153,9 +1367,20 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
     let q = query_map(&url);
 
     let net = q.get("type").map(String::as_str).unwrap_or("tcp");
-    let sec = q.get("security").map(String::as_str).unwrap_or("tls");
+    let sec = match q.get("security").map(|s| s.trim()) {
+        Some("") => "none",
+        Some(s) => s,
+        None => "tls",
+    };
+    if sec.eq_ignore_ascii_case("none") && !is_private_or_local_target_host(&address) {
+        return Err(
+            "Trojan без TLS (security=none) не поддерживается Xray-core для публичных адресов."
+                .to_string(),
+        );
+    }
+    let sni_fallback = first_host_fallback(&q, &address);
     let (stream_settings, sec_label, transport_label, allow_insecure) =
-        build_stream_settings(net, sec, &address, &q)?;
+        build_stream_settings(net, sec, sni_fallback, &q)?;
 
     let outbound = json!({
         "protocol": "trojan",
@@ -1167,11 +1392,12 @@ fn parse_trojan(uri: &str) -> Result<ServerProfile, String> {
         "streamSettings": stream_settings
     });
 
-    let name = url
-        .fragment()
-        .map(decode_percent)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{address}:{port}"));
+    let name = clean_display_name(
+        &url.fragment()
+            .map(decode_percent)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{address}:{port}")),
+    );
 
     Ok(ServerProfile {
         id: next_id("srv"),
@@ -1258,7 +1484,15 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
         {
-            q.insert("headertype".to_string(), ht.to_string());
+            if net.eq_ignore_ascii_case("grpc")
+                || net.eq_ignore_ascii_case("xhttp")
+                || net.eq_ignore_ascii_case("splithttp")
+            {
+                q.entry("mode".to_string())
+                    .or_insert_with(|| ht.to_string());
+            } else {
+                q.insert("headertype".to_string(), ht.to_string());
+            }
         }
         if obj
             .get("skip-cert-verify")
@@ -1268,7 +1502,7 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             q.insert("allowinsecure".to_string(), "1".to_string());
         }
 
-        let host_fallback = q.get("host").map(String::as_str).unwrap_or(&address);
+        let host_fallback = first_host_fallback(&q, &address);
         let (stream_settings, sec_label, transport_label, allow_insecure) =
             build_stream_settings(net, tls, host_fallback, &q)?;
 
@@ -1283,13 +1517,13 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
             "streamSettings": stream_settings
         });
 
-        let name = obj
-            .get("ps")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{address}:{port}"));
+        let name = clean_display_name(
+            obj.get("ps")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&format!("{address}:{port}")),
+        );
 
         // Show transport in second badge when no TLS (e.g. VMess WS) or TLS when TLS is used.
         let badge_sec = if sec_label == "NONE" {
@@ -1325,8 +1559,9 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
     let q = query_map(&url);
     let net = q.get("type").map(String::as_str).unwrap_or("tcp");
     let sec = q.get("security").map(String::as_str).unwrap_or("none");
+    let sni_fallback = first_host_fallback(&q, &address);
     let (stream_settings, sec_label, transport_label, allow_insecure) =
-        build_stream_settings(net, sec, &address, &q)?;
+        build_stream_settings(net, sec, sni_fallback, &q)?;
     let cipher = q
         .get("encryption")
         .or_else(|| q.get("scy"))
@@ -1345,11 +1580,12 @@ fn parse_vmess(uri: &str) -> Result<ServerProfile, String> {
         "streamSettings": stream_settings
     });
 
-    let name = url
-        .fragment()
-        .map(decode_percent)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{address}:{port}"));
+    let name = clean_display_name(
+        &url.fragment()
+            .map(decode_percent)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{address}:{port}")),
+    );
     let badge_sec = if sec_label == "NONE" {
         transport_label.clone()
     } else {
@@ -1456,9 +1692,11 @@ fn parse_shadowsocks(uri: &str) -> Result<ServerProfile, String> {
         }
     });
 
-    let name = frag
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("{address}:{port}"));
+    let name = clean_display_name(
+        &frag
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("{address}:{port}")),
+    );
 
     Ok(ServerProfile {
         id: next_id("srv"),
@@ -1515,24 +1753,32 @@ fn parse_xray_json(raw: &str) -> ParseBatchResult {
         }
     };
 
-    let mut candidates: Vec<&Value> = Vec::new();
+    let mut candidates: Vec<(&Value, Option<&str>)> = Vec::new();
+    let root_remarks = ci_field(&value, "remarks")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(arr) = ci_field(&value, "outbounds").and_then(Value::as_array) {
-        candidates.extend(arr.iter());
+        candidates.extend(arr.iter().map(|v| (v, root_remarks)));
     } else if let Some(arr) = value.as_array() {
         for elem in arr {
+            let elem_remarks = ci_field(elem, "remarks")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             if let Some(nested) = ci_field(elem, "outbounds").and_then(Value::as_array) {
-                candidates.extend(nested.iter());
+                candidates.extend(nested.iter().map(|v| (v, elem_remarks)));
             } else {
-                candidates.push(elem);
+                candidates.push((elem, elem_remarks));
             }
         }
     } else {
-        candidates.push(&value);
+        candidates.push((&value, root_remarks));
     }
 
     let mut looks_like_singbox = false;
     let mut truncated_servers = false;
-    for item in candidates {
+    for (item, remarks_hint) in candidates {
         let Some(proto) = ci_field(item, "protocol").and_then(Value::as_str) else {
             if ci_field(item, "type").and_then(Value::as_str).is_some() {
                 looks_like_singbox = true;
@@ -1550,7 +1796,7 @@ fn parse_xray_json(raw: &str) -> ParseBatchResult {
             truncated_servers = true;
             break;
         }
-        match server_from_outbound_json(item, &proto_lower) {
+        match server_from_outbound_json(item, &proto_lower, remarks_hint) {
             Ok(srv) => res.servers.push(srv),
             Err(err) => {
                 if res.errors.len() < 50 {
@@ -1581,43 +1827,43 @@ fn parse_xray_json(raw: &str) -> ParseBatchResult {
     res
 }
 
-fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerProfile, String> {
+fn server_from_outbound_json(
+    item: &Value,
+    proto_lower: &str,
+    remarks_hint: Option<&str>,
+) -> Result<ServerProfile, String> {
     if crate::xray::config::has_duplicate_ci_keys(item) {
         return Err(
             "JSON outbound содержит дублирующиеся ключи в разном регистре и отклонён.".to_string(),
         );
     }
     crate::xray::config::validate_outbound_safety(item)?;
-    let settings = ci_field(item, "settings")
+
+    // Sanitize and flatten FIRST so every extracted/validated field (address, port, cipher,
+    // encryption) matches the exact payload that Xray-core will execute.
+    let mut cleaned_outbound = item.clone();
+    if let Some(obj) = cleaned_outbound.as_object_mut() {
+        sanitize_outbound_json(obj);
+        crate::xray::config::flatten_outbound_settings(obj);
+    }
+    let settings = ci_field(&cleaned_outbound, "settings")
         .filter(|v| v.is_object())
         .ok_or_else(|| format!("В JSON outbound {proto_lower} отсутствует объект settings."))?;
 
     let (protocol_label, address, port, default_sec) = match proto_lower {
         "vless" | "vmess" => {
-            let (host_obj, user_obj) = if let Some(vnext) = ci_field(settings, "vnext")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-            {
-                let u = ci_field(vnext, "users")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                    .unwrap_or(vnext);
-                (vnext, u)
-            } else {
-                (settings, settings)
-            };
-            let addr = ci_field(host_obj, "address")
+            let addr = ci_field(settings, "address")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("В JSON outbound {proto_lower} отсутствует address."))?
                 .to_string();
-            let port = ci_field(host_obj, "port")
+            let port = ci_field(settings, "port")
                 .and_then(Value::as_u64)
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0)
                 .ok_or_else(|| format!("В JSON outbound {proto_lower} некорректный port."))?;
-            let has_user_id = ci_field(user_obj, "id")
+            let has_user_id = ci_field(settings, "id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
             if !has_user_id {
@@ -1631,22 +1877,18 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
             (label, addr, port, "NONE")
         }
         "trojan" | "shadowsocks" => {
-            let srv = ci_field(settings, "servers")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .unwrap_or(settings);
-            let addr = ci_field(srv, "address")
+            let addr = ci_field(settings, "address")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("В JSON outbound {proto_lower} отсутствует address."))?
                 .to_string();
-            let port = ci_field(srv, "port")
+            let port = ci_field(settings, "port")
                 .and_then(Value::as_u64)
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|&p| p > 0)
                 .ok_or_else(|| format!("В JSON outbound {proto_lower} некорректный port."))?;
-            let has_password = ci_field(srv, "password")
+            let has_password = ci_field(settings, "password")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty());
             if !has_password {
@@ -1657,16 +1899,11 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
             let (label, sec) = if proto_lower == "trojan" {
                 ("Trojan", "TLS")
             } else {
-                let method = ci_field(srv, "method")
+                let method = ci_field(settings, "method")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "В JSON outbound shadowsocks отсутствует method.".to_string())?;
-                if !is_supported_ss_cipher(method) {
-                    return Err(format!(
-                        "Метод шифрования Shadowsocks «{method}» не поддерживается ядром Xray-core."
-                    ));
-                }
                 let badge = if method.to_ascii_lowercase().starts_with("2022-") {
                     "SS2022"
                 } else {
@@ -1683,7 +1920,7 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         }
     };
 
-    let stream = ci_field(item, "streamSettings");
+    let stream = ci_field(&cleaned_outbound, "streamSettings");
     let sec = stream
         .and_then(|s| ci_field(s, "security"))
         .and_then(Value::as_str)
@@ -1706,23 +1943,21 @@ fn server_from_outbound_json(item: &Value, proto_lower: &str) -> Result<ServerPr
         })
         .unwrap_or("TCP");
 
+    let tag_name = ci_field(item, "tag")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("proxy"));
     let name = clean_display_name(
-        ci_field(item, "tag")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("proxy"))
+        tag_name
+            .or(remarks_hint)
             .unwrap_or(&format!("{address}:{port}")),
     );
 
-    let allow_insecure = stream
+    let allow_insecure = ci_field(item, "streamSettings")
         .and_then(|s| ci_field(s, "tlsSettings"))
         .and_then(|t| ci_field(t, "allowInsecure"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let mut cleaned_outbound = item.clone();
-    if let Some(obj) = cleaned_outbound.as_object_mut() {
-        sanitize_outbound_json(obj);
-        crate::xray::config::flatten_outbound_settings(obj);
-    }
 
     Ok(ServerProfile {
         id: next_id("srv"),
@@ -1911,10 +2146,17 @@ fn validate_redirect_target(from: &Url, raw_location: &str) -> Result<Url, Strin
     Ok(next)
 }
 
-/// Strips control characters (CRLF, ANSI ESC, etc.) and truncates a display name to 128 chars
-/// so remote subscription titles and server `#fragment` labels cannot forge log entries.
+/// Strips control characters (CRLF, ANSI ESC) and Unicode BiDi override/isolate characters,
+/// and truncates a display name to 128 chars so remote subscription titles and server `#fragment`
+/// labels cannot forge log entries or spoof tray/UI text direction.
 pub(crate) fn clean_display_name(raw: &str) -> String {
     raw.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        })
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(128)
         .collect::<String>()
@@ -2607,8 +2849,8 @@ trojan://pass@5.6.7.8:443#Node2
 
         // Array of full Xray configs (`[{ "outbounds": [...] }]`, e.g. Marzban/3x-ui JSON subs).
         let multi_cfg = r#"[
-            {"outbounds": [{"protocol": "vless", "tag": "NodeA", "settings": {"address": "a.example.com", "port": 443, "id": "11111111-1111-1111-1111-111111111111"}}]},
-            {"outbounds": [{"protocol": "trojan", "tag": "NodeB", "settings": {"address": "b.example.com", "port": 443, "password": "pw"}}]}
+            {"outbounds": [{"protocol": "vless", "tag": "NodeA", "settings": {"address": "a.example.com", "port": 443, "id": "11111111-1111-1111-1111-111111111111"}, "streamSettings": {"network": "tcp", "security": "tls"}}]},
+            {"outbounds": [{"protocol": "trojan", "tag": "NodeB", "settings": {"address": "b.example.com", "port": 443, "password": "pw"}, "streamSettings": {"network": "tcp", "security": "tls"}}]}
         ]"#;
         let multi_res = parse_import_text(multi_cfg);
         assert!(
@@ -2619,5 +2861,125 @@ trojan://pass@5.6.7.8:443#Node2
         assert_eq!(multi_res.servers.len(), 2);
         assert_eq!(multi_res.servers[0].name, "NodeA");
         assert_eq!(multi_res.servers[1].name, "NodeB");
+    }
+
+    #[test]
+    fn validates_vless_encryption_rejects_public_cleartext_and_preserves_remarks_and_vmess_mode() {
+        // Malformed mlkem768x25519plus encryption strings must be rejected (prevents Xray panic).
+        assert!(parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@ex.com:443?encryption=mlkem768x25519plus.bad&security=tls#BadPQ"
+        )
+        .is_err());
+        assert!(parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@ex.com:443?encryption=mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&security=none#GoodPQ"
+        )
+        .is_ok());
+        // Valid mlkem768x25519plus with Xray padding blocks (including subsequent blocks with <35, 0-0-0, extra dash fields, and u64).
+        for good_enc in [
+            "mlkem768x25519plus.native.0rtt.100-111-1111.75-0-111.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.100-111-1111.10-0-111.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.100-111-1111.0-0-0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.100-111-1111-5.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.4294967296-111-1111.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert!(
+                parse_single_uri(&format!(
+                    "vless://11111111-1111-1111-1111-111111111111@ex.com:443?encryption={good_enc}&security=none#GoodPQPad"
+                ))
+                .is_ok(),
+                "expected valid VLESS encryption `{good_enc}` to be accepted"
+            );
+        }
+        // Strict Xray encryption checks: reject uppercase NONE, invalid rtt, invalid first block, >65553 sum, wrong key len, or whitespace.
+        for bad_enc in [
+            "NONE",
+            " none ",
+            "mlkem768x25519plus.native.5rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.100.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.100-111.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.0-0-0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.35-35-35.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.99-111-1111.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.100-0-0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.100-111-70000.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "mlkem768x25519plus.native.0rtt.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            assert!(
+                !is_valid_vless_encryption(bad_enc),
+                "expected invalid VLESS encryption `{bad_enc}` to be rejected"
+            );
+        }
+
+        // Public unencrypted VLESS (`security=none` or empty `security=` + `encryption=none`) and Trojan (`security=none`) must be rejected.
+        assert!(parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@public.example.com:80?security=none&encryption=none#PlainVless"
+        )
+        .is_err());
+        assert!(parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@public.example.com:80?security=&encryption=none#EmptySec"
+        )
+        .is_err());
+        assert!(
+            parse_single_uri("trojan://pw@public.example.com:443?security=none#PlainTr").is_err()
+        );
+        assert!(parse_single_uri(
+            "vless://11111111-1111-1111-1111-111111111111@0.0.0.0:10086?security=none&encryption=none#Unspec"
+        )
+        .is_err());
+        // Local/LAN/reserved test endpoints matching Xray-core's allowlist remain allowed.
+        for local_host in [
+            "127.0.0.1",
+            "localhost",
+            "home.arpa",
+            "node.lan",
+            "router",
+            "a.example",
+            "b.invalid",
+            "c.localdomain",
+        ] {
+            assert!(
+                parse_single_uri(&format!(
+                    "vless://11111111-1111-1111-1111-111111111111@{local_host}:10086?security=none&encryption=none#Local"
+                ))
+                .is_ok(),
+                "expected local/LAN host `{local_host}` to allow plaintext test VLESS"
+            );
+        }
+        // Raw JSON cleartext public VLESS must be rejected just like URI imports.
+        let plain_json = r#"{"protocol":"vless","settings":{"address":"public.example.com","port":80,"id":"11111111-1111-1111-1111-111111111111","encryption":"none"},"streamSettings":{"network":"tcp","security":"none"}}"#;
+        let plain_json_res = parse_import_text(plain_json);
+        assert!(plain_json_res.servers.is_empty());
+        assert!(!plain_json_res.errors.is_empty());
+
+        // Top-level `remarks` in JSON config arrays must be used as profile name when tag is generic `proxy`.
+        let remarked = r#"[{"remarks": "NL Amsterdam", "outbounds": [{"protocol": "vless", "tag": "proxy", "settings": {"address": "nl.example.com", "port": 443, "id": "11111111-1111-1111-1111-111111111111"}, "streamSettings": {"network": "tcp", "security": "tls"}}]}]"#;
+        let r_batch = parse_import_text(remarked);
+        assert!(r_batch.errors.is_empty(), "errors: {:?}", r_batch.errors);
+        assert_eq!(r_batch.servers[0].name, "NL Amsterdam");
+
+        // Control characters and bidi overrides in URI fragment must be stripped.
+        let bidi = "vless://11111111-1111-1111-1111-111111111111@ex.com:443?security=tls#DE%0A%0D%E2%80%AEAttack";
+        let bidi_srv = parse_single_uri(bidi).unwrap();
+        assert!(!bidi_srv.name.contains('\n') && !bidi_srv.name.contains('\u{202E}'));
+
+        // VMess base64 `type` must map to `grpcSettings.multiMode` / `xhttpSettings.mode`.
+        let vmess_grpc = r#"{"v":"2","ps":"VMess gRPC","add":"1.2.3.4","port":"443","id":"22222222-2222-2222-2222-222222222222","net":"grpc","type":"multi","path":"svc","tls":"tls"}"#;
+        let v_uri = format!(
+            "vmess://{}",
+            general_purpose::STANDARD.encode(vmess_grpc.as_bytes())
+        );
+        let v_srv = parse_single_uri(&v_uri).unwrap();
+        assert_eq!(
+            v_srv
+                .outbound
+                .pointer("/streamSettings/grpcSettings/multiMode"),
+            Some(&Value::Bool(true))
+        );
+
+        // Mixed flat + nested JSON outbound must be rejected on import.
+        let mixed = r#"{"protocol":"vless","settings":{"address":"a.com","port":443,"id":"11111111-1111-1111-1111-111111111111","vnext":[{"address":"127.0.0.1","port":443,"users":[{"id":"11111111-1111-1111-1111-111111111111"}]}]}}"#;
+        let mixed_res = parse_import_text(mixed);
+        assert!(mixed_res.servers.is_empty());
+        assert!(!mixed_res.errors.is_empty());
     }
 }

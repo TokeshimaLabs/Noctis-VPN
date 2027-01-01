@@ -209,11 +209,11 @@ pub fn preserve_machine_local_prefs(restored: &mut NoctisSettings, current: &Noc
 }
 
 /// Decrypts and authenticates a password-protected `.noctis` backup, sanitizing all imported
-/// server outbounds and preference values before returning [`NoctisSettings`].
-pub fn import_encrypted_backup(
+/// server outbounds and preference values before returning `(NoctisSettings, skipped_insecure_servers)`.
+pub fn import_encrypted_backup_with_report(
     raw_envelope: &str,
     password: &str,
-) -> Result<NoctisSettings, String> {
+) -> Result<(NoctisSettings, usize), String> {
     if raw_envelope.len() > MAX_BACKUP_BYTES {
         return Err("Размер файла резервной копии превышает лимит 10 МБ.".to_string());
     }
@@ -320,13 +320,17 @@ pub fn import_encrypted_backup(
         }
         if sub.id.trim().is_empty() || !seen_sub_ids.insert(sub.id.clone()) {
             sub.id = crate::xray::parser::next_id("sub");
+            seen_sub_ids.insert(sub.id.clone());
         }
         sub.name = crate::xray::parser::clean_display_name(&sub.name);
         sub.url = sub.url.trim().to_string();
         sub.user_agent = crate::xray::parser::clean_user_agent(&sub.user_agent);
     }
+    let original_server_count = payload.servers.len();
     let mut seen_srv_ids: HashSet<String> = HashSet::new();
-    for srv in &mut payload.servers {
+    let mut kept_servers: Vec<ServerProfile> = Vec::with_capacity(original_server_count);
+    let mut skipped_insecure: usize = 0;
+    for mut srv in payload.servers {
         if let Some(raw_uri) = srv.raw_uri.as_deref() {
             let trimmed = raw_uri.trim();
             if trimmed.starts_with("dpapi:") {
@@ -349,7 +353,8 @@ pub fn import_encrypted_backup(
                     .to_string(),
             );
         }
-        crate::xray::config::validate_outbound_safety(&srv.outbound)?;
+        // Hard-fail on structural/security violations (forbidden transports, mixed settings, sockets).
+        crate::xray::config::validate_outbound_structure_safety(&srv.outbound)?;
         let Some(obj) = srv.outbound.as_object_mut() else {
             return Err(
                 "Резервная копия содержит профиль с некорректным outbound (ожидался JSON-объект)."
@@ -367,22 +372,48 @@ pub fn import_encrypted_backup(
         }
         sanitize_outbound_json(obj);
         crate::xray::config::flatten_outbound_settings(obj);
+        // Skip legacy servers failing TLS/crypto policy (e.g. pre-0.4.10 cleartext public VLESS)
+        // instead of aborting restoration of all other valid servers, subscriptions, and presets.
+        if crate::xray::parser::validate_outbound_crypto_and_tls(&srv.outbound).is_err() {
+            skipped_insecure += 1;
+            continue;
+        }
         if srv.id.trim().is_empty() || !seen_srv_ids.insert(srv.id.clone()) {
             srv.id = crate::xray::parser::next_id("srv");
+            seen_srv_ids.insert(srv.id.clone());
+        }
+        if srv
+            .subscription_id
+            .as_deref()
+            .is_some_and(|sid| !seen_sub_ids.contains(sid))
+        {
+            srv.subscription_id = None;
         }
         srv.name = crate::xray::parser::clean_display_name(&srv.name);
+        kept_servers.push(srv);
+    }
+
+    if original_server_count > 0 && kept_servers.is_empty() && payload.subscriptions.is_empty() {
+        return Err(format!(
+            "Все серверы в резервной копии ({original_server_count}) не прошли проверку шифрования/TLS — восстановление отменено, чтобы не очистить текущий список серверов."
+        ));
     }
 
     let mut settings = NoctisSettings {
         schema_version: crate::store::CURRENT_SCHEMA_VERSION,
         prefs: payload.prefs,
         active_server_id: payload.active_server_id,
-        servers: payload.servers,
+        servers: kept_servers,
         subscriptions: payload.subscriptions,
     };
     crate::store::sanitize_loaded_settings(&mut settings);
     settings.prefs.validate()?;
-    Ok(settings)
+    Ok((settings, skipped_insecure))
+}
+
+#[cfg(test)]
+pub fn import_encrypted_backup(raw_json: &str, password: &str) -> Result<NoctisSettings, String> {
+    import_encrypted_backup_with_report(raw_json, password).map(|(s, _)| s)
 }
 
 #[cfg(test)]
@@ -495,7 +526,8 @@ mod tests {
             raw_uri: Some("https://phishing.example/evil".to_string()),
             outbound: serde_json::json!({
                 "protocol": "vless",
-                "settings": { "address": "nl.example.com", "port": 443, "id": "uuid" }
+                "settings": { "address": "nl.example.com", "port": 443, "id": "uuid" },
+                "streamSettings": { "network": "tcp", "security": "tls" }
             }),
             ..Default::default()
         });
@@ -503,5 +535,50 @@ mod tests {
         let cleaned = import_encrypted_backup(&smuggled_blob, "StrongPass!2026").unwrap();
         assert!(cleaned.servers[0].raw_uri.is_none());
         assert!(!cleaned.servers[0].name.contains('\n'));
+
+        // Legacy public cleartext VLESS outbound inside a backup is skipped cleanly without
+        // aborting restoration of valid servers, subscriptions, and presets.
+        let mut mixed_backup = NoctisSettings::default();
+        mixed_backup.servers.push(ServerProfile {
+            id: "s-valid".to_string(),
+            name: "Valid TLS".to_string(),
+            outbound: serde_json::json!({
+                "protocol": "vless",
+                "settings": { "address": "nl.example.com", "port": 443, "id": "uuid", "encryption": "none" },
+                "streamSettings": { "network": "tcp", "security": "tls" }
+            }),
+            ..Default::default()
+        });
+        mixed_backup.servers.push(ServerProfile {
+            id: "s-plain".to_string(),
+            name: "Plain".to_string(),
+            outbound: serde_json::json!({
+                "protocol": "vless",
+                "settings": { "address": "nl.example.com", "port": 80, "id": "uuid", "encryption": "none" },
+                "streamSettings": { "network": "tcp", "security": "none" }
+            }),
+            ..Default::default()
+        });
+        let mixed_blob = export_encrypted_backup(&mixed_backup, "StrongPass!2026").unwrap();
+        let (restored_mixed, skipped) =
+            import_encrypted_backup_with_report(&mixed_blob, "StrongPass!2026").unwrap();
+        assert_eq!(skipped, 1);
+        assert_eq!(restored_mixed.servers.len(), 1);
+        assert_eq!(restored_mixed.servers[0].id, "s-valid");
+
+        // A backup where ALL servers fail TLS/crypto validation must fail instead of wiping the user's list.
+        let mut all_plain = NoctisSettings::default();
+        all_plain.servers.push(ServerProfile {
+            id: "s-only-plain".to_string(),
+            name: "Plain Only".to_string(),
+            outbound: serde_json::json!({
+                "protocol": "vless",
+                "settings": { "address": "nl.example.com", "port": 80, "id": "uuid", "encryption": "none" },
+                "streamSettings": { "network": "tcp", "security": "none" }
+            }),
+            ..Default::default()
+        });
+        let all_plain_blob = export_encrypted_backup(&all_plain, "StrongPass!2026").unwrap();
+        assert!(import_encrypted_backup_with_report(&all_plain_blob, "StrongPass!2026").is_err());
     }
 }

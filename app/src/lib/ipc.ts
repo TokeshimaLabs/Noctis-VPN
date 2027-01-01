@@ -19,6 +19,7 @@ import type {
   TrafficStats,
   UpdateCheckResult,
   UpdateProgress,
+  XrayCheckResponse,
   XrayUpdateResponse,
 } from '@/lib/types'
 
@@ -158,9 +159,10 @@ export async function getBootstrapState(): Promise<BootstrapState> {
     return {
       info: {
         version: __APP_VERSION__,
-        xrayVersion: 'v26.11.9',
-        xrayPinnedVersion: 'v26.11.9',
+        xrayVersion: __XRAY_PINNED__,
+        xrayPinnedVersion: __XRAY_PINNED__,
         xrayIsCustom: false,
+        xrayNeedsElevation: false,
         isPortable: false,
         isProtectedInstall: false,
         roamingConfigExists: false,
@@ -322,14 +324,31 @@ export async function updateGeoFiles(): Promise<GeoUpdateResponse> {
   return call<GeoUpdateResponse>('update_geo_files')
 }
 
-export async function updateXrayCore(): Promise<XrayUpdateResponse> {
+export async function checkXrayCoreUpdate(): Promise<XrayCheckResponse> {
   if (!isTauriRuntime()) {
     return {
+      currentVersion: __XRAY_PINNED__,
+      latestVersion: __XRAY_PINNED__,
+      updateAvailable: false,
+      isCustom: false,
+      pinnedVersion: __XRAY_PINNED__,
+      canInstall: true,
+      needsElevation: false,
+      message: `Установлена актуальная версия Xray-core (${__XRAY_PINNED__}).`,
+    }
+  }
+  return call<XrayCheckResponse>('check_xray_core_update')
+}
+
+export async function updateXrayCore(): Promise<XrayUpdateResponse> {
+  if (!isTauriRuntime()) {
+    const nextMockVersion = `${__XRAY_PINNED__}-preview`
+    return {
       updated: true,
-      version: 'v26.12.22',
-      pinnedVersion: 'v26.11.9',
+      version: nextMockVersion,
+      pinnedVersion: __XRAY_PINNED__,
       isCustom: true,
-      message: 'Превью: ядро Xray-core обновлено до v26.12.22.',
+      message: `Превью: ядро Xray-core обновлено до ${nextMockVersion}.`,
       connection: null,
     }
   }
@@ -340,10 +359,10 @@ export async function resetXrayCore(): Promise<XrayUpdateResponse> {
   if (!isTauriRuntime()) {
     return {
       updated: true,
-      version: 'v26.11.9',
-      pinnedVersion: 'v26.11.9',
+      version: __XRAY_PINNED__,
+      pinnedVersion: __XRAY_PINNED__,
       isCustom: false,
-      message: 'Возвращено встроенное ядро Xray-core v26.11.9.',
+      message: `Возвращено встроенное ядро Xray-core ${__XRAY_PINNED__}.`,
       connection: null,
     }
   }
@@ -462,6 +481,7 @@ export async function subscribeCoreEvents(handlers: {
   onUpdateProgress: (progress: UpdateProgress) => void
   onSubscriptionsUpdated: (payload: SubscriptionsUpdatedPayload) => void
   onGeoUpdated?: () => void
+  onStartupWarning?: (warning: string) => void
 }): Promise<() => void> {
   if (!isTauriRuntime()) return () => {}
   const { listen } = await import('@tauri-apps/api/event')
@@ -485,6 +505,12 @@ export async function subscribeCoreEvents(handlers: {
     if (handlers.onGeoUpdated) {
       const onGeoUpdated = handlers.onGeoUpdated
       unlisteners.push(await listen('geo-updated', () => onGeoUpdated()))
+    }
+    if (handlers.onStartupWarning) {
+      const onStartupWarning = handlers.onStartupWarning
+      unlisteners.push(
+        await listen<string>('startup-warning', (e) => onStartupWarning(e.payload)),
+      )
     }
   } catch (err) {
     for (const fn of unlisteners) fn()

@@ -27,6 +27,23 @@ jobs:
           cache: "npm"
           cache-dependency-path: app/package-lock.json
 
+      - name: Verify manifest & lockfile version alignment
+        shell: pwsh
+        run: |
+          $pkg = (Get-Content app/package.json -Raw | ConvertFrom-Json).version
+          $tauri = (Get-Content app/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path app/src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $pkgLock = Get-Content app/package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          $pkgLockRoot = $pkgLock['version']
+          $pkgLockSelf = $pkgLock['packages']['']['version']
+          $cargoLockRaw = Get-Content app/src-tauri/Cargo.lock -Raw
+          $cargoLockMatch = [regex]::Match($cargoLockRaw, '(?ms)\[\[package\]\]\s+name\s*=\s*"noctis"\s+version\s*=\s*"([^"]+)"')
+          $cargoLockVer = if ($cargoLockMatch.Success) { $cargoLockMatch.Groups[1].Value } else { "" }
+          if ($pkg -ne $tauri -or $pkg -ne $cargo -or $pkg -ne $pkgLockRoot -or $pkg -ne $pkgLockSelf -or $pkg -ne $cargoLockVer) {
+            throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargo, package-lock.json=$pkgLockRoot/$pkgLockSelf, Cargo.lock=$cargoLockVer"
+          }
+          Write-Host "Verified aligned version across all manifests & lockfiles: $pkg"
+
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy

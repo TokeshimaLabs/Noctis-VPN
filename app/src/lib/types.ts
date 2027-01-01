@@ -93,6 +93,7 @@ export interface AppInfo {
   xrayVersion: string
   xrayPinnedVersion: string
   xrayIsCustom: boolean
+  xrayNeedsElevation: boolean
   isPortable: boolean
   isProtectedInstall: boolean
   roamingConfigExists: boolean
@@ -179,6 +180,7 @@ export interface BootstrapState {
   connection: ConnectionStatus
   traffic: TrafficStats
   logs: LogEntry[]
+  skippedServers?: number
 }
 
 export interface ImportResponse {
@@ -246,6 +248,17 @@ export interface SubscriptionsUpdatedPayload {
   subscriptions: SubscriptionView[]
   servers: ServerView[]
   activeServerId: string | null
+}
+
+export interface XrayCheckResponse {
+  currentVersion: string
+  latestVersion: string
+  updateAvailable: boolean
+  isCustom: boolean
+  pinnedVersion: string
+  canInstall: boolean
+  needsElevation: boolean
+  message: string
 }
 
 export interface UpdateCheckResult {

@@ -159,12 +159,20 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
         return;
     };
 
-    let (auto_failover, tun_name, direct_dns, current_srv_id, current_srv_name) = {
+    let (
+        auto_failover,
+        auto_reconnect_network,
+        tun_name,
+        direct_dns,
+        current_srv_id,
+        current_srv_name,
+    ) = {
         let Ok(guard) = state.settings.lock() else {
             return;
         };
         (
             guard.prefs.auto_failover,
+            guard.prefs.auto_reconnect_network,
             guard.prefs.tun_name.clone(),
             guard.prefs.dns.direct_dns.clone(),
             status.server_id.clone(),
@@ -208,9 +216,12 @@ fn run_health_tick(app: &AppHandle, hs: &mut HealthState) {
     }
 
     // Self-heal stalled/half-open sockets (e.g. wedged gRPC HTTP/2 or NAT-dropped TCP) once per
-    // outage when the PC has a working physical route, keeping WFP Kill Switch locked in TUN mode.
+    // outage when auto-reconnect or auto-failover is enabled and the PC has a working physical route.
     let mut self_heal_stopped_session = false;
-    if hs.can_attempt_self_heal() && has_physical_default_route(&tun_name) {
+    if (auto_reconnect_network || auto_failover)
+        && hs.can_attempt_self_heal()
+        && has_physical_default_route(&tun_name)
+    {
         let res_dir = app.path().resource_dir().ok();
         let _connecting = state.xray.begin_connecting();
         let heal_plan = {

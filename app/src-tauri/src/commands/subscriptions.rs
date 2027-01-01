@@ -19,7 +19,12 @@ use crate::{
 fn server_identity_key(srv: &ServerProfile) -> Option<String> {
     if let Some(uri) = srv.raw_uri.as_deref() {
         let base = uri.split('#').next().unwrap_or(uri).trim();
-        if !base.is_empty() {
+        let lower = base.to_ascii_lowercase();
+        // Legacy base64 `vmess://eyJ...` embeds the mutable display name (`ps`) inside the
+        // base64 JSON; fall through to the canonical `outbound` JSON (which omits `ps` and `tag`)
+        // so panel traffic-counter renames preserve server identity.
+        let is_base64_vmess = lower.starts_with("vmess://") && !base.contains('@');
+        if !base.is_empty() && !is_base64_vmess {
             return Some(format!("uri:{base}"));
         }
     }
@@ -37,29 +42,34 @@ fn server_identity_key(srv: &ServerProfile) -> Option<String> {
 }
 
 /// Preserves existing server IDs and measured `ping_ms` across subscription refresh:
-/// 1. Pass 1 matches exact `(name, address, port)`.
-/// 2. Pass 2 matches remaining servers by canonical config identity (`raw_uri` without `#fragment`
-///    or `outbound` without `tag`) so panels like 3x-ui/Marzban that rename nodes with traffic
-///    counters preserve identity even when multiple transports share the same CDN `host:port`.
+/// 1. Pass 1 matches by canonical config identity (`raw_uri` without `#fragment`, or `outbound`
+///    without `tag` for JSON / base64 VMess) so same-host multi-transport nodes never steal IDs
+///    even when panels like 3x-ui/Marzban rename nodes or reuse identical labels.
+/// 2. Pass 2 matches remaining servers by exact `(name, protocol, transport, security, address, port)`.
 /// 3. Pass 3 matches remaining servers by `(protocol, transport, security, address, port)`.
 pub(crate) fn preserve_subscription_server_ids(
     old_sub_servers: &[ServerProfile],
     new_servers: &mut [ServerProfile],
 ) {
-    let mut exact_buckets: HashMap<(String, String, u16), VecDeque<usize>> = HashMap::new();
-    for (idx, srv) in old_sub_servers.iter().enumerate() {
-        exact_buckets
-            .entry((srv.name.clone(), srv.address.clone(), srv.port))
-            .or_default()
-            .push_back(idx);
-    }
-
     let mut used_old = vec![false; old_sub_servers.len()];
     let mut matched_new = vec![false; new_servers.len()];
 
+    // Pass 1a: match by `(identity, name)` so two identical configs with distinct labels keep
+    // their own labels even when reordered.
+    let mut named_identity_buckets: HashMap<(String, String), VecDeque<usize>> = HashMap::new();
+    for (idx, srv) in old_sub_servers.iter().enumerate() {
+        if let Some(key) = server_identity_key(srv) {
+            named_identity_buckets
+                .entry((key, srv.name.clone()))
+                .or_default()
+                .push_back(idx);
+        }
+    }
     for (new_idx, srv) in new_servers.iter_mut().enumerate() {
-        let key = (srv.name.clone(), srv.address.clone(), srv.port);
-        if let Some(bucket) = exact_buckets.get_mut(&key) {
+        let Some(key) = server_identity_key(srv) else {
+            continue;
+        };
+        if let Some(bucket) = named_identity_buckets.get_mut(&(key, srv.name.clone())) {
             if let Some(old_idx) = bucket.pop_front() {
                 srv.id = old_sub_servers[old_idx].id.clone();
                 srv.ping_ms = old_sub_servers[old_idx].ping_ms;
@@ -69,6 +79,7 @@ pub(crate) fn preserve_subscription_server_ids(
         }
     }
 
+    // Pass 1b: match remaining servers by canonical `identity` alone (handles dynamic traffic-counter renames).
     let mut identity_buckets: HashMap<String, VecDeque<usize>> = HashMap::new();
     for (idx, srv) in old_sub_servers.iter().enumerate() {
         if !used_old[idx] {
@@ -86,6 +97,46 @@ pub(crate) fn preserve_subscription_server_ids(
             continue;
         };
         if let Some(bucket) = identity_buckets.get_mut(&key) {
+            if let Some(old_idx) = bucket.pop_front() {
+                srv.id = old_sub_servers[old_idx].id.clone();
+                srv.ping_ms = old_sub_servers[old_idx].ping_ms;
+                used_old[old_idx] = true;
+                matched_new[new_idx] = true;
+            }
+        }
+    }
+
+    type ExactMatchKey = (String, String, String, String, String, u16);
+    let mut exact_buckets: HashMap<ExactMatchKey, VecDeque<usize>> = HashMap::new();
+    for (idx, srv) in old_sub_servers.iter().enumerate() {
+        if !used_old[idx] {
+            exact_buckets
+                .entry((
+                    srv.name.clone(),
+                    srv.protocol.to_ascii_lowercase(),
+                    srv.transport.to_ascii_lowercase(),
+                    srv.security.to_ascii_lowercase(),
+                    srv.address.clone(),
+                    srv.port,
+                ))
+                .or_default()
+                .push_back(idx);
+        }
+    }
+
+    for (new_idx, srv) in new_servers.iter_mut().enumerate() {
+        if matched_new[new_idx] {
+            continue;
+        }
+        let key = (
+            srv.name.clone(),
+            srv.protocol.to_ascii_lowercase(),
+            srv.transport.to_ascii_lowercase(),
+            srv.security.to_ascii_lowercase(),
+            srv.address.clone(),
+            srv.port,
+        );
+        if let Some(bucket) = exact_buckets.get_mut(&key) {
             if let Some(old_idx) = bucket.pop_front() {
                 srv.id = old_sub_servers[old_idx].id.clone();
                 srv.ping_ms = old_sub_servers[old_idx].ping_ms;
@@ -419,6 +470,7 @@ pub async fn refresh_subscription(
     } else {
         None
     };
+    let sub_url_check = sub_url.clone();
     let fetched = tauri::async_runtime::spawn_blocking(move || {
         fetch_subscription(
             &sub_url,
@@ -446,8 +498,10 @@ pub async fn refresh_subscription(
             let sub_idx = updated
                 .subscriptions
                 .iter()
-                .position(|s| s.id == id)
-                .ok_or_else(|| "Подписка не найдена.".to_string())?;
+                .position(|s| s.id == id && s.url == sub_url_check)
+                .ok_or_else(|| {
+                    "Подписка была изменена или удалена во время обновления.".to_string()
+                })?;
             let prev_active_id = guard.active_server_id.clone();
             let (_, imported_count) = apply_subscription_refresh(&mut updated, sub_idx, fetched);
 
@@ -835,5 +889,159 @@ mod tests {
         };
         apply_subscription_refresh(&mut settings, 0, fetched);
         assert_eq!(settings.active_server_id.as_deref(), Some("sub-a-new"));
+    }
+
+    #[test]
+    fn matches_identity_before_name_and_handles_base64_vmess_ps_renames() {
+        use base64::{engine::general_purpose, Engine as _};
+        // Two nodes share identical label/host/port but different transports; panel swaps order.
+        let old = vec![
+            ServerProfile {
+                id: "id-ws".to_string(),
+                name: "CDN".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "WS".to_string(),
+                address: "cdn.example.com".to_string(),
+                port: 443,
+                ping_ms: Some(25),
+                raw_uri: Some(
+                    "vless://u1@cdn.example.com:443?type=ws&security=tls#CDN".to_string(),
+                ),
+                ..Default::default()
+            },
+            ServerProfile {
+                id: "id-grpc".to_string(),
+                name: "CDN".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "gRPC".to_string(),
+                address: "cdn.example.com".to_string(),
+                port: 443,
+                ping_ms: Some(90),
+                raw_uri: Some(
+                    "vless://u1@cdn.example.com:443?type=grpc&security=tls#CDN".to_string(),
+                ),
+                ..Default::default()
+            },
+        ];
+        let mut refreshed = vec![
+            ServerProfile {
+                id: "new-1".to_string(),
+                name: "CDN".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "gRPC".to_string(),
+                address: "cdn.example.com".to_string(),
+                port: 443,
+                raw_uri: Some(
+                    "vless://u1@cdn.example.com:443?type=grpc&security=tls#CDN".to_string(),
+                ),
+                ..Default::default()
+            },
+            ServerProfile {
+                id: "new-2".to_string(),
+                name: "CDN".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "WS".to_string(),
+                address: "cdn.example.com".to_string(),
+                port: 443,
+                raw_uri: Some(
+                    "vless://u1@cdn.example.com:443?type=ws&security=tls#CDN".to_string(),
+                ),
+                ..Default::default()
+            },
+        ];
+        preserve_subscription_server_ids(&old, &mut refreshed);
+        assert_eq!(refreshed[0].id, "id-grpc");
+        assert_eq!(refreshed[0].ping_ms, Some(90));
+        assert_eq!(refreshed[1].id, "id-ws");
+        assert_eq!(refreshed[1].ping_ms, Some(25));
+
+        // Base64 VMess node renamed via `ps` must still match by canonical outbound.
+        let v1_json = r#"{"v":"2","ps":"DE 10GB","add":"1.2.3.4","port":"443","id":"22222222-2222-2222-2222-222222222222","net":"ws","path":"/a","tls":"tls"}"#;
+        let v2_json = r#"{"v":"2","ps":"DE 9GB","add":"1.2.3.4","port":"443","id":"22222222-2222-2222-2222-222222222222","net":"ws","path":"/a","tls":"tls"}"#;
+        let mut old_vm = crate::xray::parser::parse_single_uri(&format!(
+            "vmess://{}",
+            general_purpose::STANDARD.encode(v1_json.as_bytes())
+        ))
+        .unwrap();
+        old_vm.id = "vmess-keep".to_string();
+        old_vm.ping_ms = Some(55);
+        let new_vm = crate::xray::parser::parse_single_uri(&format!(
+            "vmess://{}",
+            general_purpose::STANDARD.encode(v2_json.as_bytes())
+        ))
+        .unwrap();
+        let mut list = vec![new_vm];
+        preserve_subscription_server_ids(&[old_vm], &mut list);
+        assert_eq!(list[0].id, "vmess-keep");
+        assert_eq!(list[0].ping_ms, Some(55));
+
+        // Duplicate identical configs with distinct labels must keep their own IDs when reordered.
+        let dup_old = vec![
+            ServerProfile {
+                id: "dup-main".to_string(),
+                name: "DE Main".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "TCP".to_string(),
+                address: "de.example.com".to_string(),
+                port: 443,
+                ping_ms: Some(30),
+                raw_uri: Some(
+                    "vless://u2@de.example.com:443?type=tcp&security=tls#DE%20Main".to_string(),
+                ),
+                ..Default::default()
+            },
+            ServerProfile {
+                id: "dup-backup".to_string(),
+                name: "DE Backup".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "TCP".to_string(),
+                address: "de.example.com".to_string(),
+                port: 443,
+                ping_ms: Some(45),
+                raw_uri: Some(
+                    "vless://u2@de.example.com:443?type=tcp&security=tls#DE%20Backup".to_string(),
+                ),
+                ..Default::default()
+            },
+        ];
+        let mut dup_new = vec![
+            ServerProfile {
+                id: "fresh-1".to_string(),
+                name: "DE Backup".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "TCP".to_string(),
+                address: "de.example.com".to_string(),
+                port: 443,
+                raw_uri: Some(
+                    "vless://u2@de.example.com:443?type=tcp&security=tls#DE%20Backup".to_string(),
+                ),
+                ..Default::default()
+            },
+            ServerProfile {
+                id: "fresh-2".to_string(),
+                name: "DE Main".to_string(),
+                protocol: "VLESS".to_string(),
+                security: "TLS".to_string(),
+                transport: "TCP".to_string(),
+                address: "de.example.com".to_string(),
+                port: 443,
+                raw_uri: Some(
+                    "vless://u2@de.example.com:443?type=tcp&security=tls#DE%20Main".to_string(),
+                ),
+                ..Default::default()
+            },
+        ];
+        preserve_subscription_server_ids(&dup_old, &mut dup_new);
+        assert_eq!(dup_new[0].id, "dup-backup");
+        assert_eq!(dup_new[0].ping_ms, Some(45));
+        assert_eq!(dup_new[1].id, "dup-main");
+        assert_eq!(dup_new[1].ping_ms, Some(30));
     }
 }

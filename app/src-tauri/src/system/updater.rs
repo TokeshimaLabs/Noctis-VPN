@@ -1,6 +1,7 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::UpdaterExt;
@@ -16,8 +17,50 @@ const MAX_API_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_INSTALLER_BYTES: usize = 150 * 1024 * 1024;
 
 pub struct DownloadedInstaller {
+    pub dir: std::path::PathBuf,
     pub path: std::path::PathBuf,
+    pub sha256: [u8; 32],
     pub version: String,
+    /// Open `FILE_SHARE_READ`-only handle held across migration + `ShellExecuteExW` so no
+    /// sibling process can overwrite or replace the verified installer in `%TEMP%` before UAC.
+    _read_lock: std::fs::File,
+}
+
+impl DownloadedInstaller {
+    /// Re-hashes the locked file handle right before launch to guarantee byte-for-byte integrity.
+    pub fn verify_locked_integrity(&mut self) -> Result<(), String> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Seek, SeekFrom};
+
+        self._read_lock
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Не удалось перечитать файл установщика: {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = self
+                ._read_lock
+                .read(&mut buf)
+                .map_err(|e| format!("Ошибка проверки целостности установщика: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual: [u8; 32] = hasher.finalize().into();
+        if actual != self.sha256 {
+            return Err(
+                "Контрольная сумма временного установщика изменилась до запуска — установка отменена."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn cleanup(self) {
+        drop(self._read_lock);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -165,8 +208,7 @@ fn check_github_releases(
     let release_notes = json
         .get("body")
         .and_then(Value::as_str)
-        .map(|s| s.trim().chars().take(1500).collect::<String>())
-        .filter(|s| !s.is_empty());
+        .and_then(|s| format_release_notes(s, 1500));
 
     let assets = json
         .get("assets")
@@ -250,7 +292,10 @@ pub async fn check_updates(
                         update.version.trim_start_matches(['v', 'V'])
                     ),
                     download_url: None,
-                    release_notes: update.body.clone(),
+                    release_notes: update
+                        .body
+                        .as_deref()
+                        .and_then(|s| format_release_notes(s, 1500)),
                     message: None,
                 }),
                 Ok(None) => Ok(UpdateCheckResult {
@@ -353,8 +398,6 @@ pub async fn download_verified_installer(
     app: &AppHandle,
     http_proxy_url: Option<String>,
 ) -> Result<DownloadedInstaller, String> {
-    use std::io::Write as _;
-
     let pk = updater_pubkey().ok_or_else(|| {
         "Эта сборка не содержит публичный ключ Ed25519 — скачайте установщик вручную со страницы GitHub Releases."
             .to_string()
@@ -365,7 +408,7 @@ pub async fn download_verified_installer(
         .pubkey(pk.to_string())
         .endpoints(vec![endpoint])
         .map_err(|e| format!("Некорректный endpoint апдейтера: {e}"))?
-        .version_comparator(|_, _| true)
+        .version_comparator(|current, remote| remote.version >= current)
         .timeout(Duration::from_secs(300));
     if let Some(ref raw_proxy) = http_proxy_url {
         if let Ok(proxy_url) = Url::parse(raw_proxy) {
@@ -416,6 +459,9 @@ pub async fn download_verified_installer(
         );
     }
 
+    use sha2::{Digest, Sha256};
+    let expected_sha256: [u8; 32] = Sha256::digest(&bytes).into();
+
     let temp_dir = std::env::temp_dir();
     if crate::system::autostart::has_reparse_point_in_ancestors(&temp_dir) {
         return Err(
@@ -423,24 +469,187 @@ pub async fn download_verified_installer(
                 .to_string(),
         );
     }
-    let file_name = format!("Noctis-setup-{}.exe", crate::system::random_hex_128());
-    let path = temp_dir.join(file_name);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let subdir = temp_dir.join(format!("noctis-inst-{}", crate::system::random_hex_128()));
+    std::fs::create_dir(&subdir)
+        .map_err(|e| format!("Не удалось создать временную папку установщика: {e}"))?;
+    let (path, read_lock) = match write_and_lock_installer_file(&subdir, &bytes) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&subdir);
+            return Err(err);
+        }
+    };
+
+    let mut inst = DownloadedInstaller {
+        dir: subdir,
+        path,
+        sha256: expected_sha256,
+        version: update.version,
+        _read_lock: read_lock,
+    };
+    if let Err(err) = inst.verify_locked_integrity() {
+        inst.cleanup();
+        return Err(err);
+    }
+    Ok(inst)
+}
+
+fn write_and_lock_installer_file(
+    subdir: &Path,
+    bytes: &[u8],
+) -> Result<(PathBuf, std::fs::File), String> {
+    use std::io::Write as _;
+
+    let path = subdir.join("Noctis-setup.exe");
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `FILE_SHARE_READ` (1): prevent other processes from opening for write/delete during write.
+        open_opts.share_mode(1);
+    }
+    let mut file = open_opts
         .open(&path)
         .map_err(|e| format!("Не удалось создать временный файл установщика: {e}"))?;
-    if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&path);
-        return Err(format!("Не удалось записать установщик на диск: {e}"));
-    }
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("Не удалось записать установщик на диск: {e}"))?;
+    // Close the write handle BEFORE reopening read-only with `FILE_SHARE_READ` — otherwise Windows
+    // returns ERROR_SHARING_VIOLATION because the open write handle conflicts with `share_mode(1)`.
+    // Callers follow up with `verify_locked_integrity()` across the locked read handle before launch.
     drop(file);
 
-    Ok(DownloadedInstaller {
-        path,
-        version: update.version,
-    })
+    let mut ro_opts = std::fs::OpenOptions::new();
+    ro_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        ro_opts.share_mode(1);
+    }
+    let read_lock = ro_opts
+        .open(&path)
+        .map_err(|e| format!("Не удалось заблокировать файл установщика: {e}"))?;
+    Ok((path, read_lock))
+}
+
+/// Removes leftover `%TEMP%\noctis-inst-*` installer staging directories older than 24 hours.
+pub fn cleanup_stale_installer_dirs() {
+    let temp_dir = std::env::temp_dir();
+    if crate::system::autostart::has_reparse_point_in_ancestors(&temp_dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&temp_dir) else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(24 * 3600))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.starts_with("noctis-inst-") {
+            continue;
+        }
+        let path = entry.path();
+        if crate::system::autostart::has_reparse_point_in_ancestors(&path) {
+            continue;
+        }
+        let is_old = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|mtime| mtime < cutoff);
+        if is_old && path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Replaces inline markdown links `[label](https://...)` with plain `label`.
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_br) = rest.find('[') {
+        out.push_str(&rest[..open_br]);
+        let after_br = &rest[open_br + 1..];
+        let Some(mid) = after_br.find("](") else {
+            out.push('[');
+            rest = after_br;
+            continue;
+        };
+        let label = &after_br[..mid];
+        let after_url_open = &after_br[mid + 2..];
+        let Some(close_paren) = after_url_open.find(')') else {
+            out.push('[');
+            rest = after_br;
+            continue;
+        };
+        out.push_str(label);
+        rest = &after_url_open[close_paren + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Converts raw markdown release notes into clean, line-bounded plain text for the in-app dialog.
+fn format_release_notes(raw: &str, max_chars: usize) -> Option<String> {
+    let mut lines_out: Vec<(String, bool)> = Vec::new();
+    let mut char_count = 0usize;
+    let mut truncated = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !lines_out.is_empty()
+                && !lines_out.last().is_some_and(|(s, _)| s.is_empty())
+                && char_count + 1 < max_chars
+            {
+                lines_out.push((String::new(), false));
+                char_count += 1;
+            }
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#');
+        let cleaned = strip_markdown_links(trimmed.trim_start_matches('#').trim_start())
+            .replace("**", "")
+            .replace('`', "");
+        let normalized = if let Some(rest) = cleaned
+            .strip_prefix("- ")
+            .or_else(|| cleaned.strip_prefix("* "))
+        {
+            format!("• {rest}")
+        } else {
+            cleaned
+        };
+        let line_chars = normalized.chars().count();
+        let extra = usize::from(!lines_out.is_empty());
+        if char_count + extra + line_chars > max_chars {
+            truncated = true;
+            break;
+        }
+        lines_out.push((normalized, is_heading));
+        char_count += extra + line_chars;
+    }
+    if truncated {
+        // Never leave a dangling section header (or blank line) right above the ellipsis.
+        while lines_out
+            .last()
+            .is_some_and(|(text, is_heading)| *is_heading || text.is_empty())
+        {
+            lines_out.pop();
+        }
+    }
+    let mut out = lines_out
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if truncated && !out.is_empty() {
+        out.push_str("\n…");
+    }
+    let final_text = out.trim().to_string();
+    (!final_text.is_empty()).then_some(final_text)
 }
 
 /// Opens a verified Noctis GitHub Releases URL in the user's default browser.
@@ -529,5 +738,60 @@ mod tests {
             .expect("plugins.updater must be an object for tauri-plugin-updater startup");
         assert!(updater.get("pubkey").and_then(Value::as_str).is_some());
         assert!(updater.get("endpoints").and_then(Value::as_array).is_some());
+    }
+
+    #[test]
+    fn locks_and_verifies_installer_file_without_sharing_violation() {
+        use sha2::{Digest, Sha256};
+
+        let subdir = std::env::temp_dir().join(format!(
+            "noctis-inst-test-{}",
+            crate::system::random_hex_128()
+        ));
+        std::fs::create_dir(&subdir).unwrap();
+        let payload = b"MZ\x90\x00test-installer-payload";
+        let expected_sha256: [u8; 32] = Sha256::digest(payload).into();
+
+        let (path, read_lock) = write_and_lock_installer_file(&subdir, payload)
+            .expect("must lock without sharing error");
+        let mut inst = DownloadedInstaller {
+            dir: subdir.clone(),
+            path: path.clone(),
+            sha256: expected_sha256,
+            version: "0.4.10".to_string(),
+            _read_lock: read_lock,
+        };
+        inst.verify_locked_integrity()
+            .expect("locked integrity verification must succeed");
+
+        #[cfg(windows)]
+        {
+            // While `read_lock` is held with FILE_SHARE_READ, opening for write must be rejected.
+            let write_attempt = std::fs::OpenOptions::new().write(true).open(&path);
+            assert!(
+                write_attempt.is_err(),
+                "installer must remain write-locked while DownloadedInstaller is alive"
+            );
+        }
+
+        inst.cleanup();
+        assert!(!subdir.exists());
+    }
+
+    #[test]
+    fn formats_release_notes_without_markdown_and_truncates_on_line_boundary() {
+        let raw = "### Added\n- **Feature A** with `code`\n* **Feature B** via [PR #12](https://github.com/example/pull/12)\n\n### Fixed\n- Bug fix\n";
+        let formatted = format_release_notes(raw, 200).unwrap();
+        assert!(!formatted.contains("**"));
+        assert!(!formatted.contains('`'));
+        assert!(!formatted.contains("###"));
+        assert!(!formatted.contains("https://"));
+        assert!(formatted
+            .contains("Added\n• Feature A with code\n• Feature B via PR #12\n\nFixed\n• Bug fix"));
+
+        let truncated = format_release_notes(raw, 35).unwrap();
+        assert!(truncated.ends_with("\n…"));
+        assert!(truncated.contains("• Feature A with code"));
+        assert!(!truncated.contains("Feature B"));
     }
 }

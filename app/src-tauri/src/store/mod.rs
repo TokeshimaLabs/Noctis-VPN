@@ -831,6 +831,7 @@ fn encrypt_cached(
     plain: &str,
     cache: &Mutex<HashMap<[u8; 32], String>>,
     used_keys: &mut HashSet<[u8; 32]>,
+    cap: usize,
 ) -> Result<String, String> {
     use crate::system::dpapi::encrypt_string;
     let key = sha256_key(plain);
@@ -845,7 +846,7 @@ fn encrypt_cached(
     }
     let encrypted = encrypt_string(plain)?;
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.len() >= MAX_DPAPI_CACHE_ENTRIES {
+    if guard.len() >= cap {
         guard.clear();
     }
     guard.insert(key, encrypted.clone());
@@ -858,19 +859,22 @@ fn encrypt_settings_secrets(
 ) -> Result<(), String> {
     use crate::system::dpapi::is_encrypted;
     let mut used_keys = HashSet::new();
+    let needed = settings.servers.len() * 2 + settings.subscriptions.len() + 2;
+    let cap = MAX_DPAPI_CACHE_ENTRIES.max(needed.saturating_mul(2));
 
     if !settings.prefs.lan_pass.is_empty() && !is_encrypted(&settings.prefs.lan_pass) {
-        settings.prefs.lan_pass = encrypt_cached(&settings.prefs.lan_pass, cache, &mut used_keys)?;
+        settings.prefs.lan_pass =
+            encrypt_cached(&settings.prefs.lan_pass, cache, &mut used_keys, cap)?;
     }
     for sub in &mut settings.subscriptions {
         if !sub.url.is_empty() && !is_encrypted(&sub.url) {
-            sub.url = encrypt_cached(&sub.url, cache, &mut used_keys)?;
+            sub.url = encrypt_cached(&sub.url, cache, &mut used_keys, cap)?;
         }
     }
     for srv in &mut settings.servers {
         if let Some(ref mut uri) = srv.raw_uri {
             if !uri.is_empty() && !is_encrypted(uri) {
-                *uri = encrypt_cached(uri, cache, &mut used_keys)?;
+                *uri = encrypt_cached(uri, cache, &mut used_keys, cap)?;
             }
         }
         if srv.outbound.is_null() {
@@ -882,7 +886,7 @@ fn encrypt_settings_secrets(
         let raw = zeroize::Zeroizing::new(
             serde_json::to_string(&srv.outbound).map_err(|e| e.to_string())?,
         );
-        srv.outbound = serde_json::Value::String(encrypt_cached(&raw, cache, &mut used_keys)?);
+        srv.outbound = serde_json::Value::String(encrypt_cached(&raw, cache, &mut used_keys, cap)?);
     }
     cache
         .lock()
@@ -894,11 +898,12 @@ fn encrypt_settings_secrets(
 fn decrypt_and_cache(
     enc: &str,
     cache: Option<&Mutex<HashMap<[u8; 32], String>>>,
+    cap: usize,
 ) -> Result<zeroize::Zeroizing<String>, String> {
     let plain = crate::system::dpapi::decrypt_string(enc)?;
     if let Some(c) = cache {
         let mut guard = c.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= MAX_DPAPI_CACHE_ENTRIES {
+        if guard.len() >= cap {
             guard.clear();
         }
         guard.insert(sha256_key(&plain), enc.to_string());
@@ -911,23 +916,26 @@ fn decrypt_settings_secrets(
     cache: Option<&Mutex<HashMap<[u8; 32], String>>>,
 ) -> Result<(), String> {
     use crate::system::dpapi::is_encrypted;
+    let needed = settings.servers.len() * 2 + settings.subscriptions.len() + 2;
+    let cap = MAX_DPAPI_CACHE_ENTRIES.max(needed.saturating_mul(2));
 
     if is_encrypted(&settings.prefs.lan_pass) {
-        settings.prefs.lan_pass = decrypt_and_cache(&settings.prefs.lan_pass, cache)?.to_string();
+        settings.prefs.lan_pass =
+            decrypt_and_cache(&settings.prefs.lan_pass, cache, cap)?.to_string();
     }
     for sub in &mut settings.subscriptions {
         if is_encrypted(&sub.url) {
-            sub.url = decrypt_and_cache(&sub.url, cache)?.to_string();
+            sub.url = decrypt_and_cache(&sub.url, cache, cap)?.to_string();
         }
     }
     for srv in &mut settings.servers {
         if let Some(ref mut uri) = srv.raw_uri {
             if is_encrypted(uri) {
-                *uri = decrypt_and_cache(uri, cache)?.to_string();
+                *uri = decrypt_and_cache(uri, cache, cap)?.to_string();
             }
         }
         if let Some(enc) = srv.outbound.as_str().filter(|s| is_encrypted(s)) {
-            let plain = decrypt_and_cache(enc, cache)?;
+            let plain = decrypt_and_cache(enc, cache, cap)?;
             srv.outbound = serde_json::from_str(&plain)
                 .map_err(|e| format!("Повреждённый JSON в расшифрованном профиле сервера: {e}"))?;
         }

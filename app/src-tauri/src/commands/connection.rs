@@ -43,7 +43,8 @@ pub(crate) fn validate_and_start_xray(
     if !issues.is_empty() {
         let tags: Vec<String> = issues.into_iter().map(|i| i.tag).collect();
         if stop_on_invalid_geo {
-            let _ = xray.stop(Some(app));
+            // Stop only if our generation is still current, and preserve any active WFP Kill Switch (fail-closed).
+            let _ = xray.stop_if_gen_preserving_kill_switch(app, expected_gen);
             return Err(format!(
                 "Подключение остановлено: неизвестные geo-теги в пресете: {}.",
                 tags.join(", ")
@@ -118,7 +119,8 @@ pub(crate) fn connect_blocking_if_gen(
         Some(my_gen),
         false,
     ) {
-        Ok(_) => CasConnectOutcome::Connected,
+        Ok(st) if st.connected => CasConnectOutcome::Connected,
+        Ok(_) => CasConnectOutcome::Superseded,
         Err(error) => CasConnectOutcome::Failed {
             claimed_gen: Some(my_gen),
             error,
@@ -133,8 +135,15 @@ pub(crate) fn connect_blocking(
     // Mark in-flight connect BEFORE locking settings so any concurrent `save_preferences` or
     // `select_server` that runs after we read `prefs` is guaranteed to see `is_connecting() == true`
     // and restart with the newly saved settings.
-    let _connecting = state.xray.begin_connecting();
-    let (prefs, server, preset, my_gen) = {
+    let connecting = state.xray.begin_connecting();
+    let st_before = state.xray.status();
+    crate::system::tray::refresh_tray_status(
+        app,
+        st_before.connected,
+        st_before.server_name.as_deref(),
+        st_before.degraded,
+    );
+    let plan = (|| {
         let guard = state
             .settings
             .lock()
@@ -156,11 +165,25 @@ pub(crate) fn connect_blocking(
         // Bump generation INSIDE `settings.lock()` so a concurrent `save_preferences` or
         // `select_server` that acquires `settings.lock()` afterward always gets a strictly higher gen.
         let my_gen = state.xray.bump_generation();
-        (state.effective_prefs(&guard.prefs), srv, preset, my_gen)
+        Ok::<_, String>((state.effective_prefs(&guard.prefs), srv, preset, my_gen))
+    })();
+    let (prefs, server, preset, my_gen) = match plan {
+        Ok(p) => p,
+        Err(err) => {
+            drop(connecting);
+            let st = state.xray.status();
+            crate::system::tray::refresh_tray_status(
+                app,
+                st.connected,
+                st.server_name.as_deref(),
+                st.degraded,
+            );
+            return Err(err);
+        }
     };
 
     let res_dir = app.path().resource_dir().ok();
-    validate_and_start_xray(
+    let res = validate_and_start_xray(
         app,
         &state.xray,
         &state.geo_index,
@@ -171,7 +194,20 @@ pub(crate) fn connect_blocking(
         &preset,
         Some(my_gen),
         false,
-    )
+    );
+    if !res.as_ref().is_ok_and(|s| s.connected) {
+        // Release `is_connecting` BEFORE refreshing tray so menu label returns to "Подключить VPN"
+        // both on errors and on cancelled/superseded starts (`Ok(status{connected: false})`).
+        drop(connecting);
+        let st = state.xray.status();
+        crate::system::tray::refresh_tray_status(
+            app,
+            st.connected,
+            st.server_name.as_deref(),
+            st.degraded,
+        );
+    }
+    res
 }
 
 #[tauri::command]
@@ -267,10 +303,24 @@ pub async fn select_server(
                 Some(my_gen),
                 false,
             ) {
-                Ok(st) => Ok(st),
+                Ok(st) => {
+                    if !st.connected {
+                        drop(_connecting_guard);
+                        let cur = xray.status();
+                        crate::system::tray::refresh_tray_status(
+                            &app,
+                            cur.connected,
+                            cur.server_name.as_deref(),
+                            cur.degraded,
+                        );
+                    }
+                    Ok(st)
+                }
                 Err(err) => {
                     // `active_server_id` is already saved, so return Ok with `status.error`
                     // instead of Err so the UI keeps selection synced with persisted state.
+                    drop(_connecting_guard);
+                    xray.clear_desired_connected_if_gen(my_gen);
                     let mut st = xray.status();
                     st.error = Some(err);
                     crate::system::tray::refresh_tray_status(

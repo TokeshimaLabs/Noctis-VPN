@@ -19,8 +19,8 @@ use crate::{
     store::{Preferences, RoutingPreset, ServerProfile},
     system::{
         check_port_available, enable_system_proxy, flush_dns_cache, is_elevated,
-        pick_free_local_port, random_hex_128, restore_system_proxy, tray::refresh_tray_status,
-        wfp::WfpKillSwitch, JobGuard,
+        pick_free_local_port, random_hex_128, restore_system_proxy,
+        tray::refresh_tray_status_nonblocking, wfp::WfpKillSwitch, JobGuard,
     },
     xray::config::{build_delay_probe_config, build_xray_config_for_version},
 };
@@ -95,9 +95,11 @@ pub struct XrayManager {
     generation: Arc<AtomicU64>,
     in_flight_connects: AtomicUsize,
     /// Tracks whether the user intends VPN to stay connected (cleared only by explicit `stop()`).
-    desired_connected: AtomicBool,
+    desired_connected: Arc<AtomicBool>,
     degraded: AtomicBool,
     last_start: Mutex<Option<Instant>>,
+    /// Timestamp of the last SUCCESSFUL Xray start (unlike `last_start`, excludes failed attempts).
+    last_successful_start: Mutex<Option<Instant>>,
     session: Arc<Mutex<Option<ActiveSession>>>,
     /// Dynamic WFP Kill Switch kept outside `ActiveSession` so it stays active if `xray.exe` crashes.
     kill_switch: Arc<Mutex<Option<WfpKillSwitch>>>,
@@ -118,9 +120,10 @@ impl XrayManager {
             lifecycle: Arc::new(Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
             in_flight_connects: AtomicUsize::new(0),
-            desired_connected: AtomicBool::new(false),
+            desired_connected: Arc::new(AtomicBool::new(false)),
             degraded: AtomicBool::new(false),
             last_start: Mutex::new(None),
+            last_successful_start: Mutex::new(None),
             session: Arc::new(Mutex::new(None)),
             kill_switch: Arc::new(Mutex::new(None)),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
@@ -154,6 +157,13 @@ impl XrayManager {
             .map(|t| t.elapsed())
     }
 
+    pub fn last_successful_start_instant(&self) -> Option<Instant> {
+        *self
+            .last_successful_start
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn health_probe_endpoint(&self) -> Option<(u16, String)> {
         self.session
             .lock()
@@ -177,6 +187,20 @@ impl XrayManager {
 
     pub fn is_desired_connected(&self) -> bool {
         self.desired_connected.load(Ordering::Acquire)
+    }
+
+    /// Atomically clears `desired_connected` only if `expected_gen` is still current and no
+    /// session is active, preventing a failing background restart from wiping a newer connect's flag.
+    pub fn clear_desired_connected_if_gen(&self, expected_gen: u64) {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let has_session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if !has_session && self.generation.load(Ordering::Acquire) == expected_gen {
+            self.desired_connected.store(false, Ordering::Release);
+        }
     }
 
     /// Returns an authenticated loopback SOCKS5 URL routed through the SSRF-hardened `health-in`
@@ -259,7 +283,7 @@ impl XrayManager {
     }
 
     pub fn push_log(&self, app: Option<&AppHandle>, level: &str, message: impl Into<String>) {
-        push_log_shared(&self.logs, &self.log_seq, app, level, message.into());
+        push_log_shared(&self.logs, &self.log_seq, app, level, message.into(), true);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -282,15 +306,69 @@ impl XrayManager {
         } else {
             self.generation.load(Ordering::Acquire)
         };
-        let _conn_guard = self.begin_connecting();
-
         let is_tun = prefs.proxy_mode == "tun";
         let want_kill_switch = is_tun && prefs.kill_switch;
+        let had_active_session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let had_kill_switch = self
+            .kill_switch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
 
         // Keep existing WFP Kill Switch locked during in-place TUN restarts so no packets leak
-        // between stopping old xray.exe and starting the new one; drop it if leaving TUN / disabling KS.
-        let _ = self.stop_session_internal(Some(app), !want_kill_switch);
+        // between stopping old xray.exe and starting the new one; still send log entries to UI
+        // (`Some(app)`) while suppressing transient disconnected status/tray flicker (`emit_status = false`).
+        let _ = self.stop_session_internal(Some(app), !want_kill_switch, false);
 
+        let res = {
+            let _conn_guard = self.begin_connecting();
+            self.start_locked(
+                app,
+                data_dir,
+                resource_dir,
+                prefs,
+                server,
+                preset,
+                start_gen,
+                is_tun,
+                want_kill_switch,
+            )
+        };
+        // `_conn_guard` is now dropped, so `refresh_tray_status` sees the real post-attempt state.
+        // Skip emitting a transient "disconnected" state if a newer generation already superseded us.
+        if !res.as_ref().is_ok_and(|s| s.connected)
+            && self.generation.load(Ordering::Acquire) == start_gen
+        {
+            if had_active_session || had_kill_switch {
+                let st = self.status();
+                let reset_traffic = TrafficStats::default();
+                refresh_tray_status_nonblocking(app, false, None, false);
+                let _ = app.emit("xray-traffic", &reset_traffic);
+                let _ = app.emit("connection-state", &st);
+            } else if res.is_err() {
+                refresh_tray_status_nonblocking(app, false, None, false);
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_locked(
+        &self,
+        app: &AppHandle,
+        data_dir: &Path,
+        resource_dir: Option<&Path>,
+        prefs: &Preferences,
+        server: &ServerProfile,
+        preset: &RoutingPreset,
+        start_gen: u64,
+        is_tun: bool,
+        want_kill_switch: bool,
+    ) -> Result<ConnectionStatus, String> {
         if is_tun && !is_elevated() {
             let _ = self
                 .kill_switch
@@ -350,7 +428,8 @@ impl XrayManager {
         )?;
         let config_json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
 
-        // Mark startup timestamp before spawning xray so netwatch ignores Wintun bring-up events.
+        // Mark startup attempt timestamp before spawning xray so netwatch ignores Wintun bring-up events.
+        // (`last_successful_start` is updated ONLY after startup actually succeeds.)
         *self.last_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         self.degraded.store(false, Ordering::Release);
 
@@ -370,12 +449,14 @@ impl XrayManager {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let started_flag = Arc::new(AtomicBool::new(false));
+        let capture_startup = Arc::new(AtomicBool::new(true));
         let startup_lines = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(32)));
+        let debug_mode = prefs.debug_mode;
 
         // Stream stdout/stderr immediately so startup readiness and errors are captured live.
-        for stream in [
-            stdout.map(|s| Box::new(s) as Box<dyn Read + Send>),
-            stderr.map(|s| Box::new(s) as Box<dyn Read + Send>),
+        for (stream, is_stderr) in [
+            stdout.map(|s| (Box::new(s) as Box<dyn Read + Send>, false)),
+            stderr.map(|s| (Box::new(s) as Box<dyn Read + Send>, true)),
         ]
         .into_iter()
         .flatten()
@@ -383,6 +464,7 @@ impl XrayManager {
             let logs = Arc::clone(&self.logs);
             let seq = Arc::clone(&self.log_seq);
             let started = Arc::clone(&started_flag);
+            let capturing = Arc::clone(&capture_startup);
             let captured = Arc::clone(&startup_lines);
             let app_clone = app.clone();
             thread::spawn(move || {
@@ -392,19 +474,46 @@ impl XrayManager {
                     if trimmed.is_empty() {
                         continue;
                     }
+                    let lower = trimmed.to_ascii_lowercase();
                     let redacted = redact_log_line(trimmed);
-                    if trimmed.to_ascii_lowercase().contains(" started") {
+                    if lower.contains(" started") {
                         started.store(true, Ordering::Relaxed);
                     }
-                    {
+                    if capturing.load(Ordering::Relaxed) {
                         let mut buf = captured.lock().unwrap_or_else(|e| e.into_inner());
                         if buf.len() >= 32 {
                             buf.pop_front();
                         }
                         buf.push_back(redacted.clone());
                     }
-                    let level = classify_xray_log_level(trimmed);
-                    push_log_shared(&logs, &seq, Some(&app_clone), level, redacted);
+                    let level = classify_xray_log_level_lower(&lower);
+                    // In Debug mode Xray writes high-frequency access lines to stdout; keep them
+                    // and `[Info]`/`[Debug]` in memory/UI only so visited domains never land in
+                    // `noctis.log`, while persisting ALL stderr lines (full Go panic/fatal stacks)
+                    // plus stdout WARN/ERROR and startup diagnostics to disk.
+                    let is_access = lower.contains("from ")
+                        && (lower.contains(" accepted ") || lower.contains(" rejected "));
+                    let persist_to_disk = if debug_mode {
+                        if is_stderr {
+                            !is_access && !lower.contains("[debug]")
+                        } else {
+                            !is_access
+                                && !lower.contains("[info]")
+                                && !lower.contains("[debug]")
+                                && (matches!(level, "ERROR" | "WARN")
+                                    || capturing.load(Ordering::Relaxed))
+                        }
+                    } else {
+                        !matches!(level, "DEBUG")
+                    };
+                    push_log_shared(
+                        &logs,
+                        &seq,
+                        Some(&app_clone),
+                        level,
+                        redacted,
+                        persist_to_disk,
+                    );
                 }
             });
         }
@@ -467,6 +576,7 @@ impl XrayManager {
                 return Err(format!("Xray-core завершился при запуске ({exit_status})."));
             }
         }
+        capture_startup.store(false, Ordering::Relaxed);
 
         if self.generation.load(Ordering::Acquire) != start_gen {
             let _ = child.kill();
@@ -576,6 +686,8 @@ impl XrayManager {
         let stop_watch = Arc::clone(&stop_flag);
         let app_watch = app.clone();
         let data_dir_watch = data_dir.to_path_buf();
+        let auto_reconnect_watch = prefs.auto_reconnect_network;
+        let desired_watch = Arc::clone(&self.desired_connected);
 
         thread::spawn(move || {
             let mut prev_up: u64 = 0;
@@ -631,6 +743,11 @@ impl XrayManager {
                         flush_dns_cache();
                     }
                     let ks_still_on = ks_arc.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+                    if !ks_still_on && !auto_reconnect_watch {
+                        // Without auto-reconnect or Kill Switch, clear `desired_connected` so the
+                        // tray menu shows "Подключить VPN" instead of a stuck "Отключить VPN".
+                        desired_watch.store(false, Ordering::Release);
+                    }
                     let reason = if ks_still_on {
                         format!(
                             "Xray-core неожиданно завершился ({st}). Kill Switch блокирует трафик — переподключитесь или нажмите «Снять Kill Switch»."
@@ -644,10 +761,11 @@ impl XrayManager {
                         Some(&app_watch),
                         "ERROR",
                         reason.clone(),
+                        true,
                     );
                     let reset = TrafficStats::default();
                     *traffic_arc.lock().unwrap_or_else(|e| e.into_inner()) = reset.clone();
-                    refresh_tray_status(&app_watch, false, None, false);
+                    refresh_tray_status_nonblocking(&app_watch, false, None, false);
                     let _ = app_watch.emit("xray-traffic", &reset);
                     let _ = app_watch.emit(
                         "connection-state",
@@ -690,10 +808,31 @@ impl XrayManager {
             }
         });
 
-        *self.last_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        refresh_tray_status(app, true, Some(&server.name), false);
+        let now_ok = Instant::now();
+        *self.last_start.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ok);
+        *self
+            .last_successful_start
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(now_ok);
+        refresh_tray_status_nonblocking(app, true, Some(&server.name), false);
         let _ = app.emit("connection-state", &status);
         Ok(status)
+    }
+
+    /// Stops an active session due to a restart validation error (e.g. unknown geo-tags) ONLY if
+    /// `expected_gen` is still current, while preserving any active WFP Kill Switch (fail-closed).
+    pub fn stop_if_gen_preserving_kill_switch(
+        &self,
+        app: &AppHandle,
+        expected_gen: Option<u64>,
+    ) -> Result<ConnectionStatus, String> {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exp) = expected_gen {
+            if self.generation.load(Ordering::Acquire) != exp {
+                return Ok(self.status());
+            }
+        }
+        self.stop_session_internal(Some(app), false, true)
     }
 
     pub fn stop(&self, app: Option<&AppHandle>) -> Result<ConnectionStatus, String> {
@@ -703,7 +842,7 @@ impl XrayManager {
         self.bump_generation();
         let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         self.desired_connected.store(false, Ordering::Release);
-        self.stop_session_internal(app, true)
+        self.stop_session_internal(app, true, true)
     }
 
     /// Stops any running/in-flight Xray session and executes `f` while holding `lifecycle` so
@@ -731,7 +870,8 @@ impl XrayManager {
         let was_active = was_connected || was_connecting;
         // Preserve any already-active WFP Kill Switch across planned swaps or rollbacks so
         // core updates/resets can never silently drop a crash-held Kill Switch.
-        let _ = self.stop_session_internal(app, !(was_active || preserve_kill_switch || had_ks));
+        let _ =
+            self.stop_session_internal(app, !(was_active || preserve_kill_switch || had_ks), true);
         (was_active, post_gen, f())
     }
 
@@ -739,6 +879,7 @@ impl XrayManager {
         &self,
         app: Option<&AppHandle>,
         drop_kill_switch: bool,
+        emit_status: bool,
     ) -> Result<ConnectionStatus, String> {
         self.degraded.store(false, Ordering::Release);
         let taken = self
@@ -785,10 +926,12 @@ impl XrayManager {
             kill_switch_active: ks_active,
             ..Default::default()
         };
-        if let Some(app_handle) = app {
-            refresh_tray_status(app_handle, false, None, false);
-            let _ = app_handle.emit("xray-traffic", &reset_traffic);
-            let _ = app_handle.emit("connection-state", &status);
+        if emit_status {
+            if let Some(app_handle) = app {
+                refresh_tray_status_nonblocking(app_handle, false, None, false);
+                let _ = app_handle.emit("xray-traffic", &reset_traffic);
+                let _ = app_handle.emit("connection-state", &status);
+            }
         }
         Ok(status)
     }
@@ -1157,19 +1300,7 @@ fn spawn_xray_with_stdin(
     capture_output: bool,
 ) -> Result<(Child, JobGuard), String> {
     let mut cmd = Command::new(xray_bin);
-    if let Some(bin_dir) = xray_bin.parent() {
-        cmd.current_dir(bin_dir);
-    }
-    for var in [
-        "XRAY_BROWSER_DIALER",
-        "XRAY_LOCATION_CERT",
-        "XRAY_LOCATION_CONFIG",
-        "XRAY_LOCATION_CONFDIR",
-        "XRAY_CONF_GEOLOADER",
-        "SSLKEYLOGFILE",
-    ] {
-        cmd.env_remove(var);
-    }
+    crate::xray::updater::harden_xray_command(&mut cmd, xray_bin);
     cmd.args(["run", "-c", "stdin:"])
         .env("XRAY_LOCATION_ASSET", geo_dir)
         .stdin(Stdio::piped())
@@ -1201,9 +1332,15 @@ fn spawn_xray_with_stdin(
         return Err(err);
     }
 
-    // Write JSON config and immediately drop stdin so Xray receives EOF and starts.
+    // Write JSON config and drop stdin on a helper thread when stdout/stderr are piped so large
+    // configs can never deadlock against unread child pipe buffers before reader threads attach.
     if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(config_json.as_bytes()) {
+        if capture_output {
+            let payload = zeroize::Zeroizing::new(config_json.as_bytes().to_vec());
+            thread::spawn(move || {
+                let _ = stdin.write_all(payload.as_slice());
+            });
+        } else if let Err(err) = stdin.write_all(config_json.as_bytes()) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
@@ -1288,14 +1425,23 @@ fn parse_outbound_traffic(vars: &XrayDebugVars) -> (u64, u64) {
     (proxy.uplink, proxy.downlink)
 }
 
+#[cfg(test)]
 fn classify_xray_log_level(line: &str) -> &'static str {
-    let lower = line.to_ascii_lowercase();
+    classify_xray_log_level_lower(&line.to_ascii_lowercase())
+}
+
+fn classify_xray_log_level_lower(lower: &str) -> &'static str {
     // Demote known benign Windows/Wintun operational noise to DEBUG so normal TUN startups and
     // short-lived Windows sockets don't spam red [ERROR] lines into `noctis.log` or the UI.
     if lower.contains("failed to find matching adapter name")
         || lower.contains("unables to find local process name")
     {
         return "DEBUG";
+    }
+    // Classify Xray access-log lines (`from ... accepted/rejected tcp:...`) before generic
+    // substring heuristics so domains containing "warn" (e.g. warnerbros.com) stay INFO.
+    if lower.contains("from ") && (lower.contains(" accepted ") || lower.contains(" rejected ")) {
+        return "INFO";
     }
     // Honor Xray's explicit bracket level tags first (so `[Info] ... failed to lookup AAAA` isn't marked ERROR).
     if lower.contains("[error]") {
@@ -1335,6 +1481,7 @@ fn push_log_shared(
     app: Option<&AppHandle>,
     level: &str,
     message: String,
+    persist_to_disk: bool,
 ) {
     let id = {
         let mut s = seq.lock().unwrap_or_else(|e| e.into_inner());
@@ -1355,7 +1502,9 @@ fn push_log_shared(
         }
         buf.push_back(entry.clone());
     }
-    crate::system::logfile::append_log_line(entry.ts, &entry.level, &entry.message);
+    if persist_to_disk {
+        crate::system::logfile::append_log_line(entry.ts, &entry.level, &entry.message);
+    }
     if let Some(app_handle) = app {
         let _ = app_handle.emit("xray-log", &entry);
     }
@@ -1433,6 +1582,12 @@ mod tests {
                 "2026/12/24 21:24:23 [Error] app/router: Unables to find local process name: common/net: not found"
             ),
             "DEBUG"
+        );
+        assert_eq!(
+            classify_xray_log_level(
+                "2026/12/24 21:00:00 from 127.0.0.1:1234 accepted tcp:www.warnerbros.com:443 [tun-in -> proxy]"
+            ),
+            "INFO"
         );
     }
 }

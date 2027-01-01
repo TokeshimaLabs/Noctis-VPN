@@ -187,6 +187,15 @@ fn matching_program_files_root(exe: &Path) -> Option<String> {
         .find(|root| normalized.starts_with(&format!("{root}\\")))
 }
 
+fn has_runasadmin_token(flags: &str) -> bool {
+    flags
+        .split_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("RUNASADMIN"))
+}
+
+const APPCOMPAT_LAYERS_PATH: &str =
+    r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
+
 fn xml_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -275,6 +284,7 @@ mod win {
                 CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, HANDLE,
                 INVALID_HANDLE_VALUE,
             },
+            Globalization::{MultiByteToWideChar, CP_OEMCP},
             Security::{
                 AclSizeInformation,
                 Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
@@ -544,9 +554,178 @@ mod win {
         Ok(format!("\"{}\"", exe.to_string_lossy()))
     }
 
-    pub fn scheduled_task_exists() -> bool {
+    fn user_task_name() -> String {
+        match current_user_sid() {
+            Some(sid) if !sid.is_empty() => format!("{SCHEDULED_TASK_NAME}-{sid}"),
+            _ => SCHEDULED_TASK_NAME.to_string(),
+        }
+    }
+
+    static AUTOSTART_SYNC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Extracts `<Principal ...>...</Principal>` sections from Task Scheduler XML and checks
+    /// whether the principal's `<UserId>` matches `sid` (ignoring `<LogonTrigger><UserId>`).
+    pub(super) fn xml_principal_matches_sid(xml: &str, sid: &str) -> bool {
+        let lower = xml.to_ascii_lowercase();
+        let expected_uid = format!("<userid>{}</userid>", sid.to_ascii_lowercase());
+        let mut rest = lower.as_str();
+        while let Some(start) = rest.find("<principal") {
+            let after_tag = &rest[start + "<principal".len()..];
+            // Skip `<principals>` wrapper; match `<principal>` or `<principal ...>`.
+            let is_principal_elem = after_tag
+                .chars()
+                .next()
+                .is_some_and(|c| c == '>' || c.is_ascii_whitespace());
+            if !is_principal_elem {
+                rest = after_tag;
+                continue;
+            }
+            let Some(end) = after_tag.find("</principal>") else {
+                break;
+            };
+            let block = &after_tag[..end];
+            if block.contains(&expected_uid) {
+                return true;
+            }
+            rest = &after_tag[end + "</principal>".len()..];
+        }
+        false
+    }
+
+    pub(super) fn xml_command_matches_exe(xml: &str, exe: &Path) -> bool {
+        let lower = xml.to_ascii_lowercase();
+        let expected_cmd = format!(
+            "<command>{}</command>",
+            xml_escape(&exe.to_string_lossy()).to_ascii_lowercase()
+        );
+        lower.contains(&expected_cmd)
+    }
+
+    fn xml_command_inside_dir(xml: &str, dir: &Path) -> bool {
+        let lower = xml.to_ascii_lowercase();
+        let Some(start) = lower.find("<command>") else {
+            return false;
+        };
+        let rest = &lower[start + "<command>".len()..];
+        let Some(end) = rest.find("</command>") else {
+            return false;
+        };
+        let cmd_raw = rest[..end]
+            .trim()
+            .trim_matches('"')
+            .replace("&amp;", "&")
+            .replace("&apos;", "'")
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">");
+        let cmd_norm = normalize_win_path(Path::new(&cmd_raw));
+        let dir_norm = normalize_win_path(dir);
+        !dir_norm.is_empty()
+            && (cmd_norm == dir_norm
+                || cmd_norm
+                    .strip_prefix(&dir_norm)
+                    .is_some_and(|tail| tail.starts_with('\\')))
+    }
+
+    /// Decodes Task Scheduler XML bytes: supports UTF-16LE/BE BOM (native `System32\Tasks`
+    /// files), UTF-8 BOM, and OEM codepage output from `schtasks.exe /Query /XML` (e.g. CP866).
+    pub(super) fn decode_task_xml_bytes(bytes: &[u8]) -> String {
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            let units: Vec<u16> = bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            return String::from_utf16_lossy(&units);
+        }
+        if bytes.starts_with(&[0xFE, 0xFF]) {
+            let units: Vec<u16> = bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
+                .collect();
+            return String::from_utf16_lossy(&units);
+        }
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return String::from_utf8_lossy(&bytes[3..]).into_owned();
+        }
+        if !bytes.is_empty() && bytes.len() <= i32::MAX as usize {
+            let needed = unsafe {
+                MultiByteToWideChar(
+                    CP_OEMCP,
+                    0,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    null_mut(),
+                    0,
+                )
+            };
+            if needed > 0 {
+                let mut wide = vec![0u16; needed as usize];
+                let written = unsafe {
+                    MultiByteToWideChar(
+                        CP_OEMCP,
+                        0,
+                        bytes.as_ptr(),
+                        bytes.len() as i32,
+                        wide.as_mut_ptr(),
+                        needed,
+                    )
+                };
+                if written > 0 {
+                    wide.truncate(written as usize);
+                    return String::from_utf16_lossy(&wide);
+                }
+            }
+        }
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn query_task_xml(name: &str) -> Option<String> {
+        const MAX_TASK_XML_BYTES: u64 = 256 * 1024;
+        // Fast, lossless path: read `%SystemRoot%\System32\Tasks\<name>` directly (UTF-16LE XML),
+        // ONLY if the file is DACL-protected (owned by Administrators/SYSTEM, rejecting spoofed
+        // files dropped by unprivileged users into `System32\Tasks`) and within 256 KB.
+        if !name.is_empty() && !name.contains(['\\', '/', ':']) && !name.contains("..") {
+            let task_file = windows_system_dir().join("Tasks").join(name);
+            let is_trusted_file = fs::metadata(&task_file)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() > 0 && m.len() <= MAX_TASK_XML_BYTES)
+                && is_path_dacl_protected(&task_file);
+            if is_trusted_file {
+                if let Ok(raw) = fs::read(&task_file) {
+                    if !raw.is_empty() && (raw.len() as u64) <= MAX_TASK_XML_BYTES {
+                        return Some(decode_task_xml_bytes(&raw));
+                    }
+                }
+            }
+        }
+        let out = Command::new(schtasks_path())
+            .args(["/Query", "/TN", name, "/XML"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| decode_task_xml_bytes(&out.stdout))
+    }
+
+    fn task_file_exists_or_denied(name: &str) -> bool {
+        let task_file = windows_system_dir().join("Tasks").join(name);
+        let task_w = to_wide(&task_file.to_string_lossy());
+        let attrs = unsafe { GetFileAttributesW(task_w.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            // Reject spoofed user-owned files dropped into `System32\Tasks`.
+            return is_path_dacl_protected(&task_file);
+        }
+        unsafe { GetLastError() == ERROR_ACCESS_DENIED }
+    }
+
+    fn task_exists_by_name(name: &str) -> bool {
         let query_ok = Command::new(schtasks_path())
-            .args(["/Query", "/TN", SCHEDULED_TASK_NAME])
+            .args(["/Query", "/TN", name])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .is_ok_and(|out| out.status.success());
@@ -554,14 +733,45 @@ mod win {
             return true;
         }
         // Querying a `HighestAvailable` task non-elevated can fail with Access Denied; probing
-        // `%SystemRoot%\System32\Tasks\NoctisVPN` distinguishes Access Denied (exists) from absent.
-        let task_file = windows_system_dir().join("Tasks").join(SCHEDULED_TASK_NAME);
-        let task_w = to_wide(&task_file.to_string_lossy());
-        let attrs = unsafe { GetFileAttributesW(task_w.as_ptr()) };
-        if attrs != INVALID_FILE_ATTRIBUTES {
+        // `%SystemRoot%\System32\Tasks\<name>` distinguishes Access Denied (exists) from absent.
+        task_file_exists_or_denied(name)
+    }
+
+    /// Verifies that the task named `name` actually belongs to the current user's SID in
+    /// `<Principal>` and launches `exe` (prevents trusting another user's task or a stale path).
+    fn task_matches_current_user_and_exe(name: &str, exe: &Path) -> bool {
+        let Some(sid) = current_user_sid() else {
+            return false;
+        };
+        let Some(xml) = query_task_xml(name) else {
+            return false;
+        };
+        xml_principal_matches_sid(&xml, &sid) && xml_command_matches_exe(&xml, exe)
+    }
+
+    /// Checks whether the legacy global `NoctisVPN` task exists AND belongs strictly to the
+    /// current user's SID in `<Principal><UserId>`. Returns `false` if absent, unreadable,
+    /// or owned by another user — works both elevated and non-elevated for the user's own task.
+    fn legacy_task_owned_by_current_user() -> bool {
+        let Some(sid) = current_user_sid() else {
+            return false;
+        };
+        let Some(xml) = query_task_xml(SCHEDULED_TASK_NAME) else {
+            return false;
+        };
+        xml_principal_matches_sid(&xml, &sid)
+    }
+
+    /// Returns `true` ONLY when a task XML was actually read AND verified to belong to the
+    /// current user's `<Principal><UserId>` AND launch `exe`. Never trusts an unreadable task
+    /// by name alone so another local user cannot spoof `NoctisVPN-<victim_sid>` to suppress `HKCU\Run`.
+    fn verified_user_task_exists(exe: &Path) -> bool {
+        let per_user = user_task_name();
+        if task_matches_current_user_and_exe(&per_user, exe) {
             return true;
         }
-        unsafe { GetLastError() == ERROR_ACCESS_DENIED }
+        per_user != SCHEDULED_TASK_NAME
+            && task_matches_current_user_and_exe(SCHEDULED_TASK_NAME, exe)
     }
 
     fn create_scheduled_task_from_xml(exe: &Path) -> Result<(), String> {
@@ -578,6 +788,7 @@ mod win {
         let user_sid = current_user_sid().ok_or_else(|| {
             "Не удалось определить SID текущего пользователя для задачи Планировщика.".to_string()
         })?;
+        let task_name = user_task_name();
         let xml = build_scheduled_task_xml(exe, Some(&user_sid));
         // Encode as UTF-16LE with BOM to match `encoding="UTF-16"` expected by schtasks /XML.
         let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
@@ -608,7 +819,7 @@ mod win {
             }
 
             let out = Command::new(schtasks_path())
-                .args(["/Create", "/TN", SCHEDULED_TASK_NAME, "/XML"])
+                .args(["/Create", "/TN", &task_name, "/XML"])
                 .arg(&tmp_xml)
                 .arg("/F")
                 .creation_flags(CREATE_NO_WINDOW)
@@ -620,6 +831,14 @@ mod win {
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
+            // Migrate away from any legacy global `NoctisVPN` task owned by this user (even if it
+            // still pointed at an old pre-migration exe path).
+            if task_name != SCHEDULED_TASK_NAME && legacy_task_owned_by_current_user() {
+                let _ = Command::new(schtasks_path())
+                    .args(["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
             Ok(())
         })();
 
@@ -627,42 +846,98 @@ mod win {
         run_result
     }
 
-    pub fn delete_scheduled_task(elevated: bool, prompt_uac_if_needed: bool) -> bool {
-        if !scheduled_task_exists() {
+    fn run_elevated_uac_sync(exe: &Path, params: &str) -> bool {
+        let verb_w = to_wide("runas");
+        let file_w = to_wide(&exe.to_string_lossy());
+        let params_w = to_wide(params);
+        let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = verb_w.as_ptr();
+        sei.lpFile = file_w.as_ptr();
+        sei.lpParameters = params_w.as_ptr();
+        sei.nShow = SW_HIDE;
+        // SAFETY: pointers in `sei` remain valid for synchronous `ShellExecuteExW`.
+        if unsafe { ShellExecuteExW(&mut sei) } != 0 && !sei.hProcess.is_null() {
+            let mut exit_code: u32 = 1;
+            unsafe {
+                WaitForSingleObject(sei.hProcess, INFINITE);
+                GetExitCodeProcess(sei.hProcess, &mut exit_code);
+                CloseHandle(sei.hProcess);
+            }
+            return exit_code == 0;
+        }
+        false
+    }
+
+    fn delete_task_by_name(name: &str, elevated: bool, prompt_uac_if_needed: bool) -> bool {
+        if !task_exists_by_name(name) {
             return true;
         }
         if elevated {
             let _ = Command::new(schtasks_path())
-                .args(["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"])
+                .args(["/Delete", "/TN", name, "/F"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
-            return !scheduled_task_exists();
+            return !task_exists_by_name(name);
         }
-        if prompt_uac_if_needed {
-            let verb_w = to_wide("runas");
-            let file_w = to_wide(&schtasks_path().to_string_lossy());
-            let params_w = to_wide(&format!("/Delete /TN \"{SCHEDULED_TASK_NAME}\" /F"));
-            let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-            sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-            sei.fMask = SEE_MASK_NOCLOSEPROCESS;
-            sei.lpVerb = verb_w.as_ptr();
-            sei.lpFile = file_w.as_ptr();
-            sei.lpParameters = params_w.as_ptr();
-            sei.nShow = SW_HIDE;
-            // SAFETY: pointers in `sei` remain valid for synchronous `ShellExecuteExW`.
-            if unsafe { ShellExecuteExW(&mut sei) } != 0 && !sei.hProcess.is_null() {
-                let mut exit_code: u32 = 1;
-                unsafe {
-                    WaitForSingleObject(sei.hProcess, INFINITE);
-                    GetExitCodeProcess(sei.hProcess, &mut exit_code);
-                    CloseHandle(sei.hProcess);
-                }
-                if exit_code == 0 {
-                    return true;
-                }
+        if prompt_uac_if_needed
+            && run_elevated_uac_sync(&schtasks_path(), &format!("/Delete /TN \"{name}\" /F"))
+        {
+            return true;
+        }
+        !task_exists_by_name(name)
+    }
+
+    pub fn delete_scheduled_task(elevated: bool, prompt_uac_if_needed: bool) -> bool {
+        let per_user = user_task_name();
+        let mut to_delete: Vec<String> = Vec::new();
+        if task_exists_by_name(&per_user) {
+            to_delete.push(per_user.clone());
+        }
+        if per_user != SCHEDULED_TASK_NAME && legacy_task_owned_by_current_user() {
+            to_delete.push(SCHEDULED_TASK_NAME.to_string());
+        }
+        if to_delete.is_empty() {
+            return true;
+        }
+        if elevated {
+            return to_delete
+                .iter()
+                .all(|name| delete_task_by_name(name, true, false));
+        }
+        if !prompt_uac_if_needed {
+            return false;
+        }
+        if to_delete.len() == 1 {
+            return delete_task_by_name(&to_delete[0], false, true);
+        }
+        // Delete both per-user and owned legacy tasks in ONE UAC prompt.
+        let safe_names = to_delete.iter().all(|n| {
+            !n.is_empty()
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        });
+        if safe_names {
+            let sch = schtasks_path();
+            let sch_str = sch.to_string_lossy();
+            let cmdline = to_delete
+                .iter()
+                .map(|n| format!("\"{sch_str}\" /Delete /TN \"{n}\" /F"))
+                .collect::<Vec<_>>()
+                .join(" & ");
+            let _ = run_elevated_uac_sync(
+                &windows_system_dir().join("cmd.exe"),
+                &format!("/C \"{cmdline}\""),
+            );
+        }
+        to_delete.iter().all(|n| {
+            if n == SCHEDULED_TASK_NAME {
+                !legacy_task_owned_by_current_user()
+            } else {
+                !task_exists_by_name(n)
             }
-        }
-        !scheduled_task_exists()
+        })
     }
 
     fn set_hkcu_run(quoted_exe: Option<&str>) -> Result<(), String> {
@@ -687,11 +962,14 @@ mod win {
     /// - When `allow_uac_delete == false` (background settings save), never pops a surprise UAC;
     ///   instead sets `needs_elevated_task_removal = true` so the UI can explain and ask first.
     pub fn sync_autostart(
-        enabled: bool,
-        needs_elevated_task: bool,
+        read_latest_prefs: impl FnOnce() -> (bool, bool),
         is_elevated: bool,
         allow_uac_delete: bool,
     ) -> Result<AutostartSyncOutcome, String> {
+        let _lock = AUTOSTART_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (enabled, needs_elevated_task) = read_latest_prefs();
         if !enabled {
             set_hkcu_run(None)?;
             if !delete_scheduled_task(is_elevated, allow_uac_delete) {
@@ -729,17 +1007,18 @@ mod win {
                 create_scheduled_task_from_xml(&exe)?;
                 set_hkcu_run(None)?;
                 Ok(AutostartSyncOutcome::default())
-            } else if scheduled_task_exists() {
-                // Keep the existing elevated Scheduled Task without duplicating it into HKCU\Run.
+            } else if verified_user_task_exists(&exe) {
+                // Keep the verified elevated Scheduled Task without duplicating it into HKCU\Run.
                 set_hkcu_run(None)?;
                 Ok(AutostartSyncOutcome::default())
             } else {
                 set_hkcu_run(Some(&quoted))?;
+                let mut notice = "Автозапуск записан в HKCU\\Run. Чтобы автозапуск TUN в Program Files работал без окна UAC, включите его из сессии администратора.".to_string();
+                if has_runasadmin_compat_flag(&exe) {
+                    notice.push_str(" Внимание: в свойствах Noctis.exe стоит галочка «Запускать от имени администратора» — Windows пропустит HKCU\\Run при загрузке, пока не создана задача Планировщика.");
+                }
                 Ok(AutostartSyncOutcome {
-                    notice: Some(
-                        "Автозапуск записан в HKCU\\Run. Чтобы автозапуск TUN в Program Files работал без окна UAC, включите его из сессии администратора."
-                            .to_string(),
-                    ),
+                    notice: Some(notice),
                     needs_elevated_task_removal: false,
                 })
             }
@@ -757,38 +1036,127 @@ mod win {
                     needs_elevated_task_removal: !allow_uac_delete,
                 });
             }
-            Ok(AutostartSyncOutcome::default())
+            let notice = has_runasadmin_compat_flag(&exe).then(|| {
+                "Автозапуск записан в HKCU\\Run, но в свойствах Noctis.exe включена галочка «Запускать от имени администратора» — Windows молча пропустит такой автозапуск при старте ПК. Снимите эту галочку в Свойствах → Совместимость."
+                    .to_string()
+            });
+            Ok(AutostartSyncOutcome {
+                notice,
+                needs_elevated_task_removal: false,
+            })
         }
     }
 
     /// Explicit user-confirmed deletion of the elevated `"NoctisVPN"` Scheduled Task (prompts UAC if needed).
-    pub fn remove_elevated_task_with_uac(is_elevated: bool) -> bool {
+    /// Re-reads live settings under `AUTOSTART_SYNC_LOCK` so a stale confirmation modal never
+    /// deletes a task after the user re-enabled elevated TUN autostart.
+    pub fn remove_elevated_task_with_uac(
+        read_latest_prefs: impl FnOnce() -> (bool, bool),
+        is_elevated: bool,
+    ) -> bool {
+        let _lock = AUTOSTART_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (enabled, needs_elevated_task) = read_latest_prefs();
+        if enabled && needs_elevated_task {
+            return true;
+        }
         delete_scheduled_task(is_elevated, true)
     }
 
-    /// Verifies an existing `HKCU\Run` entry on startup and updates its path if the Portable
-    /// folder moved or the user migrated from Portable / Per-User to Program Files.
-    pub fn sync_portable_autostart_on_startup(_is_portable: bool, autostart_enabled: bool) {
-        if !autostart_enabled {
-            return;
+    fn has_runasadmin_compat_flag(exe: &Path) -> bool {
+        let target = normalize_win_path(exe);
+        for root in [HKEY_CURRENT_USER, winreg::enums::HKEY_LOCAL_MACHINE] {
+            let Ok(key) = RegKey::predef(root).open_subkey(APPCOMPAT_LAYERS_PATH) else {
+                continue;
+            };
+            for (name, _) in key.enum_values().flatten() {
+                if normalize_win_path(Path::new(&name)) == target {
+                    if let Ok(flags) = key.get_value::<String, _>(&name) {
+                        if has_runasadmin_token(&flags) {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
-        let Ok(quoted) = current_exe_quoted() else {
-            return;
+        false
+    }
+
+    /// Synchronizes autostart on app startup:
+    /// - When running elevated from DACL-protected Program Files with TUN/auto-elevate + autostart
+    ///   enabled, automatically upgrades any legacy `HKCU\Run` entry (e.g. after migrating from
+    ///   Portable or Per-User) into the elevated `NoctisVPN` Scheduled Task.
+    /// - Otherwise refreshes an existing `HKCU\Run` path if the executable moved and warns if
+    ///   Windows' `RUNASADMIN` compatibility flag would make Explorer silently skip `HKCU\Run`.
+    pub fn sync_autostart_on_startup(
+        read_latest_prefs: impl FnOnce() -> (bool, bool),
+        is_elevated: bool,
+    ) -> Option<String> {
+        let _lock = AUTOSTART_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (autostart_enabled, needs_elevated_task) = read_latest_prefs();
+        // If autostart was disabled (or switched out of TUN) in a previous non-elevated session
+        // and the elevated Scheduled Task was left behind, clean it up once we have elevation.
+        if !autostart_enabled || !needs_elevated_task {
+            if is_elevated
+                && (task_exists_by_name(&user_task_name()) || legacy_task_owned_by_current_user())
+            {
+                let _ = delete_scheduled_task(true, false);
+            }
+            if !autostart_enabled {
+                return None;
+            }
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return None;
         };
 
+        if needs_elevated_task && is_elevated && super::is_exe_in_protected_install_dir(&exe) {
+            let task_name = user_task_name();
+            let valid = task_matches_current_user_and_exe(&task_name, &exe);
+            if !valid {
+                if let Err(err) = create_scheduled_task_from_xml(&exe) {
+                    return Some(err);
+                }
+            } else if task_name != SCHEDULED_TASK_NAME && legacy_task_owned_by_current_user() {
+                let _ = Command::new(schtasks_path())
+                    .args(["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            let _ = set_hkcu_run(None);
+            return None;
+        }
+
+        let Ok(quoted) = current_exe_quoted() else {
+            return None;
+        };
+        let mut has_hkcu_run = false;
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         if let Ok(key) = hkcu.open_subkey(RUN_KEY_PATH) {
             if let Ok(existing) = key.get_value::<String, _>(RUN_VALUE_NAME) {
+                has_hkcu_run = true;
                 if existing != quoted {
                     let _ = set_hkcu_run(Some(&quoted));
                 }
             }
         }
+
+        if has_hkcu_run && has_runasadmin_compat_flag(&exe) && !verified_user_task_exists(&exe) {
+            return Some(
+                "Автозапуск через HKCU\\Run пропускается Windows, так как в свойствах Noctis.exe включена галочка «Запускать от имени администратора». Снимите её или запустите Noctis из Program Files от администратора для создания задачи Планировщика «NoctisVPN»."
+                    .to_string(),
+            );
+        }
+        None
     }
 
-    /// Removes any leftover `noctis-task-*.xml` files next to `Noctis.exe` (e.g. after a crash).
-    /// Only runs inside a DACL-protected Program Files install directory where those files are created.
-    pub fn cleanup_stale_task_xml_files() {
+    /// Removes stale `noctis-task-*.xml` files next to `Noctis.exe` (e.g. after a crash).
+    /// Serialized with `AUTOSTART_SYNC_LOCK`, skips current-PID files, and ignores fresh files
+    /// unless `force_all` is set (used only during uninstall).
+    fn cleanup_task_xml_files_inner(force_all: bool) {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
@@ -801,20 +1169,78 @@ mod win {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
+        let own_prefix = format!("noctis-task-{}-", std::process::id());
+        let cutoff = std::time::SystemTime::now()
+            .checked_sub(std::time::Duration::from_secs(5 * 60))
+            .unwrap_or(std::time::UNIX_EPOCH);
         for entry in entries.flatten() {
             let name = entry.file_name();
             let s = name.to_string_lossy();
-            if s.starts_with("noctis-task-") && s.ends_with(".xml") {
-                let _ = fs::remove_file(entry.path());
+            if !(s.starts_with("noctis-task-") && s.ends_with(".xml")) {
+                continue;
             }
+            if !force_all {
+                if s.starts_with(&own_prefix) {
+                    continue;
+                }
+                let is_stale = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .is_some_and(|mtime| mtime <= cutoff);
+                if !is_stale {
+                    continue;
+                }
+            }
+            let _ = fs::remove_file(entry.path());
         }
     }
 
+    pub fn cleanup_stale_task_xml_files() {
+        let _lock = AUTOSTART_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cleanup_task_xml_files_inner(false);
+    }
+
     /// Invoked by `Noctis.exe --uninstall-cleanup` from NSIS pre-uninstall hook.
+    /// When elevated, removes ALL `\NoctisVPN*` tasks whose `<Command>` points inside this
+    /// install directory (covering every user profile and over-the-shoulder UAC uninstalls).
     pub fn cleanup_all_autostart_for_uninstall(is_elevated: bool) {
+        let _lock = AUTOSTART_SYNC_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _ = set_hkcu_run(None);
         let _ = delete_scheduled_task(is_elevated, true);
-        cleanup_stale_task_xml_files();
+        if is_elevated {
+            if let Some(install_dir) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+            {
+                let tasks_dir = windows_system_dir().join("Tasks");
+                if let Ok(entries) = fs::read_dir(&tasks_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let s = name.to_string_lossy();
+                        if !s
+                            .to_ascii_lowercase()
+                            .starts_with(&SCHEDULED_TASK_NAME.to_ascii_lowercase())
+                        {
+                            continue;
+                        }
+                        if let Some(xml) = query_task_xml(&s) {
+                            if xml_command_inside_dir(&xml, &install_dir) {
+                                let _ = Command::new(schtasks_path())
+                                    .args(["/Delete", "/TN", &s, "/F"])
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .status();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cleanup_task_xml_files_inner(true);
     }
 }
 
@@ -839,19 +1265,26 @@ mod win {
     }
 
     pub fn sync_autostart(
-        _enabled: bool,
-        _needs_elevated_task: bool,
+        _read_latest_prefs: impl FnOnce() -> (bool, bool),
         _is_elevated: bool,
         _allow_uac_delete: bool,
     ) -> Result<AutostartSyncOutcome, String> {
         Ok(AutostartSyncOutcome::default())
     }
 
-    pub fn remove_elevated_task_with_uac(_is_elevated: bool) -> bool {
+    pub fn remove_elevated_task_with_uac(
+        _read_latest_prefs: impl FnOnce() -> (bool, bool),
+        _is_elevated: bool,
+    ) -> bool {
         true
     }
 
-    pub fn sync_portable_autostart_on_startup(_is_portable: bool, _autostart_enabled: bool) {}
+    pub fn sync_autostart_on_startup(
+        _read_latest_prefs: impl FnOnce() -> (bool, bool),
+        _is_elevated: bool,
+    ) -> Option<String> {
+        None
+    }
 
     pub fn cleanup_stale_task_xml_files() {}
 
@@ -860,7 +1293,7 @@ mod win {
 
 pub use win::{
     cleanup_all_autostart_for_uninstall, cleanup_stale_task_xml_files,
-    remove_elevated_task_with_uac, sync_autostart, sync_portable_autostart_on_startup,
+    remove_elevated_task_with_uac, sync_autostart, sync_autostart_on_startup,
 };
 
 #[cfg(test)]
@@ -897,6 +1330,42 @@ mod tests {
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains(r"C:\Program Files\Noctis &amp; VPN\noctis.exe"));
+
+        #[cfg(windows)]
+        {
+            assert!(win::xml_principal_matches_sid(
+                &xml,
+                "S-1-5-21-1000-2000-3000-1001"
+            ));
+            // `<UserId>` inside `<LogonTrigger>` alone must NOT satisfy Principal ownership.
+            let spoofed_trigger = r#"<Task><Triggers><LogonTrigger><UserId>S-1-5-21-1000-2000-3000-1001</UserId></LogonTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-21-9999-9999-9999-1002</UserId></Principal></Principals></Task>"#;
+            assert!(!win::xml_principal_matches_sid(
+                spoofed_trigger,
+                "S-1-5-21-1000-2000-3000-1001"
+            ));
+            // UTF-16LE BOM Task Scheduler file with Cyrillic install path must decode losslessly.
+            let cyr_xml = build_scheduled_task_xml(
+                Path::new(r"C:\Program Files\Ноктис\noctis.exe"),
+                Some("S-1-5-21-1000-2000-3000-1001"),
+            );
+            let mut utf16 = vec![0xFF, 0xFE];
+            for u in cyr_xml.encode_utf16() {
+                utf16.extend_from_slice(&u.to_le_bytes());
+            }
+            let decoded = win::decode_task_xml_bytes(&utf16);
+            assert!(win::xml_command_matches_exe(
+                &decoded,
+                Path::new(r"C:\Program Files\Ноктис\noctis.exe")
+            ));
+        }
+    }
+
+    #[test]
+    fn detects_runasadmin_compat_flag_tokens() {
+        assert!(has_runasadmin_token("~ RUNASADMIN"));
+        assert!(has_runasadmin_token("~ HIGHDPIAWARE runasadmin WIN8RTM"));
+        assert!(!has_runasadmin_token("~ PERPROCESSSYSTEMDPIFORCEOFF"));
+        assert!(!has_runasadmin_token("~ NOTRUNASADMIN"));
     }
 
     #[cfg(windows)]

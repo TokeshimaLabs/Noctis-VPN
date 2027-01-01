@@ -569,50 +569,79 @@ fn collect_path_replacements(data_dir: &Path) -> Vec<(String, &'static str)> {
     pairs
 }
 
+struct PreparedRedactor {
+    paths: Vec<(String, Option<String>, &'static str)>,
+    secrets: Vec<(String, Option<String>)>,
+}
+
+impl PreparedRedactor {
+    fn new(known_secrets: &[String], path_replacements: &[(String, &'static str)]) -> Self {
+        let paths = path_replacements
+            .iter()
+            .filter(|(p, _)| !p.is_empty())
+            .map(|(p, ph)| {
+                let ascii = p.is_ascii().then(|| p.to_ascii_lowercase());
+                (p.clone(), ascii, *ph)
+            })
+            .collect();
+        let secrets = known_secrets
+            .iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let ascii = s.is_ascii().then(|| s.to_ascii_lowercase());
+                (s.clone(), ascii)
+            })
+            .collect();
+        Self { paths, secrets }
+    }
+
+    fn redact(&self, input: &str) -> String {
+        let mut out = input.to_string();
+        let mut lower_ascii =
+            (!self.paths.is_empty() || !self.secrets.is_empty()).then(|| out.to_ascii_lowercase());
+        for (prefix, prefix_lower, placeholder) in &self.paths {
+            if let (Some(needle), Some(hay)) = (prefix_lower.as_deref(), lower_ascii.as_deref()) {
+                if !hay.contains(needle) {
+                    continue;
+                }
+            }
+            let replaced = replace_case_insensitive(&out, prefix, placeholder);
+            if replaced != out {
+                out = replaced;
+                lower_ascii = Some(out.to_ascii_lowercase());
+            }
+        }
+        for (secret, secret_lower) in &self.secrets {
+            if let (Some(needle), Some(hay)) = (secret_lower.as_deref(), lower_ascii.as_deref()) {
+                if !hay.contains(needle) {
+                    continue;
+                }
+            }
+            let replaced = replace_case_insensitive(&out, secret, "[REDACTED]");
+            if replaced != out {
+                out = replaced;
+                lower_ascii = Some(out.to_ascii_lowercase());
+            }
+        }
+        out = redact_kv_markers(&out);
+        out = redact_uuids(&out);
+        out = redact_macs(&out);
+        out = redact_local_ipv4(&out);
+        out = redact_local_ipv6(&out);
+        out
+    }
+}
+
+#[cfg(test)]
 pub fn redact_text_with_paths(
     input: &str,
     known_secrets: &[String],
     path_replacements: &[(String, &'static str)],
 ) -> String {
-    let mut out = input.to_string();
-    for (prefix, placeholder) in path_replacements {
-        out = replace_case_insensitive(&out, prefix, placeholder);
-    }
-    if !known_secrets.is_empty() {
-        // Fast ASCII prefilter: skips 99%+ of non-matching subscription secrets on multi-MB logs
-        // without allocating per-secret Unicode char tables.
-        let mut lower_ascii = out.to_ascii_lowercase();
-        for secret in known_secrets {
-            if secret.is_empty() {
-                continue;
-            }
-            if secret.is_ascii() {
-                let needle_lower = secret.to_ascii_lowercase();
-                if !lower_ascii.contains(&needle_lower) {
-                    continue;
-                }
-            }
-            let replaced = replace_case_insensitive(&out, secret.as_str(), "[REDACTED]");
-            if replaced != out {
-                out = replaced;
-                lower_ascii = out.to_ascii_lowercase();
-            }
-        }
-    }
-    out = redact_kv_markers(&out);
-    out = redact_uuids(&out);
-    out = redact_macs(&out);
-    out = redact_local_ipv4(&out);
-    out = redact_local_ipv6(&out);
-    out
+    PreparedRedactor::new(known_secrets, path_replacements).redact(input)
 }
 
-fn redact_json_value(
-    val: &mut Value,
-    known_secrets: &[String],
-    path_replacements: &[(String, &'static str)],
-    inside_users: bool,
-) {
+fn redact_json_value(val: &mut Value, redactor: &PreparedRedactor, inside_users: bool) {
     match val {
         Value::Object(map) => {
             let is_dns_bootstrap = map
@@ -623,7 +652,7 @@ fn redact_json_value(
                 if k.eq_ignore_ascii_case("remoteDns") || k.eq_ignore_ascii_case("directDns") {
                     if let Value::String(s) = v {
                         let doh_cleaned = redact_personal_doh_url(s);
-                        *s = redact_text_with_paths(&doh_cleaned, known_secrets, path_replacements);
+                        *s = redactor.redact(&doh_cleaned);
                     }
                     continue;
                 }
@@ -671,8 +700,7 @@ fn redact_json_value(
                 } else {
                     redact_json_value(
                         v,
-                        known_secrets,
-                        path_replacements,
+                        redactor,
                         k.eq_ignore_ascii_case("users") || k.eq_ignore_ascii_case("settings"),
                     );
                 }
@@ -680,11 +708,11 @@ fn redact_json_value(
         }
         Value::Array(arr) => {
             for item in arr.iter_mut() {
-                redact_json_value(item, known_secrets, path_replacements, inside_users);
+                redact_json_value(item, redactor, inside_users);
             }
         }
         Value::String(s) => {
-            *s = redact_text_with_paths(s, known_secrets, path_replacements);
+            *s = redactor.redact(s);
         }
         _ => {}
     }
@@ -751,6 +779,7 @@ fn collect_hardware_info() -> Value {
 fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     let secrets = collect_known_secrets(ctx.settings);
     let path_replacements = collect_path_replacements(ctx.data_dir);
+    let redactor = PreparedRedactor::new(&secrets, &path_replacements);
     let mut parts = Vec::new();
 
     // 1. system-info.json (strictly excludes username, hostname, local IPs, MACs)
@@ -797,7 +826,7 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
             }
         }
     }
-    redact_json_value(&mut settings_val, &secrets, &path_replacements, false);
+    redact_json_value(&mut settings_val, &redactor, false);
     parts.push(ArchivePart {
         name: "settings-redacted.json".to_string(),
         description: "Настройки, DNS и пресеты маршрутизации (ключи, адреса, SNI и URL скрыты)"
@@ -824,7 +853,7 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
             None,
             Some(active_xray_ver.as_str()),
         ) {
-            redact_json_value(&mut cfg, &secrets, &path_replacements, false);
+            redact_json_value(&mut cfg, &redactor, false);
             parts.push(ArchivePart {
                 name: "xray-config-redacted.json".to_string(),
                 description:
@@ -840,7 +869,7 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     // 4. noctis.log
     let mut log_buf = String::new();
     for entry in ctx.logs {
-        let clean_msg = redact_text_with_paths(&entry.message, &secrets, &path_replacements);
+        let clean_msg = redactor.redact(&entry.message);
         log_buf.push_str(&format!("{} [{}] {}\n", entry.ts, entry.level, clean_msg));
     }
     if log_buf.is_empty() {
@@ -858,7 +887,7 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     let persisted = crate::system::logfile::read_persisted_logs(ctx.data_dir);
     if !persisted.trim().is_empty() {
         let scrubbed = mask_historical_server_endpoints(&persisted);
-        let clean_persisted = redact_text_with_paths(&scrubbed, &secrets, &path_replacements);
+        let clean_persisted = redactor.redact(&scrubbed);
         parts.push(ArchivePart {
             name: "noctis-history.log".to_string(),
             description: "Сохранённый журнал прошлых запусков с диска (включая отчёты о сбоях)"
@@ -870,21 +899,88 @@ fn build_archive_parts(ctx: &DiagnosticsContext<'_>) -> Vec<ArchivePart> {
     parts
 }
 
-/// Masks legacy `(<host>:<port>, режим:` fragments in historical disk logs so addresses of
-/// previously deleted or renamed servers never leak into `noctis-history.log`.
+/// Masks legacy `(<host>:<port>, режим:` fragments and historical `tcp:<host>:<port>` /
+/// `udp:<host>:<port>` endpoints in persisted disk logs so addresses of deleted servers or
+/// visited hosts from prior Debug sessions never leak into `noctis-history.log`.
 fn mask_historical_server_endpoints(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for line in input.split_inclusive('\n') {
-        if let (Some(open), Some(mode_pos)) = (line.find("» ("), line.find(", режим:")) {
-            if open + "» (".len() < mode_pos {
-                out.push_str(&line[..open + "» (".len()]);
-                out.push_str("[REDACTED_HOST]");
-                out.push_str(&line[mode_pos..]);
+        let mut working =
+            if let (Some(open), Some(mode_pos)) = (line.find("» ("), line.find(", режим:")) {
+                if open + "» (".len() < mode_pos {
+                    format!(
+                        "{}[REDACTED_HOST]{}",
+                        &line[..open + "» (".len()],
+                        &line[mode_pos..]
+                    )
+                } else {
+                    line.to_string()
+                }
+            } else {
+                line.to_string()
+            };
+        if working.contains("tcp:")
+            || working.contains("udp:")
+            || working.contains("dial tcp ")
+            || working.contains("dial udp ")
+        {
+            working = mask_proto_endpoints(&working);
+        }
+        out.push_str(&working);
+    }
+    out
+}
+
+fn find_endpoint_end(rest: &str) -> usize {
+    if rest.starts_with('[') {
+        if let Some(close_bracket) = rest.find(']') {
+            let after = &rest[close_bracket + 1..];
+            let tail = after
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']')
+                })
+                .unwrap_or(after.len());
+            return close_bracket + 1 + tail;
+        }
+    }
+    rest.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']'))
+        .unwrap_or(rest.len())
+}
+
+fn mask_proto_endpoints(line: &str) -> String {
+    const PREFIXES: &[&[u8]] = &[b"dial tcp ", b"dial udp ", b"tcp:", b"udp:"];
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    let mut last = 0;
+    while i + 4 < bytes.len() {
+        let mut matched_len = 0usize;
+        if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
+            for pfx in PREFIXES {
+                if i + pfx.len() < bytes.len() && &bytes[i..i + pfx.len()] == *pfx {
+                    matched_len = pfx.len();
+                    break;
+                }
+            }
+        }
+        if matched_len > 0 {
+            let val_start = i + matched_len;
+            let val_end = val_start + find_endpoint_end(&line[val_start..]);
+            let endpoint = &line[val_start..val_end];
+            let is_loopback = endpoint.starts_with("127.0.0.1:")
+                || endpoint.starts_with("[::1]:")
+                || endpoint.starts_with("localhost:");
+            if !is_loopback && endpoint.contains(':') {
+                out.push_str(&line[last..val_start]);
+                out.push_str("[REDACTED_ENDPOINT]");
+                last = val_end;
+                i = val_end;
                 continue;
             }
         }
-        out.push_str(line);
+        i += 1;
     }
+    out.push_str(&line[last..]);
     out
 }
 
@@ -1283,7 +1379,8 @@ mod tests {
             },
             "encryption": "mlkem768x25519plus.native.0rtt.secretkey"
         });
-        redact_json_value(&mut cfg, &[], &[], false);
+        let empty_redactor = PreparedRedactor::new(&[], &[]);
+        redact_json_value(&mut cfg, &empty_redactor, false);
         let serialized = cfg.to_string();
         assert!(!serialized.contains("secret-jwt"));
         assert!(!serialized.contains("private-val"));
@@ -1320,7 +1417,8 @@ mod tests {
             },
             "kcpSettings": { "seed": "mkcp-secret-seed" }
         });
-        redact_json_value(&mut obj, &[], &[], false);
+        let empty_redactor = PreparedRedactor::new(&[], &[]);
+        redact_json_value(&mut obj, &empty_redactor, false);
         let dump = obj.to_string();
         assert!(!dump.contains("non-uuid-secret-token"));
         assert!(!dump.contains("flat-non-uuid-id"));
@@ -1349,7 +1447,8 @@ mod tests {
                 "remoteDns": "https://user:secretpass@10.0.0.53/dns-query"
             }
         });
-        redact_json_value(&mut obj, &[], &[], false);
+        let empty_redactor = PreparedRedactor::new(&[], &[]);
+        redact_json_value(&mut obj, &empty_redactor, false);
         assert_eq!(obj["dns"]["directDns"], "[REDACTED_LOCAL_IP]");
         assert_eq!(
             obj["dns"]["remoteDns"],
@@ -1362,7 +1461,8 @@ mod tests {
                 "remoteDns": "https://alice:pw@dns.nextdns.io/ab12cd"
             }
         });
-        redact_json_value(&mut doh, &[], &[], false);
+        let empty_redactor = PreparedRedactor::new(&[], &[]);
+        redact_json_value(&mut doh, &empty_redactor, false);
         assert_eq!(doh["dns"]["directDns"], "https://1.1.1.1/dns-query");
         assert_eq!(doh["dns"]["remoteDns"], "https://dns.nextdns.io/[REDACTED]");
 
@@ -1376,10 +1476,28 @@ mod tests {
                 "echSockopt": "secret"
             }
         });
-        redact_json_value(&mut extra, &[], &[], false);
+        let empty_redactor = PreparedRedactor::new(&[], &[]);
+        redact_json_value(&mut extra, &empty_redactor, false);
         assert!(!extra.to_string().contains("topsecret"));
         assert!(!extra.to_string().contains("pass123"));
         assert!(!extra.to_string().contains("myprofile"));
         assert_eq!(extra["tlsSettings"]["echConfigList"], "[REDACTED]");
+    }
+
+    #[test]
+    fn masks_historical_proto_endpoints_while_keeping_loopback() {
+        let log = "[1700] [INFO] accepted tcp:secret.example.com:443 [tun-in -> proxy]\n\
+                   [1701] [INFO] accepted udp:8.8.4.4:53 via tcp:127.0.0.1:10808\n\
+                   [1702] [WARN] dial tcp 1.2.3.4:443 failed; tcp:[2001:db8::1]:443 vs tcp:[::1]:10808\n";
+        let scrubbed = mask_historical_server_endpoints(log);
+        assert!(!scrubbed.contains("secret.example.com"));
+        assert!(!scrubbed.contains("8.8.4.4:53"));
+        assert!(!scrubbed.contains("1.2.3.4:443"));
+        assert!(!scrubbed.contains("2001:db8::1"));
+        assert!(scrubbed.contains("tcp:[REDACTED_ENDPOINT]"));
+        assert!(scrubbed.contains("udp:[REDACTED_ENDPOINT]"));
+        assert!(scrubbed.contains("dial tcp [REDACTED_ENDPOINT]"));
+        assert!(scrubbed.contains("tcp:127.0.0.1:10808"));
+        assert!(scrubbed.contains("tcp:[::1]:10808"));
     }
 }

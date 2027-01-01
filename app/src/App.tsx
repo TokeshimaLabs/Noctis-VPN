@@ -31,6 +31,7 @@ import {
   EMPTY_CONNECTION,
   addSubscription,
   checkForUpdates,
+  checkXrayCoreUpdate,
   clearCoreLogs,
   connectCore,
   copySecretToClipboard,
@@ -138,12 +139,14 @@ export default function App() {
   const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([])
   const [activeServerId, setActiveServerId] = useState<string | null>(null)
   const [connection, setConnection] = useState<ConnectionStatus>(EMPTY_CONNECTION)
+  const connGenRef = useRef(0)
 
   const [appInfo, setAppInfo] = useState<AppInfo>({
     version: __APP_VERSION__,
-    xrayVersion: 'v26.11.9',
-    xrayPinnedVersion: 'v26.11.9',
+    xrayVersion: __XRAY_PINNED__,
+    xrayPinnedVersion: __XRAY_PINNED__,
     xrayIsCustom: false,
+    xrayNeedsElevation: false,
     isPortable: false,
     isProtectedInstall: false,
     roamingConfigExists: false,
@@ -164,10 +167,16 @@ export default function App() {
     'Добавьте профиль сервера и нажмите «Подключить».',
   )
   const [connecting, setConnecting] = useState(false)
+  const connectingRef = useRef(false)
+  connectingRef.current = connecting
   const [testingDelays, setTestingDelays] = useState(false)
   const [updatingGeo, setUpdatingGeo] = useState(false)
-  const [xrayOp, setXrayOp] = useState<'update' | 'reset' | null>(null)
+  const [xrayOp, setXrayOp] = useState<'check' | 'update' | 'reset' | null>(null)
   const [xrayUpdateNotice, setXrayUpdateNotice] = useState<string | null>(null)
+  const [xrayUpdateAvailable, setXrayUpdateAvailable] = useState(false)
+  const [xrayLatestVersion, setXrayLatestVersion] = useState<string | null>(null)
+  const [xrayCanInstall, setXrayCanInstall] = useState(true)
+  const [xrayNeedsElevation, setXrayNeedsElevation] = useState(false)
   const [resettingNetwork, setResettingNetwork] = useState(false)
   const [refreshingSubId, setRefreshingSubId] = useState<string | null>(null)
   const [copiedServerId, setCopiedServerId] = useState<string | null>(null)
@@ -197,6 +206,7 @@ export default function App() {
   const lastAppliedSubMutSeqRef = useRef(0)
   const commitProxyModeNextRef = useRef(false)
   const lastSaveErrorRef = useRef<string | null>(null)
+  const lastConnErrorRef = useRef<string | null>(null)
   const lastGeoPrefsRef = useRef<{
     activePresetId: string
     presets: Preferences['presets']
@@ -301,18 +311,25 @@ export default function App() {
       activeServerId: string | null
     } | null = null
     const bufferedLogs: Parameters<typeof pushLogEntry>[0][] = []
+    let bufferedStartupWarning: string | null = null
 
     const applyConnectionEvent = (status: ConnectionStatus) => {
+      connGenRef.current += 1
       latestConnectionRef.current = status
       setConnection(status)
       if (!status.connected) {
         resetTrafficStore()
       }
       if (status.error) {
+        lastConnErrorRef.current = status.error
         setBannerError(status.error)
         setStatusMessage(status.error)
       } else if (status.connected) {
-        setBannerError(null)
+        if (lastConnErrorRef.current !== null) {
+          const prevConnErr = lastConnErrorRef.current
+          lastConnErrorRef.current = null
+          setBannerError((cur) => (cur === prevConnErr ? null : cur))
+        }
         setStatusMessage(
           `Подключено: ${status.serverName ?? ''} (${modeLabel(status.proxyMode)}).`,
         )
@@ -370,6 +387,15 @@ export default function App() {
               setSavedPrefsSeq((s) => s + 1)
             }
           },
+          onStartupWarning: (warn) => {
+            if (cancelled || !warn) return
+            if (!bootstrapped) {
+              bufferedStartupWarning = warn
+              return
+            }
+            setAppInfo((prev) => ({ ...prev, startupWarning: warn }))
+            setStartupWarningDismissed(false)
+          },
         })
         if (cancelled) {
           fn()
@@ -385,7 +411,19 @@ export default function App() {
       try {
         const boot = await getBootstrapState()
         if (cancelled) return
-        setAppInfo(boot.info)
+        // Buffered `startup-warning` events carry the full combined warning string from Rust,
+        // so when both exist the event is strictly newer than the bootstrap snapshot.
+        const mergedWarning = bufferedStartupWarning ?? boot.info.startupWarning
+        setAppInfo(
+          mergedWarning !== boot.info.startupWarning
+            ? { ...boot.info, startupWarning: mergedWarning }
+            : boot.info,
+        )
+        setXrayNeedsElevation(boot.info.xrayNeedsElevation)
+        if (mergedWarning) {
+          setStartupWarningDismissed(false)
+        }
+        bufferedStartupWarning = null
         latestReadOnlyRef.current = boot.info.readOnly
         latestPrefsRef.current = boot.prefs
         setPrefs(boot.prefs)
@@ -407,6 +445,7 @@ export default function App() {
         setLanUserDraft(boot.prefs.lanUser)
         setLanPassDraft(boot.prefs.lanPass)
         if (boot.connection.error) {
+          lastConnErrorRef.current = boot.connection.error
           setBannerError(boot.connection.error)
           setStatusMessage(boot.connection.error)
         } else if (boot.servers.length > 0) {
@@ -460,6 +499,7 @@ export default function App() {
   }, [prefs])
 
   useEffect(() => {
+    connGenRef.current += 1
     latestConnectionRef.current = connection
   }, [connection])
 
@@ -507,8 +547,10 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', flushOnExit)
   }, [])
 
-  // Theme application
+  // Theme application: wait until bootstrap loads real `prefs.theme` so `main.tsx`'s
+  // cached light theme is never flashed back to dark or overwritten on bootstrap failure.
   useEffect(() => {
+    if (!ready) return
     const root = document.documentElement
     const applyTheme = (mode: ThemeMode) => {
       const preferLight =
@@ -517,15 +559,20 @@ export default function App() {
       root.classList.toggle('light', preferLight)
       document
         .querySelector('meta[name="theme-color"]')
-        ?.setAttribute('content', preferLight ? '#f3ead8' : '#060709')
+        ?.setAttribute('content', preferLight ? '#e7eaee' : '#060709')
     }
     applyTheme(prefs.theme)
+    try {
+      window.localStorage.setItem('noctis-theme', prefs.theme)
+    } catch {
+      // Ignore restricted storage environments.
+    }
     if (prefs.theme !== 'system') return
     const mq = window.matchMedia('(prefers-color-scheme: light)')
     const onChange = () => applyTheme('system')
     mq.addEventListener('change', onChange)
     return () => mq.removeEventListener('change', onChange)
-  }, [prefs.theme])
+  }, [ready, prefs.theme])
 
   // Silent one-shot update check on startup when autoCheckUpdates is enabled.
   // Mark the one-shot ref INSIDE the timer so React 19 StrictMode cleanup never cancels it forever.
@@ -617,17 +664,19 @@ export default function App() {
   )
 
   // Validate preset geo tags after prefs are persisted (no 350ms timer racing the 300ms save debounce).
-  const activePresetId = activePreset?.id ?? ''
   useEffect(() => {
-    if (!ready || !activePresetId || savedPrefsSeq === 0) return
+    const presetId = latestPrefsRef.current.activePresetId
+    if (!ready || !presetId || savedPrefsSeq === 0) return
     let cancelled = false
     void (async () => {
       if (inFlightSaveRef.current) {
         await inFlightSaveRef.current
       }
       if (cancelled) return
+      const currentId = latestPrefsRef.current.activePresetId
+      if (!currentId) return
       try {
-        const issues = await validatePresetGeo(activePresetId)
+        const issues = await validatePresetGeo(currentId)
         if (!cancelled) setGeoIssues(issues)
       } catch {
         if (!cancelled) setGeoIssues([])
@@ -636,7 +685,7 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [ready, activePresetId, savedPrefsSeq])
+  }, [ready, savedPrefsSeq])
 
   const invalidGeoTagSet = useMemo(
     () => new Set(geoIssues.map((i) => `${i.ruleId}::${i.tag}`)),
@@ -865,6 +914,12 @@ export default function App() {
           if (targetVersion > savedVersionRef.current) {
             savedVersionRef.current = targetVersion
           }
+          // Clear transient plaintext LAN password from WebView memory once Rust has persisted it.
+          if (snapshot.lanPass !== '' && latestPrefsRef.current.lanPass === snapshot.lanPass) {
+            const scrubbed = { ...latestPrefsRef.current, lanPass: '' }
+            latestPrefsRef.current = scrubbed
+            setPrefs(scrubbed)
+          }
           if (seq === saveSeqRef.current) {
             if (nextConn.error) {
               lastSaveErrorRef.current = nextConn.error
@@ -1055,7 +1110,8 @@ export default function App() {
   }
 
   async function handleResetNetwork() {
-    if (resettingNetwork || connecting || xrayOp !== null) return
+    const coreMutating = xrayOp === 'update' || xrayOp === 'reset'
+    if (resettingNetwork || connecting || coreMutating) return
     setResettingNetwork(true)
     setBannerError(null)
     try {
@@ -1080,9 +1136,12 @@ export default function App() {
   }
 
   async function handleToggleConnection() {
-    if (connecting || xrayOp !== null || resettingNetwork) return
+    const isConnected = latestConnectionRef.current.connected
+    const coreMutating = xrayOp === 'update' || xrayOp === 'reset'
+    // Never block connect/disconnect on a background read-only Xray version check.
+    if (connecting || resettingNetwork || coreMutating) return
     if (
-      !latestConnectionRef.current.connected &&
+      !isConnected &&
       latestPrefsRef.current.proxyMode === 'tun' &&
       !appInfo.isElevated
     ) {
@@ -1090,14 +1149,16 @@ export default function App() {
       setUacOpen(true)
       return
     }
+    connectingRef.current = true
     setConnecting(true)
     setBannerError(null)
     try {
       // Disconnect immediately without flushing/restarting Xray so a failing save can never trap
       // the user connected or trigger a pointless restart right before stopping.
-      if (latestConnectionRef.current.connected) {
+      if (isConnected) {
         setStatusMessage('Отключение…')
         const next = await disconnectCore()
+        connGenRef.current += 1
         latestConnectionRef.current = next
         setConnection(next)
         resetTrafficStore()
@@ -1112,17 +1173,20 @@ export default function App() {
           : 'Запуск Xray-core…',
       )
       const next = await connectCore()
+      connGenRef.current += 1
       latestConnectionRef.current = next
       setConnection(next)
       if (next.connected) {
         setStatusMessage(`Подключено: ${next.serverName ?? ''} (${modeLabel(next.proxyMode)}).`)
       } else if (next.error) {
+        lastConnErrorRef.current = next.error
         setStatusMessage(next.error)
       } else {
         setStatusMessage('Отключено.')
       }
     } catch (err) {
       const msg = extractErr(err)
+      lastConnErrorRef.current = msg
       setBannerError(msg)
       setStatusMessage(msg)
     } finally {
@@ -1131,7 +1195,8 @@ export default function App() {
   }
 
   async function handleReleaseKillSwitch() {
-    if (connecting || xrayOp !== null || resettingNetwork) return
+    // Never block Kill Switch release behind a read-only GitHub version check (which WFP blocks!).
+    if (connecting || xrayOp === 'update' || xrayOp === 'reset' || resettingNetwork) return
     setConnecting(true)
     try {
       // Never gate Kill Switch release behind `flushDirtyPrefs()` — disk/validation errors must
@@ -1154,22 +1219,31 @@ export default function App() {
     setActiveServerId(id)
     try {
       await flushDirtyPrefs()
+      if (req !== selectSeqRef.current) return false
       const next = await selectServer(id)
       if (req !== selectSeqRef.current) return false
       confirmedActiveServerIdRef.current = id
+      connGenRef.current += 1
       latestConnectionRef.current = next
       setConnection(next)
       if (next.error) {
+        lastConnErrorRef.current = next.error
         setBannerError(next.error)
         setStatusMessage(next.error)
         return false
       }
-      setBannerError(null)
+      if (lastConnErrorRef.current !== null) {
+        const prevConnErr = lastConnErrorRef.current
+        lastConnErrorRef.current = null
+        setBannerError((cur) => (cur === prevConnErr ? null : cur))
+      }
       return true
     } catch (err) {
       if (req !== selectSeqRef.current) return false
       setActiveServerId(confirmedActiveServerIdRef.current)
-      setBannerError(extractErr(err))
+      const msg = extractErr(err)
+      lastConnErrorRef.current = msg
+      setBannerError(msg)
       return false
     }
   }
@@ -1185,7 +1259,6 @@ export default function App() {
       setActiveServerId(res.activeServerId)
       latestConnectionRef.current = res.connection
       setConnection(res.connection)
-      setBannerError(null)
     } catch (err) {
       setBannerError(extractErr(err))
     } finally {
@@ -1208,7 +1281,9 @@ export default function App() {
       setActiveServerId(res.activeServerId)
       setServerFilter('all')
       setServerSearch('')
-      setBannerError(res.warning)
+      if (res.warning) {
+        setBannerError(res.warning)
+      }
       const summary =
         res.subscriptionsCount > 0
           ? `Импортировано профилей: ${res.importedCount} (подписок: ${res.subscriptionsCount}).`
@@ -1255,7 +1330,9 @@ export default function App() {
       }
       setServerFilter('all')
       setServerSearch('')
-      setBannerError(res.warning)
+      if (res.warning) {
+        setBannerError(res.warning)
+      }
       if (res.errors.length > 0) {
         setSubName('')
         setSubUrl('')
@@ -1438,7 +1515,9 @@ export default function App() {
       setServerSearch('')
       setBannerError(null)
       setStatusMessage(
-        `Резервная копия восстановлена (серверов: ${boot.servers.length}, подписок: ${boot.subscriptions.length}).`,
+        boot.skippedServers && boot.skippedServers > 0
+          ? `Резервная копия восстановлена (серверов: ${boot.servers.length}, пропущено с неподдерживаемым шифрованием или без TLS: ${boot.skippedServers}, подписок: ${boot.subscriptions.length}).`
+          : `Резервная копия восстановлена (серверов: ${boot.servers.length}, подписок: ${boot.subscriptions.length}).`,
       )
     } catch (err) {
       // Restore dirty state if decryption/import failed so unsaved edits before opening modal persist.
@@ -1568,7 +1647,9 @@ export default function App() {
     try {
       const exported = await exportServerUri(srv.id)
       await copySecretToClipboard(exported.uri)
-      setBannerError(exported.warning)
+      if (exported.warning) {
+        setBannerError(exported.warning)
+      }
       setStatusMessage(`Ссылка профиля «${srv.name}» скопирована в буфер обмена.`)
       setCopiedServerId(srv.id)
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
@@ -1681,8 +1762,10 @@ export default function App() {
         latestPrefsRef.current.presets.find((p) => p.id === latestPrefsRef.current.activePresetId) ??
         latestPrefsRef.current.presets[0]
       if (latestPreset) {
-        const activeIssues = await validatePresetGeo(latestPreset.id)
-        setGeoIssues(activeIssues)
+        const activeIssues = await validatePresetGeo(latestPreset.id).catch(() => null)
+        if (activeIssues !== null) {
+          setGeoIssues(activeIssues)
+        }
       }
       if (report.presetReports.length > 0) {
         const details = report.presetReports
@@ -1703,6 +1786,36 @@ export default function App() {
     }
   }
 
+  async function handleCheckXrayCore() {
+    if (xrayOp !== null || connecting || resettingNetwork) return
+    const startConnGen = connGenRef.current
+    setXrayOp('check')
+    setXrayUpdateNotice(null)
+    try {
+      const res = await checkXrayCoreUpdate()
+      setAppInfo((prev) => ({
+        ...prev,
+        xrayVersion: res.currentVersion,
+        xrayPinnedVersion: res.pinnedVersion,
+        xrayIsCustom: res.isCustom,
+      }))
+      setXrayUpdateAvailable(res.updateAvailable)
+      setXrayLatestVersion(res.updateAvailable ? res.latestVersion : null)
+      setXrayCanInstall(res.canInstall)
+      setXrayNeedsElevation(res.needsElevation)
+      setXrayUpdateNotice(res.message)
+      setStatusMessage(res.message)
+    } catch (err) {
+      // Ignore transient network errors when VPN state changed (toggle, server switch,
+      // auto-reconnect) or a new connection attempt is currently in progress.
+      if (connGenRef.current === startConnGen && !connectingRef.current) {
+        setBannerError(extractErr(err))
+      }
+    } finally {
+      setXrayOp(null)
+    }
+  }
+
   async function handleUpdateXrayCore() {
     if (xrayOp !== null || connecting || resettingNetwork || latestReadOnlyRef.current) return
     setXrayOp('update')
@@ -1717,6 +1830,8 @@ export default function App() {
         xrayPinnedVersion: res.pinnedVersion,
         xrayIsCustom: res.isCustom,
       }))
+      setXrayUpdateAvailable(false)
+      setXrayLatestVersion(null)
       if (res.connection) {
         latestConnectionRef.current = res.connection
         setConnection(res.connection)
@@ -1744,10 +1859,15 @@ export default function App() {
         xrayPinnedVersion: res.pinnedVersion,
         xrayIsCustom: res.isCustom,
       }))
+      setXrayUpdateAvailable(false)
+      setXrayLatestVersion(null)
+      setXrayCanInstall(true)
+      setXrayNeedsElevation(false)
       if (res.connection) {
         latestConnectionRef.current = res.connection
         setConnection(res.connection)
         if (res.connection.error) {
+          lastConnErrorRef.current = res.connection.error
           setBannerError(res.connection.error)
         }
       }
@@ -2309,8 +2429,12 @@ export default function App() {
             fieldErrors={fieldErrors}
             updatingGeo={updatingGeo}
             xrayOp={xrayOp}
-            coreBusy={connecting || xrayOp !== null || resettingNetwork}
+            coreBusy={connecting || xrayOp === 'update' || xrayOp === 'reset' || resettingNetwork}
             xrayUpdateNotice={xrayUpdateNotice}
+            xrayUpdateAvailable={xrayUpdateAvailable}
+            xrayLatestVersion={xrayLatestVersion}
+            xrayCanInstall={xrayCanInstall}
+            xrayNeedsElevation={xrayNeedsElevation}
             checkingUpdate={checkingUpdate}
             installingUpdate={installingUpdate}
             installingAllUsers={installingAllUsers}
@@ -2318,6 +2442,7 @@ export default function App() {
             updateResult={updateResult}
             onUpdatePrefs={updatePrefs}
             onUpdateGeo={() => void handleUpdateGeo()}
+            onCheckXrayCore={() => void handleCheckXrayCore()}
             onUpdateXrayCore={() => void handleUpdateXrayCore()}
             onResetXrayCore={() => void handleResetXrayCore()}
             onResetNetwork={() => void handleResetNetwork()}
@@ -2334,7 +2459,7 @@ export default function App() {
             onCommitLanAuth={commitLanAuth}
             onRevertLanAuth={() => {
               setLanUserDraft(prefs.lanUser)
-              setLanPassDraft(prefs.lanPass)
+              setLanPassDraft('')
               clearFieldError('lanAuth')
             }}
             onTunNameDraftChange={setTunNameDraft}

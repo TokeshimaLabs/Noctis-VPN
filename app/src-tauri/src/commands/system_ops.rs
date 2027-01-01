@@ -37,8 +37,7 @@ use crate::{
     system::{
         autostart::{has_reparse_point_in_data_dir, remove_elevated_task_with_uac},
         backup::{
-            export_encrypted_backup_to_file, import_encrypted_backup as parse_encrypted_backup,
-            preserve_machine_local_prefs, BackupExportResult,
+            export_encrypted_backup_to_file, preserve_machine_local_prefs, BackupExportResult,
         },
         diagnostics::{
             export_diagnostics_zip, preview_diagnostics, reveal_diagnostics_file,
@@ -136,8 +135,18 @@ pub async fn remove_elevated_autostart_task(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     let xray = Arc::clone(&state.xray);
+    let settings_arc = Arc::clone(&state.settings);
     tauri::async_runtime::spawn_blocking(move || {
-        let removed = remove_elevated_task_with_uac(is_elevated());
+        let removed = remove_elevated_task_with_uac(
+            || {
+                let g = settings_arc.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    g.prefs.autostart,
+                    g.prefs.proxy_mode == "tun" || g.prefs.tun_auto_elevate,
+                )
+            },
+            is_elevated(),
+        );
         xray.push_log(
             Some(&app),
             if removed { "INFO" } else { "WARN" },
@@ -422,15 +431,20 @@ pub async fn install_all_users(app: AppHandle, state: State<'_, AppState>) -> Re
             .to_string(),
     );
 
-    let downloaded = download_verified_installer(&app, http_proxy_url).await?;
-    let installer_path = downloaded.path.clone();
+    let mut downloaded = download_verified_installer(&app, http_proxy_url).await?;
     let installer_version = downloaded.version.clone();
     let xray = Arc::clone(&state.xray);
     let app_clone = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let migration_guard = if is_portable {
-            let roaming_dir = crate::store::default_roaming_data_dir()?;
+            let roaming_dir = match crate::store::default_roaming_data_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    downloaded.cleanup();
+                    return Err(err);
+                }
+            };
             match crate::store::migrate_portable_data_to_roaming(
                 &settings_snapshot,
                 &portable_data_dir,
@@ -438,7 +452,7 @@ pub async fn install_all_users(app: AppHandle, state: State<'_, AppState>) -> Re
             ) {
                 Ok(g) => Some(g),
                 Err(err) => {
-                    let _ = std::fs::remove_file(&installer_path);
+                    downloaded.cleanup();
                     return Err(err);
                 }
             }
@@ -446,7 +460,17 @@ pub async fn install_all_users(app: AppHandle, state: State<'_, AppState>) -> Re
             None
         };
 
-        match crate::system::launch_installer_elevated(&installer_path, "/AllUsers /P /R") {
+        if let Err(err) = downloaded.verify_locked_integrity() {
+            if let Some(g) = migration_guard {
+                g.rollback();
+            }
+            downloaded.cleanup();
+            return Err(err);
+        }
+
+        let launch_res =
+            crate::system::launch_installer_elevated(&downloaded.path, "/AllUsers /P /R");
+        match launch_res {
             Ok(true) => {
                 xray.push_log(
                     Some(&app_clone),
@@ -470,6 +494,9 @@ pub async fn install_all_users(app: AppHandle, state: State<'_, AppState>) -> Re
                 );
                 let _ = xray.stop(None);
                 let handle = app_clone.clone();
+                // Leak `_read_lock` intentionally until the OS closes all handles on process exit
+                // so the verified installer stays write/rename-locked while NSIS initializes.
+                std::mem::forget(downloaded);
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(60));
                     handle.exit(0);
@@ -480,7 +507,7 @@ pub async fn install_all_users(app: AppHandle, state: State<'_, AppState>) -> Re
                 if let Some(g) = migration_guard {
                     g.rollback();
                 }
-                let _ = std::fs::remove_file(&installer_path);
+                downloaded.cleanup();
                 xray.push_log(
                     Some(&app_clone),
                     "INFO",
@@ -492,7 +519,7 @@ pub async fn install_all_users(app: AppHandle, state: State<'_, AppState>) -> Re
                 if let Some(g) = migration_guard {
                     g.rollback();
                 }
-                let _ = std::fs::remove_file(&installer_path);
+                downloaded.cleanup();
                 Err(err)
             }
         }
@@ -574,9 +601,10 @@ pub async fn import_encrypted_backup(
     let session_mode_arc = Arc::clone(&state.session_proxy_mode);
     let app_clone = app.clone();
 
-    let needs_task_removal = tauri::async_runtime::spawn_blocking(move || {
-        let mut restored = parse_encrypted_backup(&raw, &password)?;
-        let autostart_resync = {
+    let (needs_task_removal, skipped_servers) = tauri::async_runtime::spawn_blocking(move || {
+        let (mut restored, skipped_insecure) =
+            crate::system::backup::import_encrypted_backup_with_report(&raw, &password)?;
+        let should_sync = {
             let mut guard = settings_arc
                 .lock()
                 .map_err(|_| "settings lock poisoned".to_string())?;
@@ -589,12 +617,25 @@ pub async fn import_encrypted_backup(
             store.save(&restored)?;
             *guard = restored;
             *session_mode_arc.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            should_sync.then_some(next_needs_task)
+            should_sync
         };
         let _ = xray.stop(Some(&app_clone));
         let mut needs_elevated_task_removal = false;
-        if let Some(needs_task) = autostart_resync {
-            match crate::system::autostart::sync_autostart(true, needs_task, is_elevated(), false) {
+        if should_sync {
+            let settings_for_sync = Arc::clone(&settings_arc);
+            match crate::system::autostart::sync_autostart(
+                || {
+                    let g = settings_for_sync
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    (
+                        g.prefs.autostart,
+                        g.prefs.proxy_mode == "tun" || g.prefs.tun_auto_elevate,
+                    )
+                },
+                is_elevated(),
+                false,
+            ) {
                 Ok(outcome) => {
                     needs_elevated_task_removal = outcome.needs_elevated_task_removal;
                     if let Some(note) = outcome.notice {
@@ -604,6 +645,15 @@ pub async fn import_encrypted_backup(
                 Err(err) => xray.push_log(Some(&app_clone), "WARN", err),
             }
         }
+        if skipped_insecure > 0 {
+            xray.push_log(
+                Some(&app_clone),
+                "WARN",
+                format!(
+                    "Из резервной копии пропущено серверов с неподдерживаемым шифрованием или без TLS: {skipped_insecure}."
+                ),
+            );
+        }
         xray.push_log(
             Some(&app_clone),
             "INFO",
@@ -611,14 +661,78 @@ pub async fn import_encrypted_backup(
                 .to_string(),
         );
         crate::system::tray::refresh_tray_status(&app_clone, false, None, false);
-        Ok::<bool, String>(needs_elevated_task_removal)
+        Ok::<(bool, usize), String>((needs_elevated_task_removal, skipped_insecure))
     })
     .await
     .map_err(|e| format!("Ошибка импорта резервной копии: {e}"))??;
 
     let mut boot = get_bootstrap_state(state)?;
     boot.connection.needs_elevated_task_removal = needs_task_removal;
+    boot.skipped_servers = skipped_servers;
     Ok(boot)
+}
+
+#[tauri::command]
+pub async fn check_xray_core_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::xray::updater::XrayCheckResult, String> {
+    let socks_proxy_url = {
+        let guard = state
+            .settings
+            .lock()
+            .map_err(|_| "settings lock poisoned".to_string())?;
+        state
+            .xray
+            .status()
+            .connected
+            .then(|| guard.prefs.local_socks5_proxy_url())
+    };
+    let data_dir = state.store.data_dir().to_path_buf();
+    let read_only = state.read_only;
+    let xray = Arc::clone(&state.xray);
+    let start_gen = xray.current_generation();
+    tauri::async_runtime::spawn_blocking(move || {
+        match crate::xray::updater::check_xray_core_update(
+            &data_dir,
+            socks_proxy_url.as_deref(),
+            read_only,
+        ) {
+            Ok(res) => {
+                xray.push_log(Some(&app), "INFO", res.message.clone());
+                Ok(res)
+            }
+            Err(err) => {
+                // If VPN state changed mid-check (e.g. server switch, tray disconnect, netwatch),
+                // return a clean neutral result instead of surfacing a transient socket error.
+                if xray.current_generation() != start_gen {
+                    let current = crate::xray::updater::resolve_active_xray(&data_dir).ok();
+                    let current_ver = current
+                        .as_ref()
+                        .map(|r| r.version.clone())
+                        .unwrap_or_else(|| crate::XRAY_PINNED_VERSION.to_string());
+                    let is_custom = current.as_ref().is_some_and(|r| r.is_custom);
+                    let needs_elevation =
+                        crate::xray::updater::xray_core_needs_elevation(&data_dir);
+                    return Ok(crate::xray::updater::XrayCheckResult {
+                        current_version: current_ver.clone(),
+                        latest_version: current_ver,
+                        update_available: false,
+                        is_custom,
+                        pinned_version: crate::XRAY_PINNED_VERSION.to_string(),
+                        can_install: !read_only && !needs_elevation,
+                        needs_elevation,
+                        message:
+                            "Проверка прервана из-за переключения подключения — повторите попытку."
+                                .to_string(),
+                    });
+                }
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки версии Xray-core: {e}"))?
 }
 
 #[tauri::command]

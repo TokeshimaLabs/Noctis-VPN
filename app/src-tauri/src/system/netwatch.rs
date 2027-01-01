@@ -393,10 +393,22 @@ fn run_netwatch_tick(
                 None
             } else if state
                 .xray
+                .last_successful_start_instant()
+                .is_some_and(|ls| ls > triggered_at)
+            {
+                // A fresh session already SUCCEEDED after this wake/network event (e.g. Xray-core
+                // update reconnect or manual connect) — discard the stale pending reconnect.
+                *pending = None;
+                None
+            } else if state
+                .xray
                 .elapsed_since_last_start()
                 .is_some_and(|d| d < Duration::from_secs(STARTUP_COOLDOWN_SECS))
             {
                 // Keep `pending` queued until startup cooldown finishes instead of dropping it.
+                None
+            } else if crate::xray::updater::is_xray_update_in_progress() {
+                // Keep `pending` queued while a core update/reset is running instead of dropping it.
                 None
             } else {
                 *pending = None;
@@ -410,6 +422,7 @@ fn run_netwatch_tick(
         } else if let Some(ref r) = retry {
             if r.last_attempt.elapsed() >= Duration::from_secs(RETRY_INTERVAL_SECS)
                 && win::physical_default_route(tun_luid).is_some()
+                && !crate::xray::updater::is_xray_update_in_progress()
             {
                 Some("повторное восстановление сети")
             } else {
@@ -422,9 +435,6 @@ fn run_netwatch_tick(
     let Some(reason) = should_attempt else {
         return;
     };
-    if crate::xray::updater::is_xray_update_in_progress() {
-        return;
-    }
 
     let expected_gen = retry
         .as_ref()

@@ -20,7 +20,7 @@ pub struct AppState {
     /// One-session proxy mode override (e.g. `"system"` when TUN UAC auto-elevation was skipped
     /// or cancelled) so persisted `"tun"` in `settings.json` is never silently overwritten.
     pub session_proxy_mode: Arc<Mutex<Option<String>>>,
-    pub startup_warning: Option<String>,
+    pub startup_warning: Arc<Mutex<Option<String>>>,
     pub uac_safety_warning: Option<String>,
     pub read_only: bool,
 }
@@ -163,27 +163,65 @@ pub fn run() {
                 }
             }
 
-            // Keep Portable autostart registry/task paths in sync if the user moved the Portable folder.
-            system::autostart::sync_portable_autostart_on_startup(
-                store_for_setup.is_portable(),
-                loaded.settings.prefs.autostart,
-            );
-            if elevated {
-                system::autostart::cleanup_stale_task_xml_files();
-            }
+            let read_only_for_autostart = loaded.read_only;
 
-            let startup_warning = (!extra_notices.is_empty()).then(|| extra_notices.join(" "));
+            let startup_warning =
+                Arc::new(Mutex::new((!extra_notices.is_empty()).then(|| extra_notices.join(" "))));
             let geo_index = Arc::new(Mutex::new(None));
+            let settings_arc = Arc::new(Mutex::new(loaded.settings));
             app.manage(AppState {
                 store: Arc::clone(&store_for_setup),
-                settings: Arc::new(Mutex::new(loaded.settings)),
+                settings: Arc::clone(&settings_arc),
                 xray: Arc::new(XrayManager::new()),
                 geo_index: Arc::clone(&geo_index),
                 session_proxy_mode: Arc::new(Mutex::new(session_proxy_override)),
-                startup_warning,
+                startup_warning: Arc::clone(&startup_warning),
                 uac_safety_warning,
                 read_only: loaded.read_only,
             });
+
+            // Run schtasks autostart synchronization and temp cleanup off the main UI thread so
+            // slow or hung Task Scheduler RPC never delays initial window creation. Re-reads live
+            // settings under `AUTOSTART_SYNC_LOCK` so a concurrent `save_preferences` cannot race.
+            {
+                let handle = app.handle().clone();
+                let warn_arc = Arc::clone(&startup_warning);
+                let settings_for_sync = Arc::clone(&settings_arc);
+                std::thread::spawn(move || {
+                    if !read_only_for_autostart {
+                        if let Some(warn) = system::autostart::sync_autostart_on_startup(
+                            || {
+                                let g = settings_for_sync
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                (
+                                    g.prefs.autostart,
+                                    g.prefs.proxy_mode == "tun" || g.prefs.tun_auto_elevate,
+                                )
+                            },
+                            elevated,
+                        ) {
+                            let combined = {
+                                let mut g = warn_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                let next = match g.as_deref() {
+                                    Some(prev) if !prev.is_empty() => format!("{prev} {warn}"),
+                                    _ => warn.clone(),
+                                };
+                                *g = Some(next.clone());
+                                next
+                            };
+                            if let Some(st) = handle.try_state::<AppState>() {
+                                st.xray.push_log(Some(&handle), "WARN", warn);
+                            }
+                            let _ = handle.emit("startup-warning", combined);
+                        }
+                    }
+                    if elevated {
+                        system::autostart::cleanup_stale_task_xml_files();
+                    }
+                    system::updater::cleanup_stale_installer_dirs();
+                });
+            }
 
             let state = app.state::<AppState>();
             let data_dir = state.store.data_dir().to_path_buf();
@@ -293,6 +331,7 @@ pub fn run() {
             commands::reset_network_state,
             commands::list_processes,
             commands::update_geo_files,
+            commands::check_xray_core_update,
             commands::update_xray_core,
             commands::reset_xray_core,
             commands::clear_logs,
@@ -364,9 +403,16 @@ fn spawn_subscription_scheduler(app: tauri::AppHandle) {
             let mut last_failed: std::collections::HashMap<String, std::time::Instant> =
                 std::collections::HashMap::new();
             let mut last_geo_failed: Option<std::time::Instant> = None;
+            // In-memory fallback guard in case `fs::metadata(geosite.dat)` fails after an update.
+            let mut last_geo_succeeded: Option<std::time::Instant> = None;
             loop {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_scheduler_tick(&app, &mut last_failed, &mut last_geo_failed);
+                    run_scheduler_tick(
+                        &app,
+                        &mut last_failed,
+                        &mut last_geo_failed,
+                        &mut last_geo_succeeded,
+                    );
                 }));
                 if res.is_err() {
                     std::thread::sleep(std::time::Duration::from_secs(30));
@@ -380,6 +426,7 @@ fn run_scheduler_tick(
     app: &tauri::AppHandle,
     last_failed: &mut std::collections::HashMap<String, std::time::Instant>,
     last_geo_failed: &mut Option<std::time::Instant>,
+    last_geo_succeeded: &mut Option<std::time::Instant>,
 ) {
     let state = app.state::<AppState>();
     if state.read_only {
@@ -463,7 +510,11 @@ fn run_scheduler_tick(
             };
             let status = state.xray.status();
             let mut updated = guard.clone();
-            let Some(sub_idx) = updated.subscriptions.iter().position(|s| s.id == sub_id) else {
+            let Some(sub_idx) = updated
+                .subscriptions
+                .iter()
+                .position(|s| s.id == sub_id && s.url == sub_url)
+            else {
                 continue;
             };
             let prev_active_id = guard.active_server_id.clone();
@@ -525,6 +576,8 @@ fn run_scheduler_tick(
         let now = system::now_unix_secs();
         let backoff_active = last_geo_failed.is_some_and(|t| {
             t.elapsed() < std::time::Duration::from_secs(GEO_AUTO_UPDATE_RETRY_BACKOFF_SECS)
+        }) || last_geo_succeeded.is_some_and(|t| {
+            t.elapsed() < std::time::Duration::from_secs(GEO_AUTO_UPDATE_INTERVAL_SECS)
         });
         if backoff_active {
             None
@@ -554,6 +607,7 @@ fn run_scheduler_tick(
         ) {
             Ok(idx) => {
                 *last_geo_failed = None;
+                *last_geo_succeeded = Some(std::time::Instant::now());
                 let _ = app.emit("geo-updated", ());
                 state.xray.push_log(
                     Some(app),

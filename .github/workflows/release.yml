@@ -30,13 +30,37 @@ jobs:
           $tauri = (Get-Content app/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $cargoLine = (Select-String -Path app/src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1)
           $cargo = $cargoLine.Matches[0].Groups[1].Value
-          if ($pkg -ne $tauri -or $pkg -ne $cargo) {
-            throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargo"
+          $pkgLock = Get-Content app/package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          $pkgLockRoot = $pkgLock['version']
+          $pkgLockSelf = $pkgLock['packages']['']['version']
+          $cargoLockRaw = Get-Content app/src-tauri/Cargo.lock -Raw
+          $cargoLockMatch = [regex]::Match($cargoLockRaw, '(?ms)\[\[package\]\]\s+name\s*=\s*"noctis"\s+version\s*=\s*"([^"]+)"')
+          $cargoLockVer = if ($cargoLockMatch.Success) { $cargoLockMatch.Groups[1].Value } else { "" }
+          if ($pkg -ne $tauri -or $pkg -ne $cargo -or $pkg -ne $pkgLockRoot -or $pkg -ne $pkgLockSelf -or $pkg -ne $cargoLockVer) {
+            throw "Version mismatch: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargo, package-lock.json=$pkgLockRoot/$pkgLockSelf, Cargo.lock=$cargoLockVer"
           }
           if ($env:GH_REF.StartsWith("refs/tags/v")) {
             $tag = $env:GH_REF_NAME.TrimStart('v')
             if ($tag -ne $pkg) {
               throw "Tag mismatch: tag=$tag, manifests=$pkg"
+            }
+            $clLines = (Get-Content docs/CHANGELOG.md -Raw) -split '\r?\n'
+            $prefix = "## [$pkg]"
+            $startIdx = -1
+            for ($i = 0; $i -lt $clLines.Length; $i++) {
+              if ($clLines[$i].StartsWith($prefix)) { $startIdx = $i; break }
+            }
+            if ($startIdx -lt 0) {
+              throw "Missing '## [$pkg]' section in docs/CHANGELOG.md — rename '## [Unreleased]' before tagging."
+            }
+            $endIdx = $clLines.Length
+            for ($i = $startIdx + 1; $i -lt $clLines.Length; $i++) {
+              if ($clLines[$i].StartsWith("## [")) { $endIdx = $i; break }
+            }
+            $bodyLines = if ($endIdx -gt ($startIdx + 1)) { $clLines[($startIdx + 1)..($endIdx - 1)] } else { @() }
+            $sectionBody = ($bodyLines -join "`n").Trim()
+            if ([string]::IsNullOrWhiteSpace($sectionBody)) {
+              throw "Empty '## [$pkg]' section in docs/CHANGELOG.md."
             }
           }
           "version=$pkg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -138,81 +162,176 @@ jobs:
           RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: ./scripts/build-portable.ps1 -Version $env:RELEASE_VERSION
 
-      - name: Sign Windows NSIS installer for Tauri updater (tags only)
-        if: startsWith(github.ref, 'refs/tags/v')
-        working-directory: app
+      - name: Stage unsigned release artifacts
         shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          if (-not $env:TAURI_SIGNING_PRIVATE_KEY) {
-            throw "Tagged releases require TAURI_SIGNING_PRIVATE_KEY secret so latest.json is always published."
-          }
-          $exeFile = Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
-          if (-not $exeFile) {
-            throw "NSIS installer .exe not found for signing."
-          }
-          npx tauri signer sign --app-version $env:RELEASE_VERSION $exeFile.FullName
-
-      - name: Generate updater latest.json (when signed) and SHA256SUMS.txt
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
-          GH_REPOSITORY: ${{ github.repository }}
-          GH_REF: ${{ github.ref }}
-        run: |
-          $ver = $env:RELEASE_VERSION
-          $outDir = "release-artifacts"
+          $outDir = "unsigned-artifacts"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-
-          $nsisDir = "app/src-tauri/target/release/bundle/nsis"
-          $portableDir = "app/src-tauri/target/release/bundle/portable"
-
-          Get-ChildItem -Path $nsisDir -Filter "*.exe" | Copy-Item -Destination $outDir -Force
-          Get-ChildItem -Path $nsisDir -Filter "*.sig" -ErrorAction SilentlyContinue | Copy-Item -Destination $outDir -Force
-          Get-ChildItem -Path $portableDir -Filter "*.zip" | Copy-Item -Destination $outDir -Force
-
-          $sigFile = Get-ChildItem -Path $outDir -Filter "*.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
-          $exeFile = Get-ChildItem -Path $outDir -Filter "*.exe" | Select-Object -First 1
-          if ($sigFile -and $exeFile) {
-            $sigText = (Get-Content $sigFile.FullName -Raw).Trim()
-            $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            $manifest = [ordered]@{
-              version   = $ver
-              notes     = "Noctis v$ver"
-              pub_date  = $pubDate
-              platforms = [ordered]@{
-                "windows-x86_64" = [ordered]@{
-                  signature = $sigText
-                  url       = "https://github.com/$($env:GH_REPOSITORY)/releases/download/v$ver/$($exeFile.Name)"
-                }
-              }
-            }
-            $manifest | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $outDir "latest.json") -Encoding UTF8
-            Write-Host "Generated signed updater manifest: latest.json"
-          } elseif ($env:GH_REF.StartsWith("refs/tags/v")) {
-            throw "Tagged release is missing signed .exe.sig or .exe artifact — refusing to publish without latest.json."
-          }
-
+          Get-ChildItem -Path "app/src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Copy-Item -Destination $outDir -Force
+          Get-ChildItem -Path "app/src-tauri/target/release/bundle/portable" -Filter "*.zip" | Copy-Item -Destination $outDir -Force
           $checksums = @()
-          foreach ($f in (Get-ChildItem -Path $outDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name)) {
+          foreach ($f in (Get-ChildItem -Path $outDir -File | Sort-Object Name)) {
             $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             $checksums += "$h  $($f.Name)"
           }
-          $checksums | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding Ascii
-          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+          $sumsPath = Join-Path (Resolve-Path $outDir) "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, ($checksums -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          Get-Content $sumsPath
 
-      - name: Upload workflow artifacts
+      - name: Upload unsigned workflow artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: noctis-windows-v${{ steps.ver.outputs.version }}
+          name: noctis-unsigned-v${{ steps.ver.outputs.version }}
+          path: unsigned-artifacts/*
+          retention-days: 14
+
+  sign-windows:
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout changelog and lockfile only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            docs/CHANGELOG.md
+            app/package-lock.json
+
+      - name: Download unsigned artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: noctis-unsigned-v${{ needs.build-windows.outputs.version }}
+          path: release-artifacts
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Fetch and SHA-512 verify Tauri CLI from package-lock.json
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const { execFileSync } = require("node:child_process");
+            const lock = JSON.parse(fs.readFileSync("app/package-lock.json", "utf8"));
+            const pkgs = [
+              ["node_modules/@tauri-apps/cli", "/tmp/tauri-signer/node_modules/@tauri-apps/cli"],
+              ["node_modules/@tauri-apps/cli-linux-x64-gnu", "/tmp/tauri-signer/node_modules/@tauri-apps/cli-linux-x64-gnu"],
+            ];
+            (async () => {
+              for (const [key, dest] of pkgs) {
+                const entry = lock.packages[key];
+                if (!entry?.resolved || !entry?.integrity?.startsWith("sha512-")) {
+                  throw new Error(`Missing lockfile resolved/sha512 entry for ${key}`);
+                }
+                const resp = await fetch(entry.resolved);
+                if (!resp.ok) throw new Error(`Failed to fetch ${entry.resolved}: HTTP ${resp.status}`);
+                const buf = Buffer.from(await resp.arrayBuffer());
+                const actual = "sha512-" + crypto.createHash("sha512").update(buf).digest("base64");
+                if (actual !== entry.integrity) {
+                  throw new Error(`SHA-512 mismatch for ${key}: expected ${entry.integrity}, got ${actual}`);
+                }
+                fs.mkdirSync(dest, { recursive: true });
+                const tgz = dest + ".tgz";
+                fs.writeFileSync(tgz, buf);
+                execFileSync("tar", ["-xzf", tgz, "-C", dest, "--strip-components=1"]);
+                fs.unlinkSync(tgz);
+                console.log(`Verified & extracted ${key}@${entry.version}`);
+              }
+            })().catch((err) => { console.error(err); process.exit(1); });
+          '
+
+      - name: Sign Windows NSIS installer for Tauri updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RELEASE_VERSION: ${{ needs.build-windows.outputs.version }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "Tagged releases require TAURI_SIGNING_PRIVATE_KEY secret so latest.json is always published." >&2
+            exit 1
+          fi
+          sed -i 's/\r$//' release-artifacts/SHA256SUMS.txt
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+          rm -f release-artifacts/SHA256SUMS.txt
+          EXE_FILE=$(find release-artifacts -maxdepth 1 -type f -name '*.exe' | head -n 1)
+          if [ -z "$EXE_FILE" ]; then
+            echo "NSIS installer .exe not found for signing." >&2
+            exit 1
+          fi
+          node /tmp/tauri-signer/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$RELEASE_VERSION" "$EXE_FILE"
+
+      - name: Generate latest.json, release notes and SHA256SUMS.txt
+        env:
+          RELEASE_VERSION: ${{ needs.build-windows.outputs.version }}
+          GH_REPOSITORY: ${{ github.repository }}
+        run: |
+          mkdir -p release-notes
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const ver = process.env.RELEASE_VERSION;
+            const repo = process.env.GH_REPOSITORY;
+            const outDir = "release-artifacts";
+            const files = fs.readdirSync(outDir);
+            const exeName = files.find((f) => f.endsWith(".exe"));
+            const sigName = files.find((f) => f.endsWith(".exe.sig"));
+            if (!exeName || !sigName) {
+              throw new Error("Missing signed .exe or .exe.sig artifact.");
+            }
+            if (!fs.existsSync("docs/CHANGELOG.md")) {
+              throw new Error("docs/CHANGELOG.md not found for tagged release.");
+            }
+            const lines = fs.readFileSync("docs/CHANGELOG.md", "utf8").split(/\r?\n/);
+            const startIdx = lines.findIndex((l) => l.startsWith(`## [${ver}]`));
+            if (startIdx < 0) {
+              throw new Error(`Missing "## [${ver}]" section in docs/CHANGELOG.md — rename ## [Unreleased] before tagging.`);
+            }
+            let endIdx = lines.findIndex((l, i) => i > startIdx && l.startsWith("## ["));
+            if (endIdx < 0) endIdx = lines.length;
+            const notes = lines.slice(startIdx + 1, endIdx).join("\n").trim();
+            if (!notes) {
+              throw new Error(`Empty "## [${ver}]" section in docs/CHANGELOG.md.`);
+            }
+            fs.writeFileSync("release-notes/release-notes.md", notes + "\n", "utf8");
+            const sigText = fs.readFileSync(path.join(outDir, sigName), "utf8").trim();
+            const manifest = {
+              version: ver,
+              notes,
+              pub_date: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+              platforms: {
+                "windows-x86_64": {
+                  signature: sigText,
+                  url: `https://github.com/${repo}/releases/download/v${ver}/${exeName}`,
+                },
+              },
+            };
+            fs.writeFileSync(path.join(outDir, "latest.json"), JSON.stringify(manifest, null, 2) + "\n", "utf8");
+          '
+          (cd release-artifacts && sha256sum $(ls -1 | grep -v '^SHA256SUMS\.txt$' | sort) > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+
+      - name: Upload signed release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: noctis-windows-v${{ needs.build-windows.outputs.version }}
           path: release-artifacts/*
           retention-days: 14
 
+      - name: Upload extracted release notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: noctis-notes-v${{ needs.build-windows.outputs.version }}
+          path: release-notes/release-notes.md
+          retention-days: 14
+
   publish-release:
-    needs: build-windows
+    needs: [build-windows, sign-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -220,11 +339,17 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Download release artifacts
+      - name: Download signed release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: noctis-windows-v${{ needs.build-windows.outputs.version }}
           path: release-artifacts
+
+      - name: Download extracted release notes
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: noctis-notes-v${{ needs.build-windows.outputs.version }}
+          path: release-notes
 
       - name: Attest build provenance for Windows installer and Portable archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -238,6 +363,7 @@ jobs:
         with:
           name: ${{ startsWith(github.ref_name, 'v0.') && format('Noctis {0} Beta', github.ref_name) || format('Noctis {0}', github.ref_name) }}
           prerelease: false
+          body_path: release-notes/release-notes.md
           generate_release_notes: true
           files: |
             release-artifacts/*

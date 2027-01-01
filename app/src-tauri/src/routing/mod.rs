@@ -33,6 +33,11 @@ fn geo_fs_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
+fn synced_bundled_geo() -> &'static Mutex<HashSet<(PathBuf, String)>> {
+    static SYNCED: OnceLock<Mutex<HashSet<(PathBuf, String)>>> = OnceLock::new();
+    SYNCED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct GeoIndex {
     pub geosite: HashSet<String>,
@@ -154,8 +159,14 @@ fn ensure_geo_files_with_version(
         .map(|m| m.bundled_version.as_str())
         .or(legacy_marker.as_deref());
 
+    let already_synced_in_proc = synced_bundled_geo()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&(geo_dir.clone(), bundled_version.to_string()));
     // Never overwrite user-downloaded custom geo databases on app update unless files are missing.
-    let version_changed = !is_custom_download && effective_version != Some(bundled_version);
+    let version_changed = !is_custom_download
+        && effective_version != Some(bundled_version)
+        && !already_synced_in_proc;
 
     let mut updated = false;
     let mut all_present = true;
@@ -190,7 +201,7 @@ fn ensure_geo_files_with_version(
     }
 
     if version_changed {
-        let _ = write_geo_meta_atomic(
+        if let Err(err) = write_geo_meta_atomic(
             &geo_dir,
             &GeoMeta {
                 origin: "bundled".to_string(),
@@ -198,7 +209,17 @@ fn ensure_geo_files_with_version(
                 bundled_version: bundled_version.to_string(),
                 updated_at: crate::system::now_unix_secs(),
             },
-        );
+        ) {
+            crate::system::logfile::append_log_line(
+                crate::system::now_unix_secs(),
+                "WARN",
+                &format!("Не удалось сохранить .geo-meta.json после обновления встроенных geo-баз: {err}"),
+            );
+        }
+        synced_bundled_geo()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((geo_dir.clone(), bundled_version.to_string()));
     }
 
     Ok((geo_dir, updated))
@@ -211,14 +232,24 @@ fn write_geo_meta_atomic(geo_dir: &Path, meta: &GeoMeta) -> Result<(), String> {
     Ok(())
 }
 
-/// Returns the unix timestamp of the last geo-database install/update from `.geo-meta.json`.
+/// Returns the unix timestamp of the last geo-database install/update, taking the maximum of
+/// `.geo-meta.json`'s `updated_at` and `geosite.dat`'s mtime so a read-only meta file can never
+/// trigger endless 10-minute re-downloads.
 pub fn geo_last_updated_at(data_dir: &Path) -> Option<u64> {
     let (geo_dir, _) = resolved_geo_dir(data_dir);
-    let meta_path = geo_dir.join(GEO_META_FILE);
-    fs::read_to_string(&meta_path)
+    let meta_ts = fs::read_to_string(geo_dir.join(GEO_META_FILE))
         .ok()
         .and_then(|s| serde_json::from_str::<GeoMeta>(&s).ok())
-        .map(|m| m.updated_at)
+        .map(|m| m.updated_at);
+    let dat_ts = fs::metadata(geo_dir.join("geosite.dat"))
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    match (meta_ts, dat_ts) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Downloads fresh `geoip.dat` and `geosite.dat` for `geo_source` (`"v2fly"` or `"ru-blocked"`),
@@ -374,7 +405,9 @@ pub fn update_geo_databases(
     });
     *cache_guard = Some(Arc::clone(&idx));
 
-    write_geo_meta_atomic(
+    // `.dat` swap and in-memory index already succeeded; a transient `.geo-meta.json` write error
+    // (e.g. AV scanner lock) must not fail the update, but log a warning so it isn't silent.
+    if let Err(err) = write_geo_meta_atomic(
         &geo_dir,
         &GeoMeta {
             origin: "custom".to_string(),
@@ -382,7 +415,13 @@ pub fn update_geo_databases(
             bundled_version: XRAY_PINNED_VERSION.to_string(),
             updated_at: crate::system::now_unix_secs(),
         },
-    )?;
+    ) {
+        crate::system::logfile::append_log_line(
+            crate::system::now_unix_secs(),
+            "WARN",
+            &format!("Geo-базы обновлены, но не удалось записать .geo-meta.json: {err}"),
+        );
+    }
 
     Ok(idx)
 }

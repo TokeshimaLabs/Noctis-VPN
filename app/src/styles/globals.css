@@ -39,26 +39,26 @@
 
 .light {
   color-scheme: light;
-  /* Warm Crème Brûlée palette — low-glare custard cream surfaces with WCAG AA >= 4.5:1 contrast */
-  --bg-app: #f3ead8;
-  --bg-sidebar: #ede1cb;
-  --bg-surface: #f8f2e6;
-  --bg-elevated: #e9dcc5;
-  --border-subtle: #dfd0b6;
-  --border-strong: #c7b494;
-  --ink-main: #231d16;
-  --ink-muted: #5d503f;
-  --turq: #0b7569;
-  --turq-text: #06584f;
-  --turq-hover: #075c53;
-  --turq-soft: rgba(11, 117, 105, 0.11);
-  --turq-border: rgba(11, 117, 105, 0.38);
-  --primary-foreground: #fdf9f1;
-  --danger: #9f1c12;
-  --danger-soft: rgba(159, 28, 18, 0.1);
-  --danger-border: rgba(159, 28, 18, 0.36);
-  --warn: #8c3c0c;
-  --warn-border: rgba(140, 60, 12, 0.38);
+  /* Calm neutral gray palette — low-glare studio grays with WCAG AA >= 4.5:1 contrast */
+  --bg-app: #e7eaee;
+  --bg-sidebar: #dfe3e8;
+  --bg-surface: #f1f3f6;
+  --bg-elevated: #e1e5eb;
+  --border-subtle: #cfd5dd;
+  --border-strong: #b6bec9;
+  --ink-main: #181c22;
+  --ink-muted: #4b5563;
+  --turq: #0a7a6e;
+  --turq-text: #065d54;
+  --turq-hover: #08635a;
+  --turq-soft: rgba(10, 122, 110, 0.11);
+  --turq-border: rgba(10, 122, 110, 0.36);
+  --primary-foreground: #f8fafc;
+  --danger: #b42318;
+  --danger-soft: rgba(180, 35, 24, 0.1);
+  --danger-border: rgba(180, 35, 24, 0.35);
+  --warn: #9a4508;
+  --warn-border: rgba(154, 69, 8, 0.38);
 }
 
 @theme inline {

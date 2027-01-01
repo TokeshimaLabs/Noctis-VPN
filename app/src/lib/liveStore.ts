@@ -104,7 +104,7 @@ export function getLogsSnapshot(): LogEntry[] {
   return logsSnap
 }
 
-export function getUpdateProgressSnapshot(): UpdateProgress | null {
+function getUpdateProgressSnapshot(): UpdateProgress | null {
   return updateProgressSnap
 }
 

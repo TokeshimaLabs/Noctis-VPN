@@ -119,7 +119,7 @@ mod win {
         ptr::{null, null_mut},
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        Foundation::{CloseHandle, GetLastError, ERROR_MORE_DATA, INVALID_HANDLE_VALUE},
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -222,31 +222,16 @@ mod win {
             unsafe { CloseHandle(snap) };
         }
 
-        // 2. Enumerate active Win32 services via SCM; mark shared svchost.exe services as unsupported.
+        // 2. Enumerate active Win32 services via SCM; loop on `ERROR_MORE_DATA` so a newly started
+        // service mid-scan never discards the whole service list.
         let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_ENUMERATE_SERVICE) };
         if !scm.is_null() {
-            let mut bytes_needed = 0u32;
-            let mut services_returned = 0u32;
             let mut resume_handle = 0u32;
-            unsafe {
-                let _ = EnumServicesStatusExW(
-                    scm,
-                    SC_ENUM_PROCESS_INFO,
-                    SERVICE_WIN32,
-                    SERVICE_ACTIVE,
-                    null_mut(),
-                    0,
-                    &mut bytes_needed,
-                    &mut services_returned,
-                    &mut resume_handle,
-                    null(),
-                );
-            }
-            if bytes_needed > 0 {
-                // Use u64-backed buffer so `ENUM_SERVICE_STATUS_PROCESSW` (8-byte aligned on x64) is aligned.
-                let mut buf = vec![0u64; (bytes_needed as usize).div_ceil(size_of::<u64>())];
+            let mut buf: Vec<u64> = vec![0u64; 4096]; // 32 KB initial aligned buffer
+            for _ in 0..64 {
                 let buf_bytes = buf.len() * size_of::<u64>();
-                resume_handle = 0;
+                let mut bytes_needed = 0u32;
+                let mut services_returned = 0u32;
                 let ok = unsafe {
                     EnumServicesStatusExW(
                         scm,
@@ -261,11 +246,15 @@ mod win {
                         null(),
                     )
                 };
+                let more = ok == 0 && unsafe { GetLastError() } == ERROR_MORE_DATA;
+                if ok == 0 && !more {
+                    break;
+                }
                 let count = services_returned as usize;
                 let fits = count
                     .checked_mul(size_of::<ENUM_SERVICE_STATUS_PROCESSW>())
                     .is_some_and(|req| req <= buf_bytes);
-                if ok != 0 && count > 0 && fits {
+                if count > 0 && fits {
                     let items = unsafe {
                         std::slice::from_raw_parts(
                             buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
@@ -319,6 +308,17 @@ mod win {
                                 unsupported_svchost: is_svchost,
                             },
                         );
+                    }
+                }
+                if !more {
+                    break;
+                }
+                if count == 0 && bytes_needed > 0 {
+                    let needed_u64s = (bytes_needed as usize).div_ceil(size_of::<u64>());
+                    if needed_u64s > buf.len() && needed_u64s <= 1024 * 1024 {
+                        buf.resize(needed_u64s, 0);
+                    } else {
+                        break;
                     }
                 }
             }

@@ -1,4 +1,4 @@
-import { Download, KeyRound, RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react'
+import { Download, KeyRound, RefreshCw, RotateCcw, Search, ShieldCheck } from 'lucide-react'
 import { SettingRow } from '@/components/SettingRow'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -27,9 +27,13 @@ interface SettingsViewProps {
   lanPassDraft: string
   fieldErrors: Record<string, string>
   updatingGeo: boolean
-  xrayOp: 'update' | 'reset' | null
+  xrayOp: 'check' | 'update' | 'reset' | null
   coreBusy: boolean
   xrayUpdateNotice: string | null
+  xrayUpdateAvailable: boolean
+  xrayLatestVersion: string | null
+  xrayCanInstall: boolean
+  xrayNeedsElevation: boolean
   checkingUpdate: boolean
   installingUpdate: boolean
   installingAllUsers: boolean
@@ -37,6 +41,7 @@ interface SettingsViewProps {
   updateResult: UpdateCheckResult | null
   onUpdatePrefs: (updater: (prev: Preferences) => Preferences) => void
   onUpdateGeo: () => void
+  onCheckXrayCore: () => void
   onUpdateXrayCore: () => void
   onResetXrayCore: () => void
   onResetNetwork: () => void
@@ -76,6 +81,10 @@ export function SettingsView({
   xrayOp,
   coreBusy,
   xrayUpdateNotice,
+  xrayUpdateAvailable,
+  xrayLatestVersion,
+  xrayCanInstall,
+  xrayNeedsElevation,
   checkingUpdate,
   installingUpdate,
   installingAllUsers,
@@ -83,6 +92,7 @@ export function SettingsView({
   updateResult,
   onUpdatePrefs,
   onUpdateGeo,
+  onCheckXrayCore,
   onUpdateXrayCore,
   onResetXrayCore,
   onResetNetwork,
@@ -133,35 +143,83 @@ export function SettingsView({
                   SHA-256 + тест совместимости перед заменой
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
+              <div
+                className={cn(
+                  'grid gap-1.5',
+                  appInfo.xrayIsCustom ? 'grid-cols-3' : 'grid-cols-2',
+                )}
+              >
                 {appInfo.xrayIsCustom ? (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="whitespace-nowrap"
-                    disabled={coreBusy || appInfo.readOnly}
-                    title={`Вернуть встроенное ядро ${appInfo.xrayPinnedVersion}`}
-                    onClick={onResetXrayCore}
+                  <span
+                    className="block min-w-0"
+                    title={
+                      xrayNeedsElevation
+                        ? 'Для сброса ядра в защищённой папке установки сначала нажмите «Запустить от админа»'
+                        : `Вернуть встроенное ядро ${appInfo.xrayPinnedVersion}`
+                    }
                   >
-                    <RotateCcw className={cn(xrayOp === 'reset' && 'animate-spin')} />
-                    {xrayOp === 'reset' ? 'Сброс…' : 'Сбросить'}
-                  </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="w-full min-w-0 gap-1 px-1.5 [&_svg]:size-3.5"
+                      disabled={
+                        coreBusy || xrayOp !== null || appInfo.readOnly || xrayNeedsElevation
+                      }
+                      onClick={onResetXrayCore}
+                    >
+                      <RotateCcw className={cn(xrayOp === 'reset' && 'animate-spin')} />
+                      <span className="truncate">{xrayOp === 'reset' ? 'Сброс…' : 'Сбросить'}</span>
+                    </Button>
+                  </span>
                 ) : null}
+                <span
+                  className="block min-w-0"
+                  title={
+                    xrayNeedsElevation
+                      ? 'Для установки обновления в защищённой папке установки сначала нажмите «Запустить от админа»'
+                      : xrayLatestVersion
+                        ? `Скачать и установить Xray-core ${xrayLatestVersion}`
+                        : 'Скачать и установить последнюю версию Xray-core'
+                  }
+                >
+                  <Button
+                    variant={xrayUpdateAvailable && xrayCanInstall ? 'default' : 'outline'}
+                    size="sm"
+                    className="w-full min-w-0 gap-1 px-1.5 [&_svg]:size-3.5"
+                    disabled={
+                      coreBusy || xrayOp !== null || appInfo.readOnly || xrayNeedsElevation
+                    }
+                    onClick={onUpdateXrayCore}
+                  >
+                    <RefreshCw className={cn(xrayOp === 'update' && 'animate-spin')} />
+                    <span className="truncate">
+                      {xrayOp === 'update' ? 'Обновл…' : 'Обновить'}
+                    </span>
+                  </Button>
+                </span>
                 <Button
                   variant="outline"
                   size="sm"
-                  className="whitespace-nowrap"
-                  disabled={coreBusy || appInfo.readOnly}
-                  onClick={onUpdateXrayCore}
+                  className="w-full min-w-0 gap-1 px-1.5 [&_svg]:size-3.5"
+                  disabled={coreBusy || xrayOp !== null}
+                  title="Проверить наличие новой версии Xray-core на GitHub"
+                  onClick={onCheckXrayCore}
                 >
-                  <RefreshCw className={cn(xrayOp === 'update' && 'animate-spin')} />
-                  {xrayOp === 'update' ? 'Обновление…' : 'Обновить ядро'}
+                  <Search className={cn(xrayOp === 'check' && 'animate-pulse')} />
+                  <span className="truncate">
+                    {xrayOp === 'check' ? 'Провер…' : 'Проверить'}
+                  </span>
                 </Button>
               </div>
             </div>
             {xrayUpdateNotice ? (
               <span role="status" aria-live="polite" className="text-xs text-turq-text">
                 {xrayUpdateNotice}
+              </span>
+            ) : null}
+            {xrayNeedsElevation && !xrayUpdateAvailable ? (
+              <span className="text-[11px] text-muted-foreground">
+                Для изменения ядра в защищённой папке установки сначала нажмите «Запустить от админа».
               </span>
             ) : null}
           </div>
@@ -436,7 +494,7 @@ export function SettingsView({
           />
           <SettingRow
             title="Kill Switch (только в TUN)"
-            desc="Динамическая WFP-сессия: блокирует трафик при обрыве xray.exe"
+            desc="Динамическая WFP-сессия: блокирует трафик мимо VPN (включая входящий RDP из интернета и overlay-сети вроде Tailscale); LAN и DHCPv4 сохраняются"
             checked={prefs.killSwitch}
             disabled={prefs.proxyMode !== 'tun'}
             onChange={(v) => onUpdatePrefs((prev) => ({ ...prev, killSwitch: v }))}

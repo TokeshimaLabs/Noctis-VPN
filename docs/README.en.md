@@ -9,17 +9,17 @@
 </p>
 
 <p align="center">
-  <a href="../README.md">Русский</a> · <strong>English</strong> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Download v0.4.9 Beta</a>
+  <a href="../README.md">Русский</a> · <strong>English</strong> · <a href="https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest">Download v0.4.10 Beta</a>
 </p>
 
 ---
 
 ## Download
 
-Latest release: **`v0.4.9 Beta`** (Windows 10 / 11, x64) — [view releases](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
+Latest release: **`v0.4.10 Beta`** (Windows 10 / 11, x64) — [view releases](https://github.com/TokeshimaLabs/Noctis-VPN/releases/latest).
 
-- **Installer (`Noctis_0.4.9_x64-setup.exe`)** — standard Windows installer (per-user or `Program Files`), stores configuration in `%APPDATA%\Noctis\` (secrets encrypted with Windows DPAPI), supports signed in-app auto-updates.
-- **Portable (`Noctis-v0.4.9-windows-x64-portable.zip`)** — extract to any folder and run `Noctis.exe`; all settings and databases are stored locally in `.\data\`. Includes one-click migration to an All-Users (`Program Files`) install with automatic DPAPI config transfer in Settings.
+- **Installer (`Noctis_0.4.10_x64-setup.exe`)** — standard Windows installer (per-user or `Program Files`), stores configuration in `%APPDATA%\Noctis\` (secrets encrypted with Windows DPAPI), supports signed in-app auto-updates.
+- **Portable (`Noctis-v0.4.10-windows-x64-portable.zip`)** — extract to any folder and run `Noctis.exe`; all settings and databases are stored locally in `.\data\`. Includes one-click migration to an All-Users (`Program Files`) install with automatic DPAPI config transfer in Settings.
 
 ## Features
 

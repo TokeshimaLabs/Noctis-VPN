@@ -105,10 +105,12 @@ for (const theme of THEMES) {
         `Connect bottom cards clipped below fold (${theme}) @ ${vp.name}`,
       ).toBeLessThanOrEqual(vp.height)
 
-      // Verify Settings Xray-core custom 2-button state (xrayIsCustom=true), footer, and backup modal.
+      // Verify Settings Xray-core custom 3-button state (xrayIsCustom=true), footer, and backup modal.
       await page.locator('aside nav button', { hasText: 'Настройки' }).first().click()
-      await page.getByRole('button', { name: 'Обновить ядро' }).click()
-      await expect(page.getByRole('button', { name: 'Сбросить', exact: true })).toBeVisible()
+      const xrayCard = page.locator('main section .rounded-lg').first()
+      await xrayCard.getByRole('button', { name: 'Проверить', exact: true }).click()
+      await xrayCard.getByRole('button', { name: 'Обновить', exact: true }).click()
+      await expect(xrayCard.getByRole('button', { name: 'Сбросить', exact: true })).toBeVisible()
       const xrayCardOverflow = await page.evaluate(() =>
         Array.from(
           document.querySelectorAll('main section .rounded-xl, main section .rounded-lg'),
@@ -116,14 +118,14 @@ for (const theme of THEMES) {
       )
       expect(
         xrayCardOverflow,
-        `Xray custom 2-button card overflow (${theme}) @ ${vp.name}`,
+        `Xray custom 3-button card overflow (${theme}) @ ${vp.name}`,
       ).toBe(false)
       await page.screenshot({
         path: path.join(SCREENSHOT_DIR, `${theme}-${vp.name}-settings-custom-xray.png`),
         fullPage: false,
       })
-      await page.getByRole('button', { name: 'Сбросить', exact: true }).click()
-      await expect(page.getByRole('button', { name: 'Сбросить', exact: true })).toBeHidden()
+      await xrayCard.getByRole('button', { name: 'Сбросить', exact: true }).click()
+      await expect(xrayCard.getByRole('button', { name: 'Сбросить', exact: true })).toBeHidden()
       await page.getByRole('button', { name: 'Проверить обновления' }).click()
       await expect(page.getByText('Проверка обновлений')).toBeVisible()
       await assertNoDialogOverflow('updates')

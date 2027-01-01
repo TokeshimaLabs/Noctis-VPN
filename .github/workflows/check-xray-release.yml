@@ -2,7 +2,7 @@ name: Check Xray-core Release
 
 on:
   schedule:
-    - cron: "0 9 * * 1"
+    - cron: "0 9 * * *"
   workflow_dispatch:
 
 permissions:
@@ -39,21 +39,100 @@ jobs:
             })
             const latestTag = latest.tag_name
             core.info(`Pinned Xray-core: ${pinned}, latest upstream: ${latestTag}`)
-            if (pinned === latestTag) {
-              core.info('Xray-core is already up to date.')
-              return
+
+            const LABEL = 'xray-update'
+            const TITLE_PREFIX = 'Update Xray-core from '
+            try {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: LABEL,
+                color: '00dfc8',
+                description: 'Upstream Xray-core release notifications',
+              })
+            } catch (err) {
+              if (err.status !== 422) throw err
             }
 
-            const title = `Update Xray-core from ${pinned} to ${latestTag}`
-            const existing = await github.paginate(github.rest.issues.listForRepo, {
+            // Collect `xray-update`-labeled issues plus any legacy unlabeled issues authored by
+            // `github-actions[bot]` (e.g. #17 created before the label existed) so external users
+            // cannot hijack or silence release notifications by opening matching titles.
+            const tagged = await github.paginate(github.rest.issues.listForRepo, {
               owner: context.repo.owner,
               repo: context.repo.repo,
+              labels: LABEL,
               state: 'all',
               per_page: 100,
             })
-            if (existing.some((issue) => !issue.pull_request && issue.title === title)) {
-              core.info(`Issue "${title}" already exists.`)
+            const openAll = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 100,
+            })
+            const byNumber = new Map()
+            for (const issue of [...tagged, ...openAll]) {
+              const isLabeled = issue.labels.some((l) => l.name === LABEL)
+              const isLegacyBotIssue =
+                issue.user?.login === 'github-actions[bot]' && issue.title.startsWith(TITLE_PREFIX)
+              if (!issue.pull_request && (isLabeled || isLegacyBotIssue)) {
+                byNumber.set(issue.number, issue)
+              }
+            }
+            const tracked = Array.from(byNumber.values())
+
+            if (pinned === latestTag) {
+              core.info('Xray-core is already up to date.')
+              for (const open of tracked) {
+                if (open.state === 'open') {
+                  await github.rest.issues.createComment({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: open.number,
+                    body: `Resolved: pinned Xray-core is now **${pinned}**.`,
+                  })
+                  await github.rest.issues.update({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    issue_number: open.number,
+                    state: 'closed',
+                  })
+                }
+              }
               return
+            }
+
+            const title = `${TITLE_PREFIX}${pinned} to ${latestTag}`
+            const existing = tracked.find((issue) => issue.title === title)
+            if (existing) {
+              if (!existing.labels.some((l) => l.name === LABEL)) {
+                await github.rest.issues.addLabels({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  labels: [LABEL],
+                })
+              }
+              core.info(`Issue "${title}" already exists (#${existing.number}).`)
+              return
+            }
+
+            // Close any superseded open Xray-core update issues for older releases.
+            for (const old of tracked) {
+              if (old.state === 'open' && old.title.startsWith(TITLE_PREFIX)) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: old.number,
+                  body: `Superseded by newer upstream Xray-core release **${latestTag}**.`,
+                })
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: old.number,
+                  state: 'closed',
+                })
+              }
             }
 
             const body = [
@@ -62,7 +141,7 @@ jobs:
               `- Upstream release: ${latest.html_url}`,
               '- Update checklist:',
               '  1. Verify SHA-256 checksums from `Xray-windows-64.zip.dgst` and update `app/scripts/fetch-xray.ps1`.',
-              '  2. Bump `XRAY_PINNED_VERSION` in `app/src-tauri/src/lib.rs` and UI stubs in `app/src/lib/ipc.ts` / `app/src/App.tsx`.',
+              '  2. Bump `XRAY_PINNED_VERSION` in `app/src-tauri/src/lib.rs` (UI automatically reads `__XRAY_PINNED__` from `lib.rs`).',
               '  3. Run `cargo test` (including `xray run -test` and live VLESS E2E roundtrip) and manual TUN QA from `docs/TESTING.md`.',
             ].join('\n')
 
@@ -71,5 +150,6 @@ jobs:
               repo: context.repo.repo,
               title,
               body,
+              labels: [LABEL],
             })
             core.info(`Created issue: ${title}`)

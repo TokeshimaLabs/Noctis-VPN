@@ -473,6 +473,12 @@ mod win {
                     .to_string(),
             );
         }
+        if info.nNumberOfLinks > 1 {
+            return Err(
+                "Операция заблокирована: целевой файл имеет несколько жёстких ссылок (hard link)."
+                    .to_string(),
+            );
+        }
 
         let mut buf = vec![0u16; 1024];
         let mut len = unsafe {
@@ -812,10 +818,9 @@ mod win {
         let file_w = to_wide(&installer_path.to_string_lossy());
         let verb_w = to_wide("runas");
         let params_w = to_wide(args);
-        let dir_w = installer_path
-            .parent()
-            .map(|p| to_wide(&p.to_string_lossy()))
-            .unwrap_or_else(|| to_wide("."));
+        // Set working directory to System32 so CWD stays out of %TEMP% (installer sits in a
+        // fresh random subdir and Tauri's NSIS stub enables safe DLL search directories).
+        let dir_w = to_wide(&windows_system_dir().to_string_lossy());
 
         let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;

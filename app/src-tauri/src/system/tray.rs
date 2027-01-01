@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, OnceLock,
+};
 use tauri::{
     image::Image,
     menu::{MenuBuilder, MenuItemBuilder, SubmenuBuilder},
@@ -17,6 +20,9 @@ const MENU_TOGGLE: &str = "toggle";
 const MENU_QUIT: &str = "quit";
 const MENU_SRV_PREFIX: &str = "srv:";
 const MAX_TRAY_SERVERS: usize = 15;
+
+static TRAY_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_APPLIED_TRAY_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Reads `SystemUsesLightTheme` from Windows registry so the tray icon contrast always matches
 /// the Windows taskbar (independent of the app's own window theme).
@@ -108,11 +114,36 @@ pub fn render_tray_icon_rgba_state(
 }
 
 type TrayServerEntry = (String, String, Option<i32>);
+type TrayServerCache = (Option<String>, Vec<TrayServerEntry>);
 
-fn collect_tray_servers(app: &AppHandle) -> (Option<String>, Vec<TrayServerEntry>) {
+fn cached_tray_servers() -> &'static Mutex<TrayServerCache> {
+    static CACHE: OnceLock<Mutex<TrayServerCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new((None, Vec::new())))
+}
+
+fn collect_tray_servers(app: &AppHandle, nonblocking: bool) -> TrayServerCache {
     let state = app.state::<AppState>();
-    let Ok(guard) = state.settings.lock() else {
-        return (None, Vec::new());
+    let guard = if nonblocking {
+        // When called under `XrayManager::lifecycle`, never block on `store.save()` (DPAPI+fsync).
+        match state.settings.try_lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return cached_tray_servers()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+            }
+        }
+    } else {
+        match state.settings.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return cached_tray_servers()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+            }
+        }
     };
     let active_id = guard.active_server_id.clone();
     let active_sub = active_id.as_deref().and_then(|aid| {
@@ -151,33 +182,33 @@ fn collect_tray_servers(app: &AppHandle) -> (Option<String>, Vec<TrayServerEntry
         }
     }
     items.truncate(MAX_TRAY_SERVERS);
-    (active_id, items)
+    let snapshot = (active_id, items);
+    *cached_tray_servers()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = snapshot.clone();
+    snapshot
 }
 
-fn build_tray_menu(
+fn build_tray_menu_with_servers(
     app: &AppHandle,
-    connected: bool,
+    toggle_label: &str,
+    active_id: Option<&str>,
+    servers: &[TrayServerEntry],
 ) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let show = MenuItemBuilder::with_id(MENU_SHOW, "Показать Noctis").build(app)?;
-    let toggle_label = if connected {
-        "Отключить VPN"
-    } else {
-        "Подключить VPN"
-    };
     let toggle = MenuItemBuilder::with_id(MENU_TOGGLE, toggle_label).build(app)?;
     let quit = MenuItemBuilder::with_id(MENU_QUIT, "Выход").build(app)?;
 
-    let (active_id, servers) = collect_tray_servers(app);
     if !servers.is_empty() {
         let mut sub_builder = SubmenuBuilder::new(app, "Серверы");
         for (id, name, ping) in servers {
-            let prefix = if active_id.as_deref() == Some(id.as_str()) {
+            let prefix = if active_id == Some(id.as_str()) {
                 "✓ "
             } else {
                 ""
             };
             let suffix = match ping {
-                Some(ms) if ms > 0 => format!(" ({ms} ms)"),
+                Some(ms) if *ms > 0 => format!(" ({ms} ms)"),
                 Some(_) => " (таймаут)".to_string(),
                 None => String::new(),
             };
@@ -201,7 +232,9 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
     let light = system_taskbar_uses_light_theme();
     let (rgba, w, h) = render_tray_icon_rgba_state(light, false, false);
     let icon = Image::new_owned(rgba, w, h);
-    let menu = build_tray_menu(app, false).map_err(|e| e.to_string())?;
+    let (active_id, servers) = collect_tray_servers(app, false);
+    let menu = build_tray_menu_with_servers(app, "Подключить VPN", active_id.as_deref(), &servers)
+        .map_err(|e| e.to_string())?;
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
@@ -283,10 +316,31 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                             Some(my_gen),
                             false,
                         );
-                        if let Err(err) = res {
-                            let mut st = state.xray.status();
-                            st.error = Some(err);
-                            let _ = handle.emit("connection-state", &st);
+                        match res {
+                            Ok(st) if st.connected => {}
+                            Ok(_) => {
+                                drop(_connecting_guard);
+                                let st = state.xray.status();
+                                refresh_tray_status(
+                                    &handle,
+                                    st.connected,
+                                    st.server_name.as_deref(),
+                                    st.degraded,
+                                );
+                            }
+                            Err(err) => {
+                                drop(_connecting_guard);
+                                state.xray.clear_desired_connected_if_gen(my_gen);
+                                let mut st = state.xray.status();
+                                refresh_tray_status(
+                                    &handle,
+                                    st.connected,
+                                    st.server_name.as_deref(),
+                                    st.degraded,
+                                );
+                                st.error = Some(err);
+                                let _ = handle.emit("connection-state", &st);
+                            }
                         }
                     } else {
                         let st = state.xray.status();
@@ -306,11 +360,17 @@ pub fn init_tray(app: &AppHandle) -> Result<(), String> {
                     let handle = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         let state = handle.state::<AppState>();
-                        if state.xray.status().connected {
+                        let cur = state.xray.status();
+                        if cur.connected
+                            || cur.kill_switch_active
+                            || state.xray.is_connecting()
+                            || state.xray.is_desired_connected()
+                        {
                             let _ = state.xray.stop(Some(&handle));
                         } else {
                             let result = crate::commands::connect_blocking(&handle, &state);
                             if let Err(err) = result {
+                                // `connect_blocking` already released `is_connecting` and refreshed tray.
                                 let mut st = state.xray.status();
                                 st.error = Some(err);
                                 let _ = handle.emit("connection-state", &st);
@@ -341,30 +401,80 @@ pub fn refresh_tray_status(
     server_name: Option<&str>,
     degraded: bool,
 ) {
+    refresh_tray_status_inner(app, connected, server_name, degraded, false);
+}
+
+/// Non-blocking variant for callers holding `XrayManager::lifecycle`: uses `try_lock` on
+/// `settings` with cached server list fallback so `stop()` / `start()` never stall behind `store.save()`.
+pub fn refresh_tray_status_nonblocking(
+    app: &AppHandle,
+    connected: bool,
+    server_name: Option<&str>,
+    degraded: bool,
+) {
+    refresh_tray_status_inner(app, connected, server_name, degraded, true);
+}
+
+fn refresh_tray_status_inner(
+    app: &AppHandle,
+    connected: bool,
+    server_name: Option<&str>,
+    degraded: bool,
+    nonblocking: bool,
+) {
+    let seq = TRAY_SNAPSHOT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    // Snapshot server list and toggle state on the caller thread BEFORE dispatching to the main
+    // UI thread so the main thread never blocks on `settings.lock()` during disk saves / DPAPI.
+    let (active_id, servers) = collect_tray_servers(app, nonblocking);
+    let (ks_active, connecting_or_desired) = app
+        .try_state::<AppState>()
+        .map(|s| {
+            (
+                s.xray.status().kill_switch_active,
+                s.xray.is_connecting() || s.xray.is_desired_connected(),
+            )
+        })
+        .unwrap_or((false, false));
+    let toggle_label: &'static str = if connected || connecting_or_desired {
+        "Отключить VPN"
+    } else if ks_active {
+        "Снять Kill Switch"
+    } else {
+        "Подключить VPN"
+    };
     // Dispatch asynchronously to the main UI thread so calling `refresh_tray_status` from
     // worker threads holding `XrayManager::lifecycle` can never deadlock with `RunEvent::Exit`.
     let app_handle = app.clone();
     let srv_owned = server_name.map(str::to_string);
     let _ = app.run_on_main_thread(move || {
+        // Drop stale out-of-order snapshots so an older worker can never overwrite a newer menu.
+        let prev = LAST_APPLIED_TRAY_SEQ.load(Ordering::Acquire);
+        if seq < prev {
+            return;
+        }
+        LAST_APPLIED_TRAY_SEQ.store(seq, Ordering::Release);
         let Some(tray) = app_handle.tray_by_id(TRAY_ID) else {
             return;
         };
         let light = system_taskbar_uses_light_theme();
         let (rgba, w, h) = render_tray_icon_rgba_state(light, connected, degraded);
         let _ = tray.set_icon(Some(Image::new_owned(rgba, w, h)));
-        let tooltip = match (connected, degraded, srv_owned.as_deref()) {
-            (true, true, Some(name)) if !name.is_empty() => {
+        let tooltip = match (connected, degraded, ks_active, srv_owned.as_deref()) {
+            (true, true, _, Some(name)) if !name.is_empty() => {
                 format!("Noctis — Нет ответа ({name})")
             }
-            (true, true, _) => "Noctis — Сервер не отвечает".to_string(),
-            (true, false, Some(name)) if !name.is_empty() => {
+            (true, true, _, _) => "Noctis — Сервер не отвечает".to_string(),
+            (true, false, _, Some(name)) if !name.is_empty() => {
                 format!("Noctis — Подключено ({name})")
             }
-            (true, false, _) => "Noctis — Подключено".to_string(),
-            (false, _, _) => "Noctis — Отключено".to_string(),
+            (true, false, _, _) => "Noctis — Подключено".to_string(),
+            (false, _, true, _) => "Noctis — Kill Switch активен".to_string(),
+            (false, _, false, _) => "Noctis — Отключено".to_string(),
         };
         let _ = tray.set_tooltip(Some(&tooltip));
-        if let Ok(menu) = build_tray_menu(&app_handle, connected) {
+        if let Ok(menu) =
+            build_tray_menu_with_servers(&app_handle, toggle_label, active_id.as_deref(), &servers)
+        {
             let _ = tray.set_menu(Some(menu));
         }
     });

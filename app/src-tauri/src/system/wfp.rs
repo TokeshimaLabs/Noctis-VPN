@@ -23,14 +23,17 @@ mod win {
                     FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmProviderAdd0, FwpmSubLayerAdd0,
                     FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
                     FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_FLAGS,
-                    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_LOCAL_PORT,
+                    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
                     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0, FWPM_FILTER_CONDITION0,
-                    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_PROVIDER0,
-                    FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWP_ACTION_BLOCK,
-                    FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
-                    FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET,
-                    FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT64, FWP_UINT8,
-                    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                    FWPM_PROVIDER0, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
+                    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_BLOB,
+                    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_FLAG_IS_LOOPBACK, FWP_MATCH_EQUAL,
+                    FWP_MATCH_FLAGS_ALL_SET, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16, FWP_UINT32,
+                    FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+                    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK,
                 },
             },
             Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -42,6 +45,8 @@ mod win {
     // Allow only elevated Administrators (BA) and SYSTEM (SY) tokens on the Xray WFP permit so an
     // unprivileged process cannot spawn `C:\Program Files\Noctis\xray.exe` to bypass Kill Switch.
     const ELEVATED_XRAY_SDDL: &str = "D:(A;;CC;;;BA)(A;;CC;;;SY)";
+    // Allow only NT AUTHORITY\LOCAL SERVICE (LS) on DHCPv4 svchost permits (Windows `Dhcp` service).
+    const DHCP_LOCAL_SERVICE_SDDL: &str = "D:(A;;CC;;;LS)";
 
     // Dedicated Noctis WFP Provider & SubLayer GUIDs.
     const NOCTIS_WFP_PROVIDER: GUID = GUID::from_u128(0x7e4e83a1_54f2_4d1a_9b6c_2f018c7d9101);
@@ -138,19 +143,21 @@ mod win {
             sublayer.displayData.name = sub_name.as_mut_ptr();
             let mut prov_key = NOCTIS_WFP_PROVIDER;
             sublayer.providerKey = &mut prov_key;
-            sublayer.weight = 0xFFF0;
+            sublayer.weight = 0xFFFF;
             let st = unsafe { FwpmSubLayerAdd0(self.engine, &sublayer, null_mut()) };
             if st != 0 {
                 return Err(format!("FwpmSubLayerAdd0 failed: 0x{st:08X}"));
             }
 
-            // 1. Permit all outbound traffic from xray.exe (proxy server, Direct rules, Real Delay probes).
+            // 1. Permit all outbound & inbound traffic for elevated xray.exe.
             self.xray_filter_ids = self.add_xray_app_permit(xray_bin)?;
 
-            // 2. Permit loopback on IPv4 & IPv6.
+            // 2. Permit loopback on IPv4 & IPv6 (outbound + inbound).
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
             ] {
                 let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
                 cond.fieldKey = FWPM_CONDITION_FLAGS;
@@ -189,7 +196,7 @@ mod win {
                 }
             }
 
-            // 4. Permit private LAN, link-local, and broadcast IPv4 ranges (below DNS block).
+            // 4. Permit private LAN, link-local, and broadcast IPv4 ranges (outbound + inbound, below DNS block).
             for (ip, mask) in [
                 (Ipv4Addr::new(127, 0, 0, 0), Ipv4Addr::new(255, 0, 0, 0)),
                 (Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(255, 0, 0, 0)),
@@ -202,53 +209,165 @@ mod win {
                     Ipv4Addr::new(255, 255, 255, 255),
                 ),
             ] {
-                let mut v4 = FWP_V4_ADDR_AND_MASK {
-                    addr: u32::from(ip),
-                    mask: u32::from(mask),
-                };
-                let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
-                cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                cond.matchType = FWP_MATCH_EQUAL;
-                cond.conditionValue.r#type = FWP_V4_ADDR_MASK;
-                cond.conditionValue.Anonymous.v4AddrMask = &mut v4;
-                self.add_filter(
+                for layer in [
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                    "Noctis Permit LAN v4",
-                    FWP_ACTION_PERMIT,
-                    12,
-                    &[cond],
-                )?;
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                ] {
+                    let mut v4 = FWP_V4_ADDR_AND_MASK {
+                        addr: u32::from(ip),
+                        mask: u32::from(mask),
+                    };
+                    let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                    cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                    cond.matchType = FWP_MATCH_EQUAL;
+                    cond.conditionValue.r#type = FWP_V4_ADDR_MASK;
+                    cond.conditionValue.Anonymous.v4AddrMask = &mut v4;
+                    self.add_filter(
+                        layer,
+                        "Noctis Permit LAN v4",
+                        FWP_ACTION_PERMIT,
+                        12,
+                        &[cond],
+                    )?;
+                }
             }
 
-            // 5. Permit loopback, ULA, link-local, and multicast IPv6 ranges (below DNS block).
+            // 5. Permit loopback, ULA, link-local, and multicast IPv6 ranges (outbound + inbound, below DNS block).
             for (ip6, prefix) in [
                 (Ipv6Addr::LOCALHOST, 128u8),
                 (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
                 (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
                 (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8),
             ] {
-                let mut v6 = FWP_V6_ADDR_AND_MASK {
-                    addr: ip6.octets(),
-                    prefixLength: prefix,
-                };
-                let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
-                cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
-                cond.matchType = FWP_MATCH_EQUAL;
-                cond.conditionValue.r#type = FWP_V6_ADDR_MASK;
-                cond.conditionValue.Anonymous.v6AddrMask = &mut v6;
-                self.add_filter(
+                for layer in [
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-                    "Noctis Permit LAN v6",
-                    FWP_ACTION_PERMIT,
-                    12,
-                    &[cond],
-                )?;
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                ] {
+                    let mut v6 = FWP_V6_ADDR_AND_MASK {
+                        addr: ip6.octets(),
+                        prefixLength: prefix,
+                    };
+                    let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                    cond.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+                    cond.matchType = FWP_MATCH_EQUAL;
+                    cond.conditionValue.r#type = FWP_V6_ADDR_MASK;
+                    cond.conditionValue.Anonymous.v6AddrMask = &mut v6;
+                    self.add_filter(
+                        layer,
+                        "Noctis Permit LAN v6",
+                        FWP_ACTION_PERMIT,
+                        12,
+                        &[cond],
+                    )?;
+                }
             }
 
-            // 6. Block all remaining outbound IPv4 & IPv6 traffic outside Xray and Wintun.
+            // 5b. Explicitly permit DHCPv4 (UDP 68 <-> 67) ONLY for Windows' `svchost.exe`
+            // running as `NT AUTHORITY\LOCAL SERVICE` (hosting the `Dhcp` client service) so ISPs
+            // with public/CGNAT DHCP servers never lose lease renewals while Kill Switch is active,
+            // without allowing user processes or other accounts to leak UDP packets to public IP:67.
+            // DHCPv6 uses ff02::1:2 and fe80::/10 which are already covered by IPv6 permits above.
+            let svchost_path = crate::system::windows_system_dir().join("svchost.exe");
+            let svchost_w = to_wide(&svchost_path.to_string_lossy());
+            let mut svchost_blob: *mut FWP_BYTE_BLOB = null_mut();
+            let svchost_st =
+                unsafe { FwpmGetAppIdFromFileName0(svchost_w.as_ptr(), &mut svchost_blob) };
+            let ls_sddl_w = to_wide(DHCP_LOCAL_SERVICE_SDDL);
+            let mut ls_sd_ptr: *mut c_void = null_mut();
+            let mut ls_sd_len: u32 = 0;
+            let ls_sd_ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    ls_sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut ls_sd_ptr,
+                    &mut ls_sd_len,
+                )
+            };
+            if svchost_st == 0
+                && !svchost_blob.is_null()
+                && ls_sd_ok != 0
+                && !ls_sd_ptr.is_null()
+                && ls_sd_len > 0
+            {
+                let mut ls_sd_blob = FWP_BYTE_BLOB {
+                    size: ls_sd_len,
+                    data: ls_sd_ptr.cast::<u8>(),
+                };
+                let dhcp_res: Result<(), String> = (|| {
+                    for (layer, label) in [
+                        (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "Noctis Permit DHCPv4 Out"),
+                        (
+                            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                            "Noctis Permit DHCPv4 In",
+                        ),
+                    ] {
+                        let mut app_cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                        app_cond.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+                        app_cond.matchType = FWP_MATCH_EQUAL;
+                        app_cond.conditionValue.r#type = FWP_BYTE_BLOB_TYPE;
+                        app_cond.conditionValue.Anonymous.byteBlob = svchost_blob;
+
+                        let mut user_cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                        user_cond.fieldKey = FWPM_CONDITION_ALE_USER_ID;
+                        user_cond.matchType = FWP_MATCH_EQUAL;
+                        user_cond.conditionValue.r#type = FWP_SECURITY_DESCRIPTOR_TYPE;
+                        user_cond.conditionValue.Anonymous.sd = &mut ls_sd_blob;
+
+                        let mut proto_cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                        proto_cond.fieldKey = FWPM_CONDITION_IP_PROTOCOL;
+                        proto_cond.matchType = FWP_MATCH_EQUAL;
+                        proto_cond.conditionValue.r#type = FWP_UINT8;
+                        proto_cond.conditionValue.Anonymous.uint8 = 17; // IPPROTO_UDP
+
+                        let mut local_cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                        local_cond.fieldKey = FWPM_CONDITION_IP_LOCAL_PORT;
+                        local_cond.matchType = FWP_MATCH_EQUAL;
+                        local_cond.conditionValue.r#type = FWP_UINT16;
+                        local_cond.conditionValue.Anonymous.uint16 = 68;
+
+                        let mut remote_cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
+                        remote_cond.fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                        remote_cond.matchType = FWP_MATCH_EQUAL;
+                        remote_cond.conditionValue.r#type = FWP_UINT16;
+                        remote_cond.conditionValue.Anonymous.uint16 = 67;
+
+                        self.add_filter(
+                            layer,
+                            label,
+                            FWP_ACTION_PERMIT,
+                            12,
+                            &[app_cond, user_cond, proto_cond, local_cond, remote_cond],
+                        )?;
+                    }
+                    Ok(())
+                })();
+                unsafe {
+                    FwpmFreeMemory0((&raw mut svchost_blob).cast::<*mut c_void>());
+                    LocalFree(ls_sd_ptr);
+                }
+                dhcp_res?;
+            } else {
+                if !svchost_blob.is_null() {
+                    unsafe { FwpmFreeMemory0((&raw mut svchost_blob).cast::<*mut c_void>()) };
+                }
+                if !ls_sd_ptr.is_null() {
+                    unsafe { LocalFree(ls_sd_ptr) };
+                }
+                crate::system::logfile::append_log_line(
+                    crate::system::now_unix_secs(),
+                    "WARN",
+                    &format!(
+                        "WFP Kill Switch: не удалось добавить разрешение DHCPv4 для svchost.exe (AppID=0x{svchost_st:08X}, SDDL_ok={ls_sd_ok})."
+                    ),
+                );
+            }
+
+            // 6. Block all remaining outbound AND inbound IPv4 & IPv6 traffic outside Xray and Wintun.
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
             ] {
                 self.add_filter(layer, "Noctis Kill Switch Block", FWP_ACTION_BLOCK, 1, &[])?;
             }
@@ -290,11 +409,13 @@ mod win {
                 data: sd_ptr.cast::<u8>(),
             };
 
-            let mut added = Vec::with_capacity(2);
+            let mut added = Vec::with_capacity(4);
             let res = (|| {
                 for layer in [
                     FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                     FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
                 ] {
                     let mut app_cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
                     app_cond.fieldKey = FWPM_CONDITION_ALE_APP_ID;
@@ -339,21 +460,30 @@ mod win {
 
         /// Refreshes both `ALE_APP_ID` (when Xray core binary path changed after update/reset)
         /// and the live Wintun interface LUID filter atomically inside a WFP transaction.
+        /// In-memory filter IDs and `xray_bin` are updated ONLY after `FwpmTransactionCommit0` succeeds.
         pub fn refresh_for(&mut self, xray_bin: &Path, tun_name: &str) -> Result<(), String> {
             let luid_value = Self::resolve_verified_wintun_luid(tun_name)?;
+            let mut next_xray: Option<(Vec<u64>, PathBuf)> = None;
+            let mut next_tun_ids: Vec<u64> = Vec::new();
             self.with_transaction(|this| {
                 if this.xray_bin != xray_bin {
                     let new_ids = this.add_xray_app_permit(xray_bin)?;
-                    for id in this.xray_filter_ids.drain(..) {
+                    for &id in &this.xray_filter_ids {
                         unsafe {
                             let _ = FwpmFilterDeleteById0(this.engine, id);
                         }
                     }
-                    this.xray_filter_ids = new_ids;
-                    this.xray_bin = xray_bin.to_path_buf();
+                    next_xray = Some((new_ids, xray_bin.to_path_buf()));
                 }
-                this.replace_tun_interface_filters(luid_value)
-            })
+                next_tun_ids = this.replace_tun_interface_filters_inner(luid_value)?;
+                Ok(())
+            })?;
+            if let Some((ids, bin)) = next_xray {
+                self.xray_filter_ids = ids;
+                self.xray_bin = bin;
+            }
+            self.tun_filter_ids = next_tun_ids;
+            Ok(())
         }
 
         fn resolve_verified_wintun_luid(tun_name: &str) -> Result<u64, String> {
@@ -383,15 +513,21 @@ mod win {
             Ok(luid_value)
         }
 
-        fn replace_tun_interface_filters(&mut self, mut luid_value: u64) -> Result<(), String> {
-            for id in self.tun_filter_ids.drain(..) {
+        fn replace_tun_interface_filters_inner(
+            &mut self,
+            mut luid_value: u64,
+        ) -> Result<Vec<u64>, String> {
+            for &id in &self.tun_filter_ids {
                 unsafe {
                     let _ = FwpmFilterDeleteById0(self.engine, id);
                 }
             }
+            let mut new_ids = Vec::with_capacity(4);
             for layer in [
                 FWPM_LAYER_ALE_AUTH_CONNECT_V4,
                 FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
             ] {
                 let mut cond: FWPM_FILTER_CONDITION0 = unsafe { std::mem::zeroed() };
                 cond.fieldKey = FWPM_CONDITION_IP_LOCAL_INTERFACE;
@@ -405,16 +541,19 @@ mod win {
                     14,
                     &[cond],
                 )?;
-                self.tun_filter_ids.push(id);
+                new_ids.push(id);
             }
-            Ok(())
+            Ok(new_ids)
         }
 
         /// Permits traffic routed through the live Wintun interface (`tun_name`).
         /// Retries briefly if Wintun alias registration is still settling right after Xray startup.
         pub fn refresh_tun_interface(&mut self, tun_name: &str) -> Result<(), String> {
             let luid_value = Self::resolve_verified_wintun_luid(tun_name)?;
-            self.with_transaction(|this| this.replace_tun_interface_filters(luid_value))
+            let new_ids =
+                self.with_transaction(|this| this.replace_tun_interface_filters_inner(luid_value))?;
+            self.tun_filter_ids = new_ids;
+            Ok(())
         }
 
         fn add_filter(

@@ -9,10 +9,10 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering as AtomicOrdering},
-        OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use url::Url;
 
@@ -229,18 +229,57 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-#[cfg(test)]
-fn format_size_limit(bytes: usize) -> String {
-    if bytes < 1024 * 1024 {
-        format!("{} КБ", bytes / 1024)
-    } else {
-        format!("{} МБ", bytes / (1024 * 1024))
-    }
-}
-
 fn file_sha256_hex(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     Some(sha256_hex(&bytes))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverrideCacheKey {
+    dir: PathBuf,
+    is_protected_install: bool,
+    xray_stamp: (u64, Option<SystemTime>),
+    wintun_stamp: (u64, Option<SystemTime>),
+    meta_stamp: (u64, Option<SystemTime>),
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+type OverrideCacheEntry = (OverrideCacheKey, Option<ResolvedXray>);
+
+fn override_verify_cache() -> &'static Mutex<Option<OverrideCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<OverrideCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_override_cache() {
+    *override_verify_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn cleanup_stale_staging_dirs(target_dir: &Path) {
+    let Ok(entries) = fs::read_dir(target_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.starts_with(".staging-") {
+            continue;
+        }
+        if has_reparse_point_in_ancestors(&path) {
+            continue;
+        }
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn is_override_trustworthy(dir: &Path, data_dir: &Path, is_protected_install: bool) -> bool {
@@ -310,26 +349,72 @@ fn preflight_modify_xray_core_with_elevation(
 /// and matches recorded per-file SHA-256 digests when present; otherwise falls back to bundled.
 pub fn resolve_active_xray(data_dir: &Path) -> Result<ResolvedXray, String> {
     let (dir, is_protected_install) = override_core_dir(data_dir);
+    let xray_path = dir.join("xray.exe");
+    let wintun_path = dir.join("wintun.dll");
     let meta_path = dir.join(XRAY_META_FILE);
     if is_override_trustworthy(&dir, data_dir, is_protected_install) {
-        if let Ok(raw) = fs::read_to_string(&meta_path) {
-            if let Ok(meta) = serde_json::from_str::<XrayMeta>(&raw) {
-                let hashes_ok = meta.xray_sha256.as_deref().is_none_or(|exp| {
-                    file_sha256_hex(&dir.join("xray.exe")).as_deref() == Some(exp)
-                }) && meta.wintun_sha256.as_deref().is_none_or(|exp| {
-                    file_sha256_hex(&dir.join("wintun.dll")).as_deref() == Some(exp)
-                });
-                if hashes_ok
-                    && compare_xray_versions(&meta.version, XRAY_PINNED_VERSION)
-                        == Some(Ordering::Greater)
-                {
+        let cache_key = file_stamp(&xray_path)
+            .zip(file_stamp(&wintun_path))
+            .zip(file_stamp(&meta_path))
+            .map(
+                |((xray_stamp, wintun_stamp), meta_stamp)| OverrideCacheKey {
+                    dir: dir.clone(),
+                    is_protected_install,
+                    xray_stamp,
+                    wintun_stamp,
+                    meta_stamp,
+                },
+            );
+        if let Some(ref key) = cache_key {
+            if let Some((cached_key, cached_opt)) = override_verify_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                if cached_key == key {
+                    if let Some(resolved) = cached_opt {
+                        return Ok(resolved.clone());
+                    }
                     return Ok(ResolvedXray {
-                        binary_path: dir.join("xray.exe"),
-                        version: meta.version,
-                        is_custom: true,
+                        binary_path: resolve_bundled_xray_binary()?,
+                        version: XRAY_PINNED_VERSION.to_string(),
+                        is_custom: false,
                     });
                 }
             }
+        }
+        let mut verified_override: Option<ResolvedXray> = None;
+        if let Ok(raw) = fs::read_to_string(&meta_path) {
+            if let Ok(meta) = serde_json::from_str::<XrayMeta>(&raw) {
+                // Compare version BEFORE hashing ~30 MB of override binaries so stale overrides
+                // (after an app update ships a newer bundled core) never re-hash on every call.
+                let is_newer = compare_xray_versions(&meta.version, XRAY_PINNED_VERSION)
+                    == Some(Ordering::Greater);
+                if is_newer {
+                    let hashes_ok = meta
+                        .xray_sha256
+                        .as_deref()
+                        .is_none_or(|exp| file_sha256_hex(&xray_path).as_deref() == Some(exp))
+                        && meta.wintun_sha256.as_deref().is_none_or(|exp| {
+                            file_sha256_hex(&wintun_path).as_deref() == Some(exp)
+                        });
+                    if hashes_ok {
+                        verified_override = Some(ResolvedXray {
+                            binary_path: xray_path,
+                            version: meta.version,
+                            is_custom: true,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(key) = cache_key {
+            *override_verify_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((key, verified_override.clone()));
+        }
+        if let Some(resolved) = verified_override {
+            return Ok(resolved);
         }
     }
 
@@ -508,9 +593,11 @@ pub fn extract_zip_entry(zip_bytes: &[u8], wanted_name: &str) -> Result<Vec<u8>,
 
 fn wait_child_with_timeout(
     mut child: std::process::Child,
+    stdin_payload: Option<Vec<u8>>,
     timeout: Duration,
     label: &str,
 ) -> Result<std::process::Output, String> {
+    let deadline = Instant::now() + timeout;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let out_handle = thread::spawn(move || {
@@ -527,8 +614,16 @@ fn wait_child_with_timeout(
         }
         buf
     });
+    // Write stdin on a separate thread AFTER stdout/stderr drain threads are running and the
+    // deadline is started so a stuck or verbose child can never block or bypass the timeout.
+    let stdin_handle = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || {
+            if let Some(payload) = stdin_payload {
+                let _ = stdin.write_all(&payload);
+            }
+        })
+    });
 
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -536,6 +631,9 @@ fn wait_child_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
                     let _ = out_handle.join();
                     let _ = err_handle.join();
                     return Err(format!(
@@ -548,6 +646,9 @@ fn wait_child_with_timeout(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
                 let _ = out_handle.join();
                 let _ = err_handle.join();
                 return Err(format!("Ошибка ожидания проверки нового ядра: {e}"));
@@ -555,6 +656,9 @@ fn wait_child_with_timeout(
         }
     };
 
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
     let stdout = out_handle.join().unwrap_or_default();
     let stderr = err_handle.join().unwrap_or_default();
     Ok(std::process::Output {
@@ -564,7 +668,7 @@ fn wait_child_with_timeout(
     })
 }
 
-fn harden_xray_command(cmd: &mut Command, xray_bin: &Path) {
+pub(crate) fn harden_xray_command(cmd: &mut Command, xray_bin: &Path) {
     if let Some(bin_dir) = xray_bin.parent() {
         cmd.current_dir(bin_dir);
     }
@@ -602,11 +706,9 @@ fn run_xray_config_test(xray_bin: &Path, geo_dir: &Path, config_json: &str) -> R
         let _ = child.wait();
         return Err(err);
     }
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(config_json.as_bytes());
-    }
     let out = wait_child_with_timeout(
         child,
+        Some(config_json.as_bytes().to_vec()),
         Duration::from_secs(XRAY_CHECK_TIMEOUT_SECS),
         "run -test",
     )?;
@@ -658,6 +760,7 @@ pub fn verify_staged_xray(
     }
     let ver_out = wait_child_with_timeout(
         ver_child,
+        None,
         Duration::from_secs(XRAY_CHECK_TIMEOUT_SECS),
         "version",
     )?;
@@ -875,21 +978,22 @@ fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
     Err(last_err.unwrap())
 }
 
-/// Checks GitHub for a newer official XTLS/Xray-core Windows release, verifies SHA-256 against
-/// `.dgst`, extracts `xray.exe` + `wintun.dll` safely, and runs the full `run -test` compatibility
-/// gate inside a staging directory without touching the currently running core.
-pub fn stage_xray_core_update(
-    data_dir: &Path,
-    resource_dir: Option<&Path>,
-    socks_proxy_url: Option<&str>,
-    active_user_ctx: Option<(&Preferences, &ServerProfile, &RoutingPreset)>,
-) -> Result<Option<StagedXrayInstall>, String> {
-    let (target_dir, is_protected_install) = preflight_modify_xray_core(data_dir, "обновления")?;
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct XrayCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub is_custom: bool,
+    pub pinned_version: String,
+    pub can_install: bool,
+    pub needs_elevation: bool,
+    pub message: String,
+}
 
-    let current = resolve_active_xray(data_dir)?;
-    let agent = build_http_agent(socks_proxy_url)?;
+fn fetch_latest_xray_release(agent: &ureq::Agent) -> Result<(GithubRelease, String), String> {
     let release_bytes = download_bytes(
-        &agent,
+        agent,
         XRAY_RELEASES_API_URL,
         512 * 1024,
         "метаданные релиза Xray-core",
@@ -907,6 +1011,96 @@ pub fn stage_xray_core_update(
             "Нераспознанный формат версии релиза Xray-core: «{latest_tag}»."
         ));
     }
+    Ok((release, latest_tag))
+}
+
+/// Returns `true` when modifying the Xray-core override directory requires Administrator elevation
+/// (consistent across bootstrap state, `check_xray_core_update`, and `preflight_modify_xray_core`).
+pub fn xray_core_needs_elevation(data_dir: &Path) -> bool {
+    let (_, is_protected_install) = override_core_dir(data_dir);
+    is_protected_install && !is_elevated()
+}
+
+/// Checks GitHub for a newer official stable XTLS/Xray-core Windows x64 release without downloading or modifying files.
+pub fn check_xray_core_update(
+    data_dir: &Path,
+    socks_proxy_url: Option<&str>,
+    read_only: bool,
+) -> Result<XrayCheckResult, String> {
+    if is_xray_update_in_progress() {
+        return Err("Операция обновления или сброса ядра Xray-core уже выполняется.".to_string());
+    }
+    let current = {
+        let _fs = xray_fs_lock().read().unwrap_or_else(|e| e.into_inner());
+        resolve_active_xray(data_dir)?
+    };
+    let agent = build_http_agent(socks_proxy_url)?;
+    let (release, latest_tag) = fetch_latest_xray_release(&agent)?;
+    let has_win_assets = release.assets.iter().any(|a| a.name == XRAY_ZIP_ASSET)
+        && release.assets.iter().any(|a| a.name == XRAY_DGST_ASSET);
+    let newer = compare_xray_versions(&latest_tag, &current.version) == Some(Ordering::Greater);
+    let update_available = newer && has_win_assets;
+    let needs_elevation = xray_core_needs_elevation(data_dir);
+    let preflight_res = preflight_modify_xray_core(data_dir, "обновления");
+    let can_install = !read_only && preflight_res.is_ok();
+    let message = if update_available {
+        if needs_elevation {
+            format!(
+                "Доступна новая версия Xray-core: {latest_tag} (установлена {}). Для установки в защищённой папке установки сначала нажмите «Запустить от админа».",
+                current.version
+            )
+        } else if read_only {
+            format!(
+                "Доступна новая версия Xray-core: {latest_tag} (установлена {}). Установка недоступна в режиме только для чтения.",
+                current.version
+            )
+        } else if let Err(reason) = &preflight_res {
+            format!(
+                "Доступна новая версия Xray-core: {latest_tag} (установлена {}). {reason}",
+                current.version
+            )
+        } else {
+            format!(
+                "Доступна новая версия Xray-core: {latest_tag} (установлена {}).",
+                current.version
+            )
+        }
+    } else if newer && !has_win_assets {
+        format!(
+            "На GitHub вышел релиз Xray-core {latest_tag}, но сборка Windows x64 ({XRAY_ZIP_ASSET}) ещё не опубликована."
+        )
+    } else {
+        format!(
+            "Установлена актуальная версия Xray-core ({}).",
+            current.version
+        )
+    };
+    Ok(XrayCheckResult {
+        current_version: current.version,
+        latest_version: latest_tag,
+        update_available,
+        is_custom: current.is_custom,
+        pinned_version: XRAY_PINNED_VERSION.to_string(),
+        can_install,
+        needs_elevation,
+        message,
+    })
+}
+
+/// Checks GitHub for a newer official XTLS/Xray-core Windows release, verifies SHA-256 against
+/// `.dgst`, extracts `xray.exe` + `wintun.dll` safely, and runs the full `run -test` compatibility
+/// gate inside a staging directory without touching the currently running core.
+pub fn stage_xray_core_update(
+    data_dir: &Path,
+    resource_dir: Option<&Path>,
+    socks_proxy_url: Option<&str>,
+    active_user_ctx: Option<(&Preferences, &ServerProfile, &RoutingPreset)>,
+) -> Result<Option<StagedXrayInstall>, String> {
+    let (target_dir, is_protected_install) = preflight_modify_xray_core(data_dir, "обновления")?;
+
+    let current = resolve_active_xray(data_dir)?;
+    let agent = build_http_agent(socks_proxy_url)?;
+    let (release, latest_tag) = fetch_latest_xray_release(&agent)?;
 
     if compare_xray_versions(&latest_tag, &current.version) != Some(Ordering::Greater) {
         return Ok(None);
@@ -969,6 +1163,7 @@ pub fn stage_xray_core_update(
             target_dir.display()
         )
     })?;
+    cleanup_stale_staging_dirs(&target_dir);
 
     let staging_dir = target_dir.join(format!(".staging-{}", random_hex_128()));
     fs::create_dir_all(&staging_dir)
@@ -1012,6 +1207,7 @@ pub fn stage_xray_core_update(
 }
 
 fn rollback_xray_backup_unlocked(backup: &PreviousXrayBackup) {
+    invalidate_override_cache();
     let dir = &backup.target_dir;
     if is_elevated() && has_reparse_point_in_ancestors(dir) {
         return;
@@ -1133,6 +1329,7 @@ pub fn activate_staged_xray(
         rollback_xray_backup_unlocked(&backup);
         return Err(err);
     }
+    invalidate_override_cache();
     Ok(backup)
 }
 
@@ -1156,7 +1353,9 @@ pub fn cleanup_xray_backup(backup: &PreviousXrayBackup) {
 /// Removes any custom Xray-core override so Noctis immediately returns to bundled `XRAY_PINNED_VERSION`.
 pub fn remove_xray_core_override(data_dir: &Path) -> Result<(), String> {
     let _guard = XrayFsWriteGuard::acquire();
+    invalidate_override_cache();
     let (dir, _) = preflight_modify_xray_core(data_dir, "сброса")?;
+    cleanup_stale_staging_dirs(&dir);
     for name in [
         "xray.exe",
         "wintun.dll",
@@ -1256,8 +1455,6 @@ mod tests {
             Some(Ordering::Less)
         );
         assert_eq!(parse_xray_version("not-a-ver"), None);
-        assert_eq!(format_size_limit(64 * 1024), "64 КБ");
-        assert_eq!(format_size_limit(100 * 1024 * 1024), "100 МБ");
     }
 
     #[test]

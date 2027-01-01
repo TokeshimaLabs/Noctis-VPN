@@ -98,15 +98,30 @@ export async function decodeQrFromImageBlob(blob: Blob): Promise<string> {
     throw new Error('Изображение превышает лимит 10 МБ.')
   }
 
-  // Inspect header dimensions BEFORE invoking `createImageBitmap` so a small PNG/WebP pixel bomb
-  // (e.g. 32768x32768) cannot OOM the WebView2 renderer process.
+  // Inspect header dimensions BEFORE invoking `createImageBitmap` so a small PNG/WebP/JPEG pixel
+  // bomb (e.g. 32768x32768) cannot OOM the WebView2 renderer process. If JPEG EXIF/ICC metadata
+  // pushes the SOF marker past 64 KB, scan the full blob (already bounded to 10 MB) and fail
+  // closed when dimensions cannot be determined from a known raster header.
   const headerSlice = new Uint8Array(await blob.slice(0, 65536).arrayBuffer())
-  const dims = readImageHeaderDimensions(headerSlice)
+  let dims = readImageHeaderDimensions(headerSlice)
   if (
-    dims &&
-    (dims.width > MAX_DECODE_SIDE ||
-      dims.height > MAX_DECODE_SIDE ||
-      dims.width * dims.height > MAX_DECODE_PIXELS)
+    !dims &&
+    blob.size > 65536 &&
+    headerSlice.length >= 2 &&
+    headerSlice[0] === 0xff &&
+    headerSlice[1] === 0xd8
+  ) {
+    dims = readImageHeaderDimensions(new Uint8Array(await blob.arrayBuffer()))
+  }
+  if (!dims || dims.width <= 0 || dims.height <= 0) {
+    throw new Error(
+      'Неподдерживаемый или повреждённый формат изображения (поддерживаются PNG, JPEG, WebP и GIF).',
+    )
+  }
+  if (
+    dims.width > MAX_DECODE_SIDE ||
+    dims.height > MAX_DECODE_SIDE ||
+    dims.width * dims.height > MAX_DECODE_PIXELS
   ) {
     throw new Error('Изображение имеет слишком большое разрешение для декодирования QR-кода.')
   }
